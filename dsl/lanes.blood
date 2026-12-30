@@ -1,0 +1,103 @@
+/// Small words for vectors: single lanes and pairs of them, a vector with one lane changed, vectors put together out of
+/// smaller ones, and maths that goes lane by lane. Each is written here as it goes on a CPU, and a chip has it built in.
+namespace gpu
+
+// ── Lanes ────────────────────────────────────────────────────────────────────
+
+pub fn px(v: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(v, 0u64) }
+pub fn py(v: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(v, 1u64) }
+/// The two lanes the other way round.
+pub fn flip(v: simd<f32, 2>) -> simd<f32, 2> { v2(py(v), px(v)) }
+pub fn yz(v: simd<f32, 4>) -> simd<f32, 2> { v2(y(v), z(v)) }
+pub fn yw(v: simd<f32, 4>) -> simd<f32, 2> { v2(y(v), w(v)) }
+pub fn xw(v: simd<f32, 4>) -> simd<f32, 2> { v2(x(v), w(v)) }
+pub fn yzw(v: simd<f32, 4>) -> Vec3 { v3(y(v), z(v), w(v)) }
+/// The `i`th lane, counted from 0.
+pub fn lane4(v: simd<f32, 4>, i: u32) -> f32 { std.simd.f32x4.lane(v, i.to_u64()) }
+pub fn ux(v: simd<u32, 4>) -> u32 { std.simd.u32x4.lane(v, 0u64) }
+pub fn uy(v: simd<u32, 4>) -> u32 { std.simd.u32x4.lane(v, 1u64) }
+pub fn uz(v: simd<u32, 4>) -> u32 { std.simd.u32x4.lane(v, 2u64) }
+pub fn uw(v: simd<u32, 4>) -> u32 { std.simd.u32x4.lane(v, 3u64) }
+pub fn ix(v: simd<i32, 4>) -> i32 { std.simd.i32x4.lane(v, 0u64) }
+pub fn iy(v: simd<i32, 4>) -> i32 { std.simd.i32x4.lane(v, 1u64) }
+pub fn iz(v: simd<i32, 4>) -> i32 { std.simd.i32x4.lane(v, 2u64) }
+pub fn iw(v: simd<i32, 4>) -> i32 { std.simd.i32x4.lane(v, 3u64) }
+
+pub fn with_x(v: simd<f32, 4>, s: f32) -> simd<f32, 4> { v4(s, y(v), z(v), w(v)) }
+pub fn with_y(v: simd<f32, 4>, s: f32) -> simd<f32, 4> { v4(x(v), s, z(v), w(v)) }
+pub fn with_z(v: simd<f32, 4>, s: f32) -> simd<f32, 4> { v4(x(v), y(v), s, w(v)) }
+pub fn with_xy(v: simd<f32, 4>, p: simd<f32, 2>) -> simd<f32, 4> { v4(px(p), py(p), z(v), w(v)) }
+pub fn with_zw(v: simd<f32, 4>, p: simd<f32, 2>) -> simd<f32, 4> { v4(x(v), y(v), px(p), py(p)) }
+pub fn with_px(v: simd<f32, 2>, s: f32) -> simd<f32, 2> { v2(s, py(v)) }
+pub fn with_py(v: simd<f32, 2>, s: f32) -> simd<f32, 2> { v2(px(v), s) }
+
+// ── Put together ─────────────────────────────────────────────────────────────
+
+pub fn v3p(p: simd<f32, 2>, z: f32) -> Vec3 { v3(px(p), py(p), z) }
+pub fn v4p(p: simd<f32, 2>, q: simd<f32, 2>) -> simd<f32, 4> { v4(px(p), py(p), px(q), py(q)) }
+pub fn u4(x: u32, y: u32, z: u32, w: u32) -> simd<u32, 4> { std.simd.u32x4.from_array([x, y, z, w]) }
+pub fn i4(x: i32, y: i32, z: i32, w: i32) -> simd<i32, 4> { std.simd.i32x4.from_array([x, y, z, w]) }
+pub fn f4_of_u4(v: simd<u32, 4>) -> simd<f32, 4> { v4(ux(v).to_f32(), uy(v).to_f32(), uz(v).to_f32(), uw(v).to_f32()) }
+/// Two whole numbers.
+@derive(Copy, Eq)
+pub struct IVec2 { pub x: i32, pub y: i32 }
+pub fn f2_of_i2(v: IVec2) -> simd<f32, 2> { v2(v.x.to_f32(), v.y.to_f32()) }
+pub fn select_i32(f: i32, t: i32, cond: bool) -> i32 { if cond { t } else { f } }
+/// How many pixels a picture is wide and high.
+pub fn tex_size(t: Tex2D) -> simd<f32, 2> { v2(t.wide.to_f32(), t.high.to_f32()) }
+pub fn tex_size_layer(t: Tex2DArray) -> simd<f32, 2> { v2(t.wide.to_f32(), t.high.to_f32()) }
+
+// ── Lane by lane ─────────────────────────────────────────────────────────────
+
+pub fn sin2(v: simd<f32, 2>) -> simd<f32, 2> { v2(px(v).sin(), py(v).sin()) }
+pub fn cos2(v: simd<f32, 2>) -> simd<f32, 2> { v2(px(v).cos(), py(v).cos()) }
+pub fn abs2(v: simd<f32, 2>) -> simd<f32, 2> { v2(px(v).abs(), py(v).abs()) }
+pub fn sign2(v: simd<f32, 2>) -> simd<f32, 2> { v2(sign(px(v)), sign(py(v))) }
+pub fn normalize2(v: simd<f32, 2>) -> simd<f32, 2> { v / len2(v).max(0.0000001) }
+pub fn abs4(v: simd<f32, 4>) -> simd<f32, 4> { v4(x(v).abs(), y(v).abs(), z(v).abs(), w(v).abs()) }
+pub fn floor4(v: simd<f32, 4>) -> simd<f32, 4> { v4(x(v).floor(), y(v).floor(), z(v).floor(), w(v).floor()) }
+pub fn fract4(v: simd<f32, 4>) -> simd<f32, 4> { v - floor4(v) }
+pub fn fwidth4(v: simd<f32, 4>) -> simd<f32, 4> { v4s(0.0) }
+pub fn mix_each2(a: simd<f32, 2>, b: simd<f32, 2>, t: simd<f32, 2>) -> simd<f32, 2> { a + (b - a) * t }
+pub fn mix_each4(a: simd<f32, 4>, b: simd<f32, 4>, t: simd<f32, 4>) -> simd<f32, 4> { a + (b - a) * t }
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 { smoothstep_safe(e0, e1, x) }
+/// -1, 0 or 1.
+pub fn sign(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+/// No colour at all is written for this pixel: a whole statement, `gpu.cut()`. Nothing after it counts.
+pub fn cut() {}
+
+// ── Of a Vec3 ────────────────────────────────────────────────────────────────
+
+pub fn Vec3.div(a: Vec3, b: Vec3) -> Vec3 { v3(a.x / b.x, a.y / b.y, a.z / b.z) }
+/// Every lane over `s`.
+pub fn Vec3.over(a: Vec3, s: f32) -> Vec3 { v3(a.x / s, a.y / s, a.z / s) }
+/// `s` more in every lane.
+pub fn Vec3.lift(a: Vec3, s: f32) -> Vec3 { v3(a.x + s, a.y + s, a.z + s) }
+pub fn Vec3.pow(a: Vec3, b: Vec3) -> Vec3 { v3(a.x.pow(b.x), a.y.pow(b.y), a.z.pow(b.z)) }
+pub fn Vec3.exp(a: Vec3) -> Vec3 { v3(a.x.exp(), a.y.exp(), a.z.exp()) }
+pub fn Vec3.sqrt(a: Vec3) -> Vec3 { v3(a.x.sqrt(), a.y.sqrt(), a.z.sqrt()) }
+pub fn Vec3.sin(a: Vec3) -> Vec3 { v3(a.x.sin(), a.y.sin(), a.z.sin()) }
+pub fn Vec3.cos(a: Vec3) -> Vec3 { v3(a.x.cos(), a.y.cos(), a.z.cos()) }
+pub fn Vec3.floor(a: Vec3) -> Vec3 { v3(a.x.floor(), a.y.floor(), a.z.floor()) }
+pub fn Vec3.fract(a: Vec3) -> Vec3 { a.sub(a.floor()) }
+pub fn Vec3.sign(a: Vec3) -> Vec3 { v3(sign(a.x), sign(a.y), sign(a.z)) }
+/// 1 in every lane that has come to the `edge`, 0 in the others.
+pub fn Vec3.step(a: Vec3, edge: Vec3) -> Vec3 { v3(step(edge.x, a.x), step(edge.y, a.y), step(edge.z, a.z)) }
+/// `mix` with another share for every lane.
+pub fn Vec3.mix_each(a: Vec3, b: Vec3, t: Vec3) -> Vec3 { a.add(b.sub(a).mul(t)) }
+/// The `i`th lane, counted from 0.
+pub fn Vec3.lane(a: Vec3, i: u32) -> f32 { if i == 0 { a.x } else if i == 1 { a.y } else { a.z } }
+pub fn Vec3.xy(a: Vec3) -> simd<f32, 2> { v2(a.x, a.y) }
+pub fn Vec3.yx(a: Vec3) -> simd<f32, 2> { v2(a.y, a.x) }
+pub fn Vec3.xz(a: Vec3) -> simd<f32, 2> { v2(a.x, a.z) }
+pub fn Vec3.zx(a: Vec3) -> simd<f32, 2> { v2(a.z, a.x) }
+pub fn Vec3.yz(a: Vec3) -> simd<f32, 2> { v2(a.y, a.z) }
+pub fn Vec3.zy(a: Vec3) -> simd<f32, 2> { v2(a.z, a.y) }
+pub fn Vec3.xx(a: Vec3) -> simd<f32, 2> { v2(a.x, a.x) }
+pub fn Vec3.yy(a: Vec3) -> simd<f32, 2> { v2(a.y, a.y) }
+pub fn Vec3.zz(a: Vec3) -> simd<f32, 2> { v2(a.z, a.z) }
+pub fn Vec3.yzx(a: Vec3) -> Vec3 { v3(a.y, a.z, a.x) }
+pub fn Vec3.zxy(a: Vec3) -> Vec3 { v3(a.z, a.x, a.y) }
+pub fn Vec3.yxz(a: Vec3) -> Vec3 { v3(a.y, a.x, a.z) }
+pub fn Vec3.xzy(a: Vec3) -> Vec3 { v3(a.x, a.z, a.y) }

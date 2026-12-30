@@ -304,6 +304,12 @@ fn Parser.parse_attrs(mut p: Parser) -> Vec<Attr> {
                 } else if p.at(.Ident) || p.at(.KwTrue) || p.at(.KwFalse) {
                     let it = p.advance()
                     let t = p.text(it)
+                    // `@derive(my.Trait)`: a name with its namespace.
+                    while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+                        p.advance()
+                        t.push(".")
+                        t.push(p.text(p.advance()))
+                    }
                     args.push(AttrArg { kind: .Ident, ival: 0u64, text: t, span: p.span_tok(it) })
                 } else if p.at(.StrLit) {
                     let it = p.advance()
@@ -499,12 +505,10 @@ fn Parser.parse_struct(mut p: Parser, move attrs: Vec<Attr>, start_tok: Token) {
         let fname = p.text(fname_tok)
         p.expect(.Colon)
         let fty = p.parse_type()
-        if p.eat(.Eq) {
-            // Blood default field value: irrelevant on the GPU, parsed and discarded.
-            p.parse_expr()
-        }
+        let default: Option<ExprId> = .None
+        if p.eat(.Eq) { default = .Some(p.parse_expr()) }
         let fspan = join_spans(p.span_tok(fname_tok), p.prev_span())
-        fields.push(FieldItem { name: fname, name_span: p.span_tok(fname_tok), span: fspan, attrs: fattrs, ty: fty })
+        fields.push(FieldItem { name: fname, name_span: p.span_tok(fname_tok), span: fspan, attrs: fattrs, ty: fty, default })
         p.eat(.Comma)
         if p.pos == before {
             p.advance()
@@ -820,9 +824,20 @@ fn Parser.last_path_segment(p: Parser, eid: ExprId) -> str {
     }
 }
 
+/// Whether a line ended between the last token and the next.
+fn Parser.on_new_line(p: Parser) -> bool {
+    let (last, next) = (p.prev_tok(), p.peek())
+    if last.file != next.file || last.end >= next.start { return false }
+    let between = p.sm.text_slice(next.file, last.end, next.start)
+    for i in 0..between.len() { if between.byte(i) == 10u8 { return true } }
+    false
+}
+
 fn Parser.parse_postfix(mut p: Parser) -> ExprId {
     let cur = p.parse_primary()
     while true {
+        // A statement ends with its line: `(` or `[` at the beginning of the next one starts another.
+        if (p.at(.LParen) || p.at(.LBracket)) && p.on_new_line() { break }
         if p.at(.LParen) {
             let args = p.parse_call_args()
             let span = join_spans(p.span_of_expr(cur), p.prev_span())

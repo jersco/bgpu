@@ -1,0 +1,143 @@
+/// Whose name is meant: every file says its namespace, and a name is looked for as Blood looks for it. `thrown` is the one of
+/// one's own namespace, `life.shader.thrown` that of another. A name that neither is found by is taken wherever it stands, so
+/// that a lone file needs no namespace.
+namespace shader_front
+
+/// How well a definition `name` of the namespace `ns` fits what is `asked` from `home`: 0 not at all.
+fn fits(name: str, ns: str, asked: str, home: str) -> u32 {
+    if asked == name { return if ns == home { 3 } else { 1 } }
+    if asked.len() == ns.len() + 1 + name.len() && asked.byte(ns.len()) == 46u8 && asked.starts_with(ns) && asked.ends_with(name) { return 4 }
+    0
+}
+
+fn Lowerer.find_struct(l: Lowerer, name: str) -> Option<u32> {
+    let best = 0u32
+    let found: Option<u32> = .None
+    for i in 0..l.structs.len() {
+        let f = fits(l.structs[i].name, l.structs[i].ns, name, l.home)
+        if f > best { best = f; found = .Some(i.to_u32()) }
+    }
+    found
+}
+
+fn Lowerer.find_func(l: Lowerer, name: str) -> Option<u32> {
+    let best = 0u32
+    let found: Option<u32> = .None
+    for i in 0..l.funcs.len() {
+        let f = fits(l.funcs[i].name, l.funcs[i].ns, name, l.home)
+        if f > best { best = f; found = .Some(i.to_u32()) }
+    }
+    found
+}
+
+fn Lowerer.find_const(l: Lowerer, name: str) -> Option<u32> {
+    let best = 0u32
+    let found: Option<u32> = .None
+    for i in 0..l.consts.len() {
+        let f = fits(l.consts[i].name, l.consts[i].ns, name, l.home)
+        if f > best { best = f; found = .Some(i.to_u32()) }
+    }
+    found
+}
+
+/// Whether `home` itself has a struct, a constant or a function of that name, each of them asked for by its kind.
+fn Lowerer.at_home(l: Lowerer, kind: u32, name: str) -> bool {
+    if kind == 0 { for s in l.structs { if s.name == name && s.ns == l.home { return true } } }
+    if kind == 1 { for s in l.consts { if s.name == name && s.ns == l.home { return true } } }
+    if kind == 2 { for s in l.funcs { if s.name == name && s.ns == l.home { return true } } }
+    false
+}
+
+/// What a definition is called in the shader that comes out, where there are no namespaces: its own name, and with that of its
+/// namespace when another came first.
+fn Lowerer.name_out(l: Lowerer, name: str) -> str {
+    let plain = ir_func_name(name)
+    let taken = false
+    for f in l.m.funcs { if f.name == plain { taken = true } }
+    for c in l.m.consts { if c.name == plain { taken = true } }
+    for s in l.m.structs { if s.name == plain { taken = true } }
+    if taken && l.home.len() > 0u64 { "${ir_func_name(l.home)}_$plain" } else { plain }
+}
+
+/// Puts every struct after those it is made of: a chip's language wants them in that order, and Blood does not care.
+fn Lowerer.order_structs(mut l: Lowerer) {
+    let n = l.m.structs.len()
+    let order: Vec<u32> = []
+    let state = Vec.filled<u8>(n, 0u8)
+    for i in 0..n { l.visit_struct(i.to_u32(), mut state, mut order) }
+    let to = Vec.filled<u32>(n, 0u32)
+    for k in 0..order.len() { to[order[k].to_u64()] = k.to_u32() }
+    for i in 0..l.m.types.len() {
+        match l.m.types[i].kind {
+            .Struct(sid) => { l.m.types[i].kind = .Struct(shader_ir.StructId { index: to[sid.index.to_u64()] }) }
+            _ => {}
+        }
+    }
+    for i in 0..l.structs.len() { l.structs[i].sid = shader_ir.StructId { index: to[l.structs[i].sid.index.to_u64()] } }
+    match l.door_sid { .Some(sid) => { l.door_sid = .Some(shader_ir.StructId { index: to[sid.index.to_u64()] }) }, .None => {} }
+    let (defs, io, uniform, storage, rules) = (l.m.structs.clone(), l.is_io_struct.clone(), l.is_uniform_struct.clone(), l.is_storage_struct.clone(), l.repr_rules.clone())
+    for k in 0..order.len() {
+        let i = order[k].to_u64()
+        l.m.structs[k] = defs[i].clone()
+        l.is_io_struct[k] = io[i]
+        l.is_uniform_struct[k] = uniform[i]
+        l.is_storage_struct[k] = storage[i]
+        l.repr_rules[k] = rules[i]
+    }
+}
+
+fn Lowerer.visit_struct(l: Lowerer, i: u32, mut state: Vec<u8>, mut order: Vec<u32>) {
+    if state[i.to_u64()] != 0u8 { return }
+    state[i.to_u64()] = 1u8
+    for f in l.m.structs[i.to_u64()].fields { l.visit_type(f.ty, mut state, mut order) }
+    order.push(i)
+}
+
+fn Lowerer.visit_type(l: Lowerer, ty: shader_ir.TypeId, mut state: Vec<u8>, mut order: Vec<u32>) {
+    match l.m.types[ty.index.to_u64()].kind {
+        .Struct(sid) => l.visit_struct(sid.index, mut state, mut order)
+        .Array { elem, len: _ } => l.visit_type(elem, mut state, mut order)
+        _ => {}
+    }
+}
+
+/// While constants are reckoned a matrix is its numbers one after another; what is written out has its columns.
+fn Lowerer.settle_consts(mut l: Lowerer) {
+    for i in 0..l.m.consts.len() { l.m.consts[i].value = in_columns(l.m, l.m.consts[i].ty, l.m.consts[i].value) }
+}
+
+fn in_columns(m: shader_ir.Module, ty: shader_ir.TypeId, v: shader_ir.ConstValue) -> shader_ir.ConstValue {
+    let kind = m.types[ty.index.to_u64()].kind
+    match v {
+        .Mat(xs) => match kind {
+            .Mat { cols, rows, lane: _ } => {
+                if xs.len() != cols.to_u64() * rows.to_u64() { return v.clone() }
+                let out: Vec<shader_ir.ConstValue> = []
+                for c in 0..cols.to_u64() {
+                    let col: Vec<shader_ir.ConstValue> = []
+                    for r in 0..rows.to_u64() { col.push(xs[c * rows.to_u64() + r].clone()) }
+                    out.push(.Vec(col))
+                }
+                .Mat(out)
+            }
+            _ => v.clone()
+        }
+        .Array(xs) => match kind {
+            .Array { elem, len: _ } => {
+                let out: Vec<shader_ir.ConstValue> = []
+                for x in xs { out.push(in_columns(m, elem, x)) }
+                .Array(out)
+            }
+            _ => v.clone()
+        }
+        .Struct(xs) => match kind {
+            .Struct(sid) => {
+                let out: Vec<shader_ir.ConstValue> = []
+                for i in 0..xs.len() { out.push(in_columns(m, m.structs[sid.index.to_u64()].fields[i].ty, xs[i])) }
+                .Struct(out)
+            }
+            _ => v.clone()
+        }
+        _ => v.clone()
+    }
+}

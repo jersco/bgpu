@@ -19,6 +19,13 @@ Zero-dependency, pure-Blood GPU stack: shader DSL, native multi-backend shader c
 
 See [SPEC.md](SPEC.md) for the full architecture and [WIRING_AND_MIGRATION_PLAN.md](WIRING_AND_MIGRATION_PLAN.md) for wiring `bgpu` into Vein, Life, and Osmosis and retiring `.wgsl` / `bnaga` / `glslc` / Python/JS/C art tools.
 
+## Writing shaders in several files
+
+- **Shared pieces** live in a namespace of their own (`namespace life.shader`); a shader that uses them has its own below or beside it and names them by their full path (`life.shader.grain(p)`). Two shaders may both have a `helper`.
+- **Structs** may have default field values (`Look { rough: 0.2 }`) and may be declared in any order, in any file.
+- **Single lanes:** `gpu.px(p)`, `gpu.ux(u)`, `gpu.with_x(v, 1.0)`, `gpu.lane4(v, i)`, `gpu.v3p(p, z)`; whole vectors at once: `gpu.floor4`, `gpu.fwidth4`, `gpu.smoothstep`; `gpu.cut()` leaves the point undrawn. All of them run on the CPU in a test as well (`dsl/lanes.blood`).
+- **Vein's door:** of the vertex shader's arguments the one called `shape` is the shape, the other one is the record.
+
 ## Check & test
 
 Requires Blood `0.0.26`.
@@ -33,5 +40,5 @@ External validators (`xcrun -sdk macosx metal -c`, `/opt/homebrew/bin/glslangVal
 ## Status
 
 - `blood check`: clean
-- `blood test`: 292 / 292 passing
+- `blood test`: 294 / 294 passing
 - Real compiler validation: Apple Metal, Khronos `glslangValidator`, Khronos `spirv-val --target-env vulkan1.1`

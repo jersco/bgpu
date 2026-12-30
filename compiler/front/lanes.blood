@@ -1,0 +1,215 @@
+/// The small words for vectors that `dsl/lanes.blood` has: single lanes and pairs of them, a vector with one lane changed,
+/// vectors put together out of smaller ones, and maths that goes lane by lane.
+namespace shader_front
+
+/// Which lanes a word of `gpu` picks: `gpu.yz(v)` has 1 and 2. `px` and `py` are those of two, `ux` and `ix` of whole numbers.
+fn picked_lanes(name: str) -> Option<Vec<u8>> {
+    if name == "px" || name == "py" || name == "ux" || name == "uy" || name == "uz" || name == "uw" || name == "ix" || name == "iy" || name == "iz" || name == "iw" {
+        return swizzle_parts(name[1u64..2u64].clone())
+    }
+    if name == "flip" { return .Some(parts2(1u8, 0u8)) }
+    if name == "yz" || name == "yw" || name == "xw" || name == "yzw" { return swizzle_parts(name) }
+    .None
+}
+
+/// Maths that takes a vector to one of the same kind.
+fn lane_maths(name: str) -> Option<shader_ir.Intrinsic> {
+    if name == "sin" { return .Some(shader_ir.Intrinsic.Sin) }
+    if name == "cos" { return .Some(shader_ir.Intrinsic.Cos) }
+    if name == "abs" { return .Some(shader_ir.Intrinsic.Abs) }
+    if name == "floor" { return .Some(shader_ir.Intrinsic.Floor) }
+    if name == "fract" { return .Some(shader_ir.Intrinsic.Fract) }
+    if name == "sign" { return .Some(shader_ir.Intrinsic.Sign) }
+    if name == "sqrt" { return .Some(shader_ir.Intrinsic.Sqrt) }
+    if name == "exp" { return .Some(shader_ir.Intrinsic.Exp) }
+    if name == "normalize" { return .Some(shader_ir.Intrinsic.Normalize) }
+    if name == "fwidth" { return .Some(shader_ir.Intrinsic.Fwidth) }
+    .None
+}
+
+fn Lowerer.lane(mut l: Lowerer, v: shader_ir.ExprId, lane_ty: shader_ir.TypeId, at: u8, span: shader_ir.Span) -> shader_ir.ExprId {
+    l.mk_expr(shader_ir.ExprKind.Swizzle { base: v, parts: parts1(at) }, lane_ty, span)
+}
+
+/// `v` with the lanes `at` written over by those of `with` (one number, or two lanes).
+fn Lowerer.with_lanes(mut l: Lowerer, name: str, args: Vec<ExprId>, width: u8, at: Vec<u8>, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> shader_ir.ExprId {
+    if !l.check_argc("gpu.$name", args, 2u64, span) { return l.mk_zero(l.ty_err, span) }
+    let ty = if width == 2u8 { l.ty_f32x2 } else { l.ty_f32x4 }
+    let v = l.lower_typed(args, 0u64, ty, span, mut sink)
+    let w = l.lower_typed(args, 1u64, if at.len() == 2u64 { l.ty_f32x2 } else { l.ty_f32 }, span, mut sink)
+    let out = Vec.new<shader_ir.ExprId>()
+    for i in 0..width {
+        let from: Option<u64> = .None
+        for k in 0..at.len() { if at[k] == i { from = .Some(k) } }
+        match from {
+            .Some(k) => { out.push(if at.len() == 1u64 { w } else { l.lane(w, l.ty_f32, k.to_u8(), span) }) }
+            .None => { out.push(l.lane(v, l.ty_f32, i, span)) }
+        }
+    }
+    l.mk_construct(shader_ir.ConstructKind.Vector, out.clone(), ty, span)
+}
+
+/// The words of `dsl/lanes.blood` that are asked as `gpu.word(..)`. None when it is not one of them.
+fn Lowerer.dispatch_lanes(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> Option<shader_ir.ExprId> {
+    match picked_lanes(name.clone()) {
+        .Some(parts) => return .Some(l.gpu_swizzle("gpu.$name", args, parts, span, mut sink)),
+        .None => {}
+    }
+    if name == "with_x" { return .Some(l.with_lanes(name, args, 4u8, parts1(0u8), span, mut sink)) }
+    if name == "with_y" { return .Some(l.with_lanes(name, args, 4u8, parts1(1u8), span, mut sink)) }
+    if name == "with_z" { return .Some(l.with_lanes(name, args, 4u8, parts1(2u8), span, mut sink)) }
+    if name == "with_xy" { return .Some(l.with_lanes(name, args, 4u8, parts2(0u8, 1u8), span, mut sink)) }
+    if name == "with_zw" { return .Some(l.with_lanes(name, args, 4u8, parts2(2u8, 3u8), span, mut sink)) }
+    if name == "with_px" { return .Some(l.with_lanes(name, args, 2u8, parts1(0u8), span, mut sink)) }
+    if name == "with_py" { return .Some(l.with_lanes(name, args, 2u8, parts1(1u8), span, mut sink)) }
+    if name == "lane4" || name == "lane2" {
+        if !l.check_argc("gpu.$name", args, 2u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        return .Some(l.lower_index(args[0], args[1], span, mut sink))
+    }
+    if name == "v3p" || name == "v4p" {
+        if !l.check_argc("gpu.$name", args, 2u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let a = l.lower_typed(args, 0u64, l.ty_f32x2, span, mut sink)
+        let b = l.lower_typed(args, 1u64, if name == "v4p" { l.ty_f32x2 } else { l.ty_f32 }, span, mut sink)
+        let x = l.lane(a, l.ty_f32, 0u8, span)
+        let y = l.lane(a, l.ty_f32, 1u8, span)
+        if name == "v3p" { return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args3(x, y, b), l.ty_f32x3, span)) }
+        let z = l.lane(b, l.ty_f32, 0u8, span)
+        let w = l.lane(b, l.ty_f32, 1u8, span)
+        return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args4(x, y, z, w), l.ty_f32x4, span))
+    }
+    if name == "u4" || name == "i4" {
+        if !l.check_argc("gpu.$name", args, 4u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let lane = if name == "u4" { shader_ir.Scalar.U32 } else { shader_ir.Scalar.I32 }
+        let lane_ty = l.m.add_type(.Scalar(lane))
+        let out = Vec.new<shader_ir.ExprId>()
+        for i in 0..4u64 { out.push(l.lower_typed(args, i, lane_ty, span, mut sink)) }
+        let ty = l.m.add_type(.Vec { lane, width: 4u8 })
+        return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, out.clone(), ty, span))
+    }
+    if name == "f4_of_u4" || name == "f2_of_i2" {
+        if !l.check_argc("gpu.$name", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let v = l.lower_expr(args[0], .None, mut sink)
+        let vt = l.expr_ty(v)
+        return .Some(l.mk_convert(v, vt, if name == "f4_of_u4" { l.ty_f32x4 } else { l.ty_f32x2 }, span))
+    }
+    if name == "sign" {
+        if !l.check_argc("gpu.sign", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        return .Some(l.mk_intr(shader_ir.Intrinsic.Sign, args1(l.lower_typed(args, 0u64, l.ty_f32, span, mut sink)), l.ty_f32, span))
+    }
+    if name == "select_i32" {
+        if !l.check_argc("gpu.select_i32", args, 3u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let rej = l.lower_typed(args, 0u64, l.ty_i32, span, mut sink)
+        let acc = l.lower_typed(args, 1u64, l.ty_i32, span, mut sink)
+        let cond = l.lower_typed(args, 2u64, l.ty_bool, span, mut sink)
+        return .Some(l.mk_expr(shader_ir.ExprKind.Select { cond, accept: acc, reject: rej }, l.ty_i32, span))
+    }
+    if name == "tex_size" || name == "tex_size_layer" {
+        if !l.check_argc("gpu.$name", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let t = l.lower_expr(args[0], .None, mut sink)
+        let dims_ty = l.m.add_type(.Vec { lane: shader_ir.Scalar.U32, width: 2u8 })
+        let dims = l.mk_intr(shader_ir.Intrinsic.TextureDimensions, args1(t), dims_ty, span)
+        return .Some(l.mk_convert(dims, dims_ty, l.ty_f32x2, span))
+    }
+    if name == "mix_each2" || name == "mix_each4" {
+        if !l.check_argc("gpu.$name", args, 3u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let ty = if name == "mix_each2" { l.ty_f32x2 } else { l.ty_f32x4 }
+        let a = l.lower_typed(args, 0u64, ty, span, mut sink)
+        let b = l.lower_typed(args, 1u64, ty, span, mut sink)
+        let t = l.lower_typed(args, 2u64, ty, span, mut sink)
+        return .Some(l.mk_intr(shader_ir.Intrinsic.Mix, args3(a, b, t), ty, span))
+    }
+    // `sin2`, `floor4`: one of `lane_maths` for two or four lanes.
+    let n = name.len()
+    if n > 1u64 {
+        let last = name.byte(n - 1u64)
+        if last == 50u8 || last == 52u8 {
+            match lane_maths(name[0u64..n - 1u64].clone()) {
+                .Some(intr) => {
+                    if !l.check_argc("gpu.$name", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+                    let ty = if last == 50u8 { l.ty_f32x2 } else { l.ty_f32x4 }
+                    let v = l.lower_typed(args, 0u64, ty, span, mut sink)
+                    return .Some(l.mk_intr(intr, args1(v), ty, span))
+                }
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// The methods of a vector that `dsl/lanes.blood` has beside those of `dsl/gpu.blood`. None when it is not one of them.
+fn Lowerer.lane_method(mut l: Lowerer, v: shader_ir.ExprId, lane: shader_ir.Scalar, width: u8, name: str, args: Vec<ExprId>, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> Option<shader_ir.ExprId> {
+    if lane != shader_ir.Scalar.F32 { return .None }
+    let ty = l.expr_ty(v)
+    if name == "div" {
+        if !l.check_argc("div", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let o = l.lower_typed(args, 0u64, ty, span, mut sink)
+        return .Some(l.mk_bin(shader_ir.BinOp.Div, v, o, ty, span))
+    }
+    if name == "over" || name == "lift" {
+        if !l.check_argc(name.clone(), args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let s = l.lower_typed(args, 0u64, l.ty_f32, span, mut sink)
+        if name == "over" { return .Some(l.mk_bin(shader_ir.BinOp.Div, v, s, ty, span)) }
+        let each = l.splat_to_vec(s, ty, span)
+        return .Some(l.mk_bin(shader_ir.BinOp.Add, v, each, ty, span))
+    }
+    if name == "pow" || name == "step" {
+        if !l.check_argc(name.clone(), args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let o = l.lower_typed(args, 0u64, ty, span, mut sink)
+        // `v.step(edge)`: the edge comes first for a chip.
+        if name == "step" { return .Some(l.mk_intr(shader_ir.Intrinsic.Step, args2(o, v), ty, span)) }
+        return .Some(l.mk_intr(shader_ir.Intrinsic.Pow, args2(v, o), ty, span))
+    }
+    if name == "mix_each" {
+        if !l.check_argc("mix_each", args, 2u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let b = l.lower_typed(args, 0u64, ty, span, mut sink)
+        let t = l.lower_typed(args, 1u64, ty, span, mut sink)
+        return .Some(l.mk_intr(shader_ir.Intrinsic.Mix, args3(v, b, t), ty, span))
+    }
+    if name == "lane" {
+        if !l.check_argc("lane", args, 1u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+        let i = l.lower_typed(args, 0u64, l.ty_u32, span, mut sink)
+        return .Some(l.mk_expr(shader_ir.ExprKind.Index { base: v, index: i }, l.ty_f32, span))
+    }
+    match lane_maths(name.clone()) {
+        .Some(intr) => {
+            if !l.check_argc(name.clone(), args, 0u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+            return .Some(l.mk_intr(intr, args1(v), ty, span))
+        }
+        .None => {}
+    }
+    // Several lanes in any order: `v.yzx()`.
+    if name.len() == 2u64 || name.len() == 3u64 {
+        match swizzle_parts(name.clone()) {
+            .Some(parts) => {
+                if !l.check_argc(name.clone(), args, 0u64, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+                for i in 0..parts.len() {
+                    if parts[i] >= width {
+                        l.err(span, "`.$name()` asks for a lane that a vector of $width has not")
+                        return .Some(l.mk_zero(l.ty_err, span))
+                    }
+                }
+                let to = l.m.add_type(.Vec { lane, width: parts.len().to_u8() })
+                return .Some(l.mk_expr(shader_ir.ExprKind.Swizzle { base: v, parts: parts.clone() }, to, span))
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Maths as a method of a number: `x.exp()`, `y.atan2(x)`.
+fn Lowerer.number_method(mut l: Lowerer, x: shader_ir.ExprId, name: str, args: Vec<ExprId>, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> Option<shader_ir.ExprId> {
+    // Blood's own `fract` of a number under 0 is another than a chip's.
+    if name == "fract" { return .None }
+    match map_std_math(name.clone()) {
+        .Some(intr) => {
+            let more = if name == "pow" || name == "atan2" || name == "min" || name == "max" { 1u64 } else if name == "clamp" || name == "fma" { 2u64 } else { 0u64 }
+            if !l.check_argc(name, args, more, span) { return .Some(l.mk_zero(l.ty_err, span)) }
+            let out = args1(x)
+            for i in 0..more { out.push(l.lower_typed(args, i, l.ty_f32, span, mut sink)) }
+            .Some(l.mk_intr(intr, out.clone(), l.ty_f32, span))
+        }
+        .None => .None,
+    }
+}

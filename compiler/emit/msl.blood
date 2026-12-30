@@ -569,10 +569,12 @@ fn msl_emit_res_params(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Write
     }
 }
 
-fn msl_emit_res_args(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn msl_emit_res_args(m: shader_ir.Module, needs: shader_ir.Needs, first: bool, mut w: Writer) {
+    let begun = !first
     for i in 0..m.globals.len() {
         if needs.globals[i] {
-            w.push(", ")
+            if begun { w.push(", ") }
+            begun = true
             w.push(msl_global_ident(m, shader_ir.GlobalId { index: i.to_u32() }))
         }
     }
@@ -594,7 +596,7 @@ fn msl_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_
         i += 1u64
     }
     let cneeds = compute_reachable(m, func)
-    msl_emit_res_args(m, cneeds, mut w)
+    msl_emit_res_args(m, cneeds, args.len() == 0u64, mut w)
     w.push(")")
 }
 
@@ -1480,8 +1482,13 @@ fn msl_struct_defs(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, nee
             _ => {}
         }
     }
+    // Each array is written as soon as what it holds is there, and before the first struct that has it.
+    let structs = Vec.filled<bool>(m.structs.len(), false)
+    let arrays = Vec.filled<bool>(m.types.len(), false)
+    msl_emit_array_wrappers(m, structs, mut arrays, mut w)
     for i in 0..m.structs.len() {
         if !needs2.structs[i] { continue }
+        structs[i] = true
         let sd = m.structs[i]
         let plan = plans[i]
         w.push("struct ${mangle(sd.name, .Msl)} {\n")
@@ -1508,6 +1515,7 @@ fn msl_struct_defs(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, nee
             w.push("    char _pad_tail[${fmt_u32(plan.tail_pad)}];\n")
         }
         w.push("};\n\n")
+        msl_emit_array_wrappers(m, structs, mut arrays, mut w)
     }
 }
 
@@ -1519,41 +1527,35 @@ fn msl_type_contains_struct(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
     }
 }
 
-fn msl_emit_array_wrappers_filtered(m: shader_ir.Module, want_struct_elems: bool, mut w: Writer) {
-    let done = Vec.filled<bool>(m.types.len(), false)
+/// Whether everything that `ty` is made of has been written out already.
+fn msl_is_there(m: shader_ir.Module, ty: shader_ir.TypeId, structs: Vec<bool>, arrays: Vec<bool>) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Struct(sid) => structs[sid.index.to_u64()]
+        .Array { elem: _, len } => len.is_none() || arrays[ty.index.to_u64()]
+        _ => true
+    }
+}
+
+/// Writes out the wrappers of all arrays whose elements are there by now and that were not written yet (`arrays`).
+fn msl_emit_array_wrappers(m: shader_ir.Module, structs: Vec<bool>, mut arrays: Vec<bool>, mut w: Writer) {
     let progress = true
     while progress {
         progress = false
         for i in 0..m.types.len() {
-            if done[i] { continue }
+            if arrays[i] { continue }
             match m.types[i].kind {
-                .Array { elem, len } => {
-                    match len {
-                        .Some(n) => {
-                            let has_struct = msl_type_contains_struct(m, elem)
-                            if has_struct != want_struct_elems {
-                                done[i] = true
-                                continue
-                            }
-                            let elem_pending = match m.types[elem.index.to_u64()].kind {
-                                .Array { elem: _, len: elen } => match elen { .Some(_) => !done[elem.index.to_u64()], .None => false },
-                                _ => false,
-                            }
-                            if elem_pending { continue }
-                            let wname = msl_array_wrapper_name(m, shader_ir.TypeId { index: i.to_u32() })
-                            let ed = msl_decl(m, elem, "inner")
-                            w.push("struct ${wname} { ${ed}[${fmt_u32(n)}]; };\n")
-                            done[i] = true
-                            progress = true
-                        }
-                        .None => { done[i] = true }
-                    }
+                .Array { elem, len: .Some(n) } => {
+                    if !msl_is_there(m, elem, structs, arrays) { continue }
+                    let wname = msl_array_wrapper_name(m, shader_ir.TypeId { index: i.to_u32() })
+                    let ed = msl_decl(m, elem, "inner")
+                    w.push("struct ${wname} { ${ed}[${fmt_u32(n)}]; };\n")
+                    arrays[i] = true
+                    progress = true
                 }
-                _ => { done[i] = true }
+                _ => {}
             }
         }
     }
-    w.push("\n")
 }
 
 fn msl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
@@ -2401,11 +2403,7 @@ pub fn emit_msl_planned_with(m: shader_ir.Module, plans: Vec<shader_ir.MslStruct
     }
     let w = Writer.with_abi(abi)
     msl_smoothstep_and_helpers(mut w)
-    // Emit primitive-element array wrappers BEFORE structs so structs with array fields (e.g. Bender) compile cleanly.
-    msl_emit_array_wrappers_filtered(m, false, mut w)
     msl_struct_defs(m, use_plans, needs, mut w)
-    // Emit struct-element array wrappers AFTER structs.
-    msl_emit_array_wrappers_filtered(m, true, mut w)
     msl_const_defs(m, needs, mut w)
     let order = func_order(m, needs)
     for fi in order {

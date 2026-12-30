@@ -631,6 +631,9 @@ pub struct HostAbi {
     pub texture_binding_min: u32 = 0u32
     pub texture_binding_max: u32 = 255u32
     pub max_textures: u32 = 32u32
+    /// Whether slopes (`dpdx`, plain `sample`) may only be asked for where every pixel goes the same way. WebGPU refuses them
+    /// elsewhere; GLSL ES and Metal take them, and only leave open what a pixel beside an edge gets.
+    pub uniform_flow: bool = true
 }
 
 pub fn HostAbi.generic() -> HostAbi { HostAbi {} }

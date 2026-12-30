@@ -572,7 +572,7 @@ test "minimap glsl emission" {
     assert vs.starts_with("#version 300 es\n")
     assert vs.contains("precision highp float;")
     assert vs.contains("layout(std140) uniform door_vs {")
-    assert vs.contains("Door door;")
+    assert vs.contains("Door door_of_vs;")
     assert vs.contains("layout(location = 0) in uint _p2vs_location0;")
     assert vs.contains("layout(location = 3) in vec4 _p2vs_location3;")
     assert vs.contains("flat out float _vs2fs_location2;")

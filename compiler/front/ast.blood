@@ -195,6 +195,8 @@ pub struct FieldItem {
     pub span: shader_ir.Span
     pub attrs: Vec<Attr>
     pub ty: TyId
+    /// what a literal that leaves it out gives it
+    pub default: Option<ExprId>
 }
 
 pub struct ConstItem {

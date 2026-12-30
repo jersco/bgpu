@@ -138,6 +138,7 @@ pub fn compile(
 /// Opt-in adapter for Vein's `View.door` wire contract (`record`/`shape` layout + GLSL ES 3.00 + MSL + FNV-1a ID).
 pub fn compile_vein_door(files: Vec<shader_front.SourceFile>) -> (shader_emit.DoorBundle, Vec<shader_ir.Diagnostic>) {
     let abi = shader_ir.HostAbi.vein_door()
+    abi.uniform_flow = false
     let (m, front_diags) = shader_front.parse_and_lower(files)
     let diags: Vec<shader_ir.Diagnostic> = []
     for d in move front_diags { diags.push(move d) }

@@ -9,18 +9,23 @@ namespace shader_front
 
 pub struct StructSym {
     pub name: str
+    pub ns: str
     pub sid: shader_ir.StructId
     pub item: u32
+    /// what each field is when a literal leaves it out
+    pub defaults: Vec<Option<ExprId>>
 }
 
 pub struct FuncSym {
     pub name: str
+    pub ns: str
     pub fid: shader_ir.FuncId
     pub item: u32
 }
 
 pub struct ConstSym {
     pub name: str
+    pub ns: str
     pub cid: shader_ir.ConstId
     pub item: u32
     /// 0 = unevaluated, 1 = evaluating (cycle guard), 2 = done
@@ -44,6 +49,9 @@ pub struct Lowerer {
     pub ast: Ast
     pub m: shader_ir.Module
     pub diags: Vec<shader_ir.Diagnostic>
+    /// the namespace of what is looked at now, and that of each item
+    pub home: str
+    pub homes: Vec<str>
     pub structs: Vec<StructSym>
     pub funcs: Vec<FuncSym>
     pub consts: Vec<ConstSym>
@@ -435,6 +443,8 @@ pub fn Lowerer.new(ast: Ast, diags: Vec<shader_ir.Diagnostic>) -> Lowerer {
         ast: ast.clone()
         m: m.clone()
         diags: diags.clone()
+        home: ""
+        homes: Vec.new<str>()
         structs: Vec.new<StructSym>()
         funcs: Vec.new<FuncSym>()
         consts: Vec.new<ConstSym>()
@@ -483,33 +493,6 @@ fn Lowerer.err(mut l: Lowerer, span: shader_ir.Span, msg: str) {
     l.diags.push(shader_ir.diag_err(msg.clone(), span))
 }
 
-fn Lowerer.find_struct(l: Lowerer, name: str) -> Option<u32> {
-    for i in 0..l.structs.len() {
-        if l.structs[i].name == name {
-            return .Some(i.to_u32())
-        }
-    }
-    .None
-}
-
-fn Lowerer.find_func(l: Lowerer, name: str) -> Option<u32> {
-    for i in 0..l.funcs.len() {
-        if l.funcs[i].name == name {
-            return .Some(i.to_u32())
-        }
-    }
-    .None
-}
-
-fn Lowerer.find_const(l: Lowerer, name: str) -> Option<u32> {
-    for i in 0..l.consts.len() {
-        if l.consts[i].name == name {
-            return .Some(i.to_u32())
-        }
-    }
-    .None
-}
-
 fn Lowerer.add_struct_def(mut l: Lowerer, name: str, span: shader_ir.Span) -> shader_ir.StructId {
     let sid = l.m.add_struct(shader_ir.StructDef {
         name: name.clone()
@@ -544,55 +527,51 @@ fn ir_func_name(name: str) -> str {
 // ── Pass 1: register everything ──────────────────────────────────────────────
 
 fn Lowerer.pass_collect(mut l: Lowerer) {
+    let file = 0u32
     for i in 0..l.ast.items.len() {
         let kind = l.ast.items[i].kind.clone()
         let ispan = l.ast.items[i].span
+        if ispan.file != file { file = ispan.file; l.home = "" }
         match kind {
-            .Namespace { path: _ } => {}
+            .Namespace { path } => { l.home = path.clone() }
             .Struct { def } => {
                 if is_banned_heap_name(def.name) {
                     l.err(def.span, "GPU shaders cannot define heap type `${def.name}`")
+                    l.homes.push(l.home.clone())
                     continue
                 }
-                let existing = l.find_struct(def.name)
-                match existing {
-                    .Some(_) => {
-                        l.err(def.span, "duplicate definition of struct `${def.name}`")
-                        continue
-                    }
-                    .None => {}
+                if l.at_home(0, def.name) {
+                    l.err(def.span, "duplicate definition of struct `${def.name}`")
+                    l.homes.push(l.home.clone())
+                    continue
                 }
-                let sid = l.add_struct_def(def.name.clone(), def.span)
-                l.structs.push(StructSym { name: def.name.clone(), sid, item: i.to_u32() })
+                let sid = l.add_struct_def(l.name_out(def.name), def.span)
+                let defaults = Vec.new<Option<ExprId>>()
+                for fi in 0..def.fields.len() { defaults.push(def.fields[fi].default) }
+                l.structs.push(StructSym { name: def.name.clone(), ns: l.home.clone(), sid, item: i.to_u32(), defaults })
             }
             .Const { def } => {
-                let existing = l.find_const(def.name)
-                match existing {
-                    .Some(_) => {
-                        l.err(def.span, "duplicate definition of constant `${def.name}`")
-                        continue
-                    }
-                    .None => {}
+                if l.at_home(1, def.name) {
+                    l.err(def.span, "duplicate definition of constant `${def.name}`")
+                    l.homes.push(l.home.clone())
+                    continue
                 }
                 let cid = l.m.add_const(shader_ir.ConstDef {
-                    name: def.name.clone()
+                    name: l.name_out(def.name)
                     span: def.span
                     ty: l.ty_f32
                     value: shader_ir.ConstValue.I32(0i32)
                 })
-                l.consts.push(ConstSym { name: def.name.clone(), cid, item: i.to_u32(), state: 0u8, ty: l.ty_f32 })
+                l.consts.push(ConstSym { name: def.name.clone(), ns: l.home.clone(), cid, item: i.to_u32(), state: 0u8, ty: l.ty_f32 })
             }
             .Fn { def } => {
-                let existing = l.find_func(def.name)
-                match existing {
-                    .Some(_) => {
-                        l.err(def.span, "duplicate definition of function `${def.name}`")
-                        continue
-                    }
-                    .None => {}
+                if l.at_home(2, def.name) {
+                    l.err(def.span, "duplicate definition of function `${def.name}`")
+                    l.homes.push(l.home.clone())
+                    continue
                 }
                 let fid = l.m.add_func(shader_ir.Function {
-                    name: ir_func_name(def.name.clone())
+                    name: l.name_out(def.name)
                     span: def.span
                     params: Vec.new<shader_ir.Param>()
                     result: l.ty_void
@@ -600,10 +579,10 @@ fn Lowerer.pass_collect(mut l: Lowerer) {
                     locals: Vec.new<shader_ir.Local>()
                     stage: .None
                 })
-                l.funcs.push(FuncSym { name: def.name.clone(), fid, item: i.to_u32() })
+                l.funcs.push(FuncSym { name: def.name.clone(), ns: l.home.clone(), fid, item: i.to_u32() })
             }
         }
-        let _span_keep = ispan
+        l.homes.push(l.home.clone())
     }
 }
 
@@ -672,6 +651,7 @@ fn Lowerer.resolve_named_type(mut l: Lowerer, qual: str, name: str, span: shader
         }
         if name == "Vec2" || name == "vec2" { return l.ty_f32x2 }
         if name == "Vec3" || name == "vec3" { return l.ty_f32x3 }
+        if name == "IVec2" { return l.m.add_type(.Vec { lane: shader_ir.Scalar.I32, width: 2u8 }) }
         if name == "Vec4" || name == "vec4" { return l.ty_f32x4 }
         if name == "Mat2" { return l.ty_mat2 }
         if name == "Mat3" { return l.ty_mat3 }
@@ -692,7 +672,7 @@ fn Lowerer.resolve_named_type(mut l: Lowerer, qual: str, name: str, span: shader
         l.err(span, "unknown type `gpu.$name`")
         return l.ty_err
     }
-    let user = l.find_struct(name)
+    let user = l.find_struct(if qual.len() > 0u64 { "$qual.$name" } else { name.clone() })
     match user {
         .Some(si) => return l.m.add_type(.Struct(l.structs[si.to_u64()].sid)),
         .None => {}
@@ -802,6 +782,7 @@ fn validate_packed(mut l: Lowerer, pk: shader_ir.PackedKind, fty: shader_ir.Type
 fn Lowerer.pass_structs(mut l: Lowerer) {
     for si in 0..l.structs.len() {
         let item_idx = l.structs[si].item.to_u64()
+        l.home = l.homes[item_idx].clone()
         let sid = l.structs[si].sid
         let kind = l.ast.items[item_idx].kind.clone()
         match kind {
@@ -945,6 +926,7 @@ fn Lowerer.pass_structs(mut l: Lowerer) {
 fn Lowerer.pass_sigs(mut l: Lowerer) {
     for fi in 0..l.funcs.len() {
         let item_idx = l.funcs[fi].item.to_u64()
+        l.home = l.homes[item_idx].clone()
         let fid = l.funcs[fi].fid
         let kind = l.ast.items[item_idx].kind.clone()
         match kind {
@@ -1073,7 +1055,16 @@ fn Lowerer.coerce_const(mut l: Lowerer, val: shader_ir.ConstValue, ty: shader_ir
     }
 }
 
+/// A constant is reckoned when it is first asked for, from whatever namespace that was.
 fn Lowerer.ensure_const(mut l: Lowerer, ci: u64) -> bool {
+    let from = l.home.clone()
+    l.home = l.homes[l.consts[ci].item.to_u64()].clone()
+    let ok = l.reckon_const(ci)
+    l.home = from
+    ok
+}
+
+fn Lowerer.reckon_const(mut l: Lowerer, ci: u64) -> bool {
     if l.consts[ci].state == 2u8 {
         return true
     }
@@ -1092,7 +1083,7 @@ fn Lowerer.ensure_const(mut l: Lowerer, ci: u64) -> bool {
             match val_opt {
                 .Some(val) => match l.coerce_const(val, cty) {
                     .Some(v2) => {
-                        l.m.consts[cid.index.to_u64()] = shader_ir.ConstDef { name: def.name.clone(), span: def.span, ty: cty, value: v2 }
+                        l.m.consts[cid.index.to_u64()] = shader_ir.ConstDef { name: l.m.consts[cid.index.to_u64()].name.clone(), span: def.span, ty: cty, value: v2 }
                         l.consts[ci].state = 2u8
                         return true
                     }
@@ -1204,6 +1195,13 @@ fn Lowerer.eval_const_expr(mut l: Lowerer, eid: ExprId, expected: Option<shader_
             }
         }
         .Field { base, name } => {
+            match l.const_of(base, name) {
+                .Some(ci) => {
+                    if l.consts[ci.to_u64()].state == 1u8 || !l.ensure_const(ci.to_u64()) { return .None }
+                    return .Some(l.m.consts[l.consts[ci.to_u64()].cid.index.to_u64()].value.clone())
+                }
+                .None => {}
+            }
             let bopt = l.eval_const_expr(base, .None)
             match bopt {
                 .Some(.Vec(xs)) => {
@@ -2264,6 +2262,13 @@ fn Lowerer.lower_stmt(mut l: Lowerer, sid: StmtId, mut out: Vec<shader_ir.StmtId
             let tgt = l.lower_expr(target, .None, mut out)
             let tt = l.expr_ty(tgt)
             let val0 = l.lower_expr(value, .Some(tt), mut out)
+            // `v *= 2.0` does it to every lane, as `v * 2.0` does.
+            if op == .Add || op == .Sub || op == .Mul || op == .Div {
+                match l.vec_lane_width(tt) {
+                    .Some((lane, _width)) => { if l.expr_ty(val0) == l.m.add_type(.Scalar(lane)) { val0 = l.splat_to_vec(val0, tt, span) } }
+                    .None => {}
+                }
+            }
             let val = l.check_value(val0, tt, l.expr_span(value))
             let sop = match op {
                 .Assign => shader_ir.AssignOp.Assign
@@ -2291,7 +2296,7 @@ fn Lowerer.lower_stmt(mut l: Lowerer, sid: StmtId, mut out: Vec<shader_ir.StmtId
                     let is_discard = false
                     match dp {
                         .Some(p) => {
-                            if p == "gpu.discard" {
+                            if p == "gpu.discard" || p == "gpu.cut" {
                                 is_discard = true
                             }
                         }
@@ -2412,7 +2417,7 @@ fn Lowerer.lower_tail_stmt(mut l: Lowerer, t: ExprId, mut out: Vec<shader_ir.Stm
             let is_discard = false
             match dp {
                 .Some(p) => {
-                    if p == "gpu.discard" {
+                    if p == "gpu.discard" || p == "gpu.cut" {
                         is_discard = true
                     }
                 }
@@ -2775,7 +2780,8 @@ fn Lowerer.setup_entry(mut l: Lowerer, def: FuncItem, stage: shader_ir.Stage, mu
                     if stage == .Fragment && is_result {
                         l.err(p.span, "fragment shader cannot take its output struct as a parameter")
                     } else if stage == .Vertex {
-                        if setup.record.is_none() {
+                        // What is called `shape` is the shape, whether there is a record beside it or not.
+                        if setup.record.is_none() && (p.name != "shape" || setup.shape.is_some()) {
                             setup.record = .Some(sid)
                             l.m.structs[sid.index.to_u64()].flags.record = true
                             l.add_struct_input_slots(sid, mut setup)
@@ -2957,6 +2963,7 @@ fn Lowerer.lower_return_expr(mut l: Lowerer, eid: ExprId, expected: shader_ir.Ty
 
 fn Lowerer.lower_function(mut l: Lowerer, fi: u64) {
     let item_idx = l.funcs[fi].item.to_u64()
+    l.home = l.homes[item_idx].clone()
     let fid = l.funcs[fi].fid
     let kind = l.ast.items[item_idx].kind.clone()
     let def = match kind {
@@ -3237,6 +3244,19 @@ fn Lowerer.lower_binary(mut l: Lowerer, op: BinOp, lhs: ExprId, rhs: ExprId, exp
         let ak = l.m.types[at.index.to_u64()].kind
         let bk = l.m.types[bt.index.to_u64()].kind
         let ok = false
+        // One number more or less in every lane.
+        if op == .Add || op == .Sub {
+            match ak {
+                .Vec { lane, width: _ } => {
+                    if bt == l.m.add_type(.Scalar(lane)) { b = l.splat_to_vec(b, at, span); ok = true; res_ty = at }
+                }
+                .Scalar(s) => match bk {
+                    .Vec { lane, width: _ } => { if s == lane { a = l.splat_to_vec(a, bt, span); ok = true; res_ty = bt } }
+                    _ => {}
+                }
+                _ => {}
+            }
+        }
         if op == .Mul || op == .Div {
             match ak {
                 .Vec { lane: l_lane, width: l_width } => match bk {
@@ -3290,7 +3310,27 @@ fn Lowerer.lower_binary(mut l: Lowerer, op: BinOp, lhs: ExprId, rhs: ExprId, exp
     l.mk_bin(ir_op, a, b, res_ty, span)
 }
 
+/// The constant that `base.name` is when `base` is a namespace: `life.shader.TAU`.
+fn Lowerer.const_of(l: Lowerer, base: ExprId, name: str) -> Option<u32> {
+    match dotted_path_of(l, base) {
+        .Some(path) => {
+            for i in 0..l.consts.len() { if l.consts[i].name == name && l.consts[i].ns == path { return .Some(i.to_u32()) } }
+            .None
+        }
+        .None => .None,
+    }
+}
+
 fn Lowerer.lower_field(mut l: Lowerer, base: ExprId, name: str, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> shader_ir.ExprId {
+    if !l.root_is_value(base) {
+        match l.const_of(base, name) {
+            .Some(ci) => {
+                l.ensure_const(ci.to_u64())
+                return l.mk_expr(shader_ir.ExprKind.Const(l.consts[ci.to_u64()].cid), l.consts[ci.to_u64()].ty, span)
+            }
+            .None => {}
+        }
+    }
     let b = l.lower_expr(base, .None, mut sink)
     let bt = l.expr_ty(b)
     let bk = l.m.types[bt.index.to_u64()].kind
@@ -3401,10 +3441,16 @@ fn Lowerer.lower_struct_lit(mut l: Lowerer, name: str, fields: Vec<FieldInit>, s
                 }
                 match val {
                     .Some(v) => args.push(v),
-                    .None => {
-                        l.err(span, "missing field `$fname` in `$name` literal")
-                        let z = l.mk_zero(fty, span)
-                        args.push(z)
+                    .None => match l.structs[si.to_u64()].defaults[fi] {
+                        .Some(d) => {
+                            let e0 = l.lower_expr(d, .Some(fty), mut sink)
+                            args.push(l.check_value(e0, fty, span))
+                        }
+                        .None => {
+                            l.err(span, "missing field `$fname` in `$name` literal")
+                            let z = l.mk_zero(fty, span)
+                            args.push(z)
+                        }
                     }
                 }
             }
@@ -3873,7 +3919,7 @@ fn Lowerer.root_is_value(l: Lowerer, eid: ExprId) -> bool {
     let k = l.ast.exprs[eid.index.to_u64()].kind.clone()
     match k {
         .Ident(name) => l.lookup_var(name).is_some() || l.global_param_index(name).is_some() || l.find_const(name).is_some(),
-        .Field { base, name: _ } => l.root_is_value(base),
+        .Field { base, name } => l.root_is_value(base) || l.const_of(base, name).is_some(),
         .Index { base, index: _ } => l.root_is_value(base),
         .Call { .. } => true,
         .StructLit { .. } => true,
@@ -4380,8 +4426,8 @@ fn Lowerer.dispatch_gpu(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shad
         }
         return .Some(l.mk_intr(shader_ir.Intrinsic.StorageBarrier, Vec.new<shader_ir.ExprId>(), l.ty_void, span))
     }
-    if name == "discard" {
-        l.err(span, "`gpu.discard()` may only be used as a statement")
+    if name == "discard" || name == "cut" {
+        l.err(span, "`gpu.$name()` may only be used as a statement")
         return .Some(l.mk_zero(l.ty_err, span))
     }
 
@@ -4414,7 +4460,7 @@ fn Lowerer.dispatch_gpu(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shad
         let rty = l.m.add_type(.Vec { lane: shader_ir.Scalar.F32, width: 2u8 })
         return .Some(l.mk_expr(shader_ir.ExprKind.Call { func: fid, args: args2(d, p) }, rty, span))
     }
-    .None
+    l.dispatch_lanes(name, args, span, mut sink)
 }
 
 fn Lowerer.dispatch_math(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shader_ir.Span, mut sink: Vec<shader_ir.StmtId>) -> Option<shader_ir.ExprId> {
@@ -5020,6 +5066,20 @@ fn Lowerer.lower_method(mut l: Lowerer, recv: shader_ir.ExprId, name: str, args:
                 let y = l.mk_expr(shader_ir.ExprKind.Swizzle { base: recv, parts: parts1(1u8) }, lane_ty, span)
                 return l.mk_construct(shader_ir.ConstructKind.Vector, args2(x, y), l.m.add_type(.Vec { lane, width: 2u8 }), span)
             }
+        }
+        _ => {}
+    }
+
+    match rk {
+        .Scalar(lane) => if lane == shader_ir.Scalar.F32 {
+            match l.number_method(recv, name.clone(), args, span, mut sink) {
+                .Some(e) => return e,
+                .None => {}
+            }
+        }
+        .Vec { lane, width } => match l.lane_method(recv, lane, width, name.clone(), args, span, mut sink) {
+            .Some(e) => return e,
+            .None => {}
         }
         _ => {}
     }
@@ -5889,7 +5949,9 @@ fn Lowerer.run(mut l: Lowerer) {
     l.pass_collect()
     l.pass_sigs()
     l.pass_structs()
+    l.order_structs()
     l.pass_consts()
     l.pass_funcs()
+    l.settle_consts()
     l.finalize_layouts()
 }

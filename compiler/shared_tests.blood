@@ -1,0 +1,68 @@
+namespace bgpu
+
+/// What several shaders share, in a namespace of its own. `Hour` is made of `Lamp`, which comes after it, on purpose.
+const T_SHARED: str = r#"namespace shared
+
+@repr(C, nopad) @derive(Copy)
+pub struct Hour { pub lamps: [Lamp; 2], pub many: simd<f32, 4> }
+
+@repr(C, nopad) @derive(Copy)
+pub struct Lamp { pub at: simd<f32, 4>, pub lit: simd<f32, 4> }
+
+pub const SKEW: gpu.Mat2 = gpu.Mat2.cols(0.8, -0.6, 0.6, 0.8)
+
+/// How a thing looks; what is not said is plain.
+@derive(Copy)
+pub struct Look { pub rough: f32 = 0.5, pub tint: simd<f32, 4> = gpu.v4s(1.0) }
+
+pub fn grain(at: simd<f32, 2>) -> f32 { gpu.fract((gpu.px(at) * 12.9 + gpu.py(at)).sin() * 43758.5) }
+pub fn lamp_of(hour: Hour, i: i32) -> f32 { gpu.x(hour.lamps[i].lit) }
+fn helper() -> f32 { 0.25 }
+pub fn one() -> f32 { helper() }
+"#
+
+/// Two that call their own things by the same names, and the shape is the only thing the vertex is given.
+const T_USES: str = r#"namespace shared.paint
+
+@derive(Copy)
+pub struct Panel { @gpu.location(0) pub corner: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Out { @gpu.builtin(position) pub position: simd<f32, 4>, @gpu.location(0) pub at: simd<f32, 2> }
+
+fn helper() -> f32 { 0.75 }
+
+/// @vertex
+pub fn vs(shape: Panel, @gpu.group(0) @gpu.binding(0) door: gpu.Door, @gpu.group(0) @gpu.binding(3) numbers: shared.Hour) -> Out {
+    Out { position: gpu.door_place(door, gpu.xy(shape.corner)), at: gpu.zw(shape.corner) * gpu.x(numbers.many) }
+}
+
+/// @fragment
+pub fn fs(v: Out, @gpu.group(0) @gpu.binding(3) numbers: shared.Hour) -> simd<f32, 4> {
+    if gpu.px(v.at) < 0.0 { gpu.cut() }
+    let look = shared.Look { rough: 0.2 }
+    let p = gpu.Mat2.mul_vec2(shared.SKEW, v.at)
+    let k = shared.grain(p) + helper() + shared.one() + look.rough + shared.lamp_of(numbers, 1i32)
+    gpu.with_x(look.tint * k, gpu.py(p))
+}
+"#
+
+test "shared pieces in a namespace of their own come together, each struct after what it is made of" {
+    provide { std.sys.Host } {
+        let (bundle, diags) = compile_vein_door([
+            shader_front.SourceFile { name: "shared.blood", text: T_SHARED },
+            shader_front.SourceFile { name: "paint.blood", text: T_USES },
+        ])
+        ext_dump_diags(diags.view_of())
+        assert !has_errors(diags.view_of())
+        assert bundle.code.starts_with("record 0\nshape 16\n")
+        let vs = ext_section(bundle.code.clone(), "--- vertex\n", "--- fragment\n")
+        let fs = ext_section(bundle.code.clone(), "--- fragment\n", "--- metal\n")
+        let msl = ext_section(bundle.code.clone(), "--- metal\n", "\u{1}never\u{1}")
+        assert fs.contains("discard")
+        assert ext_validate_glsl("shared_vs", vs.clone(), "vert")?
+        assert ext_validate_glsl("shared_fs", fs.clone(), "frag")?
+        assert ext_validate_link("shared", vs, fs)?
+        assert ext_validate_metal("shared", msl)?
+    }
+}

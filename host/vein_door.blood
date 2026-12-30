@@ -58,7 +58,7 @@ fn lane2(v: simd<f32, 2>, i: u64) -> f32 {
     std.simd.f32x2.lane(v, i)
 }
 
-fn lane4(v: simd<f32, 4>, i: u64) -> f32 {
+fn door_lane(v: simd<f32, 4>, i: u64) -> f32 {
     std.simd.f32x4.lane(v, i)
 }
 
@@ -67,11 +67,11 @@ fn lane4(v: simd<f32, 4>, i: u64) -> f32 {
 pub fn door_place(door: Door, p: simd<f32, 2>) -> simd<f32, 4> {
     let px = lane2(p, 0u64)
     let py = lane2(p, 1u64)
-    let tx = lane4(door.turn, 0u64)
-    let ty = lane4(door.turn, 1u64)
+    let tx = door_lane(door.turn, 0u64)
+    let ty = door_lane(door.turn, 1u64)
     let turn_xy = v2(
-        tx * px - ty * py + lane4(door.turn, 2u64),
-        ty * px + tx * py + lane4(door.turn, 3u64)
+        tx * px - ty * py + door_lane(door.turn, 2u64),
+        ty * px + tx * py + door_lane(door.turn, 3u64)
     )
     let min_view = max2(door.view, v2s(1.0))
     let ndc = std.simd.f32x2.sub(
@@ -85,8 +85,8 @@ pub fn door_place(door: Door, p: simd<f32, 2>) -> simd<f32, 4> {
 /// The place on screen of the point `p` of the world (`door.wgsl:41-44`): `x` and `y` on the
 /// ground, `z` up from it.
 pub fn door_on_screen(door: Door, p: Vec3) -> simd<f32, 2> {
-    let orbit_xy = v2(lane4(door.orbit, 0u64), lane4(door.orbit, 1u64))
-    let orbit_zw = v2(lane4(door.orbit, 2u64), lane4(door.orbit, 3u64))
+    let orbit_xy = v2(door_lane(door.orbit, 0u64), door_lane(door.orbit, 1u64))
+    let orbit_zw = v2(door_lane(door.orbit, 2u64), door_lane(door.orbit, 3u64))
     let ground = p.to2()
     let up = std.f32.sqrt(std.f32.max(1.0 - dot2(orbit_zw, orbit_zw), 0.0))
     let offset = v2(
@@ -100,16 +100,16 @@ pub fn door_on_screen(door: Door, p: Vec3) -> simd<f32, 2> {
 /// door, and its opacity. A negative clip width (`clip.z < 0`) disables the clip entirely.
 pub fn door_cover(door: Door, p: simd<f32, 2>) -> f32 {
     let c = door.clip
-    let cw = lane4(c, 2u64)
+    let cw = door_lane(c, 2u64)
     if cw < 0.0 { return door.opacity }
     let hx = cw * 0.5
-    let hy = lane4(c, 3u64) * 0.5
-    let atx = lane2(p, 0u64) - lane4(c, 0u64) - hx
-    let aty = lane2(p, 1u64) - lane4(c, 1u64) - hy
-    let r0 = lane4(door.radii, 0u64)
-    let r1 = lane4(door.radii, 1u64)
-    let r2 = lane4(door.radii, 2u64)
-    let r3 = lane4(door.radii, 3u64)
+    let hy = door_lane(c, 3u64) * 0.5
+    let atx = lane2(p, 0u64) - door_lane(c, 0u64) - hx
+    let aty = lane2(p, 1u64) - door_lane(c, 1u64) - hy
+    let r0 = door_lane(door.radii, 0u64)
+    let r1 = door_lane(door.radii, 1u64)
+    let r2 = door_lane(door.radii, 2u64)
+    let r3 = door_lane(door.radii, 3u64)
     // radii.xw (top left, bottom left), or radii.yz (top right, bottom right) on the right half.
     let pair_x = r0
     let pair_y = r3

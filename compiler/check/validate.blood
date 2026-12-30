@@ -10,8 +10,10 @@ pub fn validate_module_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (sha
     let (cg, cg_diags) = build_call_graph(m)
     let diags = Vec.new<shader_ir.Diagnostic>()
     for d in move cg_diags { diags.push(d) }
-    let uni = check_uniformity(m, cg)
-    for d in move uni { diags.push(d) }
+    if abi.uniform_flow {
+        let uni = check_uniformity(m, cg)
+        for d in move uni { diags.push(d) }
+    }
     val_entries(m, mut diags)
     val_varyings(m, mut diags)
     val_door(m, mut diags)

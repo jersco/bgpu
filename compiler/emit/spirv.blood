@@ -1162,8 +1162,21 @@ pub fn Ctx.const_value(mut c: Ctx, ty: shader_ir.TypeId, cv: shader_ir.ConstValu
         .Mat(items) => {
             let ty_spv = c.ty_plain(ty)
             let parts: Vec<u32> = []
-            for it in items { parts.push(c.const_value(ty, it.clone())) }
-            if ty_spv == 0u32 { return 0u32 }
+            let col_spv = match m.types[ty.index.to_u64()].kind {
+                .Mat { cols: _, rows, lane } => c.vec_ty(lane, rows.to_u32())
+                _ => 0u32
+            }
+            if ty_spv == 0u32 || col_spv == 0u32 { return 0u32 }
+            for it in items {
+                match it {
+                    .Vec(lanes) => {
+                        let col: Vec<u32> = []
+                        for x in lanes { col.push(c.const_value(ty, x.clone())) }
+                        parts.push(c.const_composite(col_spv, col))
+                    }
+                    _ => return 0u32
+                }
+            }
             c.const_composite(ty_spv, parts)
         }
         .Array(items) => {

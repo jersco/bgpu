@@ -774,6 +774,14 @@ fn t_const_f32(v: shader_ir.ConstValue) -> f32 {
     }
 }
 
+/// One number of a matrix that is held column by column.
+fn t_const_mat(cols: Vec<shader_ir.ConstValue>, c: u64, r: u64) -> f32 {
+    match cols[c] {
+        .Vec(xs) => t_const_f32(xs[r])
+        _ => -999999.0
+    }
+}
+
 fn t_const_i32(v: shader_ir.ConstValue) -> i32 {
     match v {
         .I32(x) => x
@@ -3539,13 +3547,8 @@ test "gpu.Mat3/gpu.Mat4 types, new/cols/identity constructs, mul_vec3/mul_vec4/m
     assert m.consts[mid_i].ty == shader_ir.TypeId { index: mat4_ty }
     match m.consts[mid_i].value.clone() {
         .Mat(xs) => {
-            assert xs.len() == 16u64
-            assert t_const_f32(xs[0u64]) == 1.0
-            assert t_const_f32(xs[5u64]) == 1.0
-            assert t_const_f32(xs[10u64]) == 1.0
-            assert t_const_f32(xs[15u64]) == 1.0
-            assert t_const_f32(xs[1u64]) == 0.0
-            assert t_const_f32(xs[14u64]) == 0.0
+            assert xs.len() == 4u64
+            for c in 0u64..4u64 { for r in 0u64..4u64 { assert t_const_mat(xs, c, r) == (if c == r { 1.0 } else { 0.0 }) } }
         }
         _ => assert false
     }
@@ -3556,12 +3559,9 @@ test "gpu.Mat3/gpu.Mat4 types, new/cols/identity constructs, mul_vec3/mul_vec4/m
     assert m.consts[m3c_i].ty == shader_ir.TypeId { index: mat3_ty }
     match m.consts[m3c_i].value.clone() {
         .Mat(xs) => {
-            assert xs.len() == 9u64
-            // cols(1,0,0, 0,1,0, 0,0,1): flat column-major identity.
-            assert t_const_f32(xs[0u64]) == 1.0
-            assert t_const_f32(xs[4u64]) == 1.0
-            assert t_const_f32(xs[8u64]) == 1.0
-            assert t_const_f32(xs[3u64]) == 0.0
+            // cols(1,0,0, 0,1,0, 0,0,1): the identity, column by column.
+            assert xs.len() == 3u64
+            for c in 0u64..3u64 { for r in 0u64..3u64 { assert t_const_mat(xs, c, r) == (if c == r { 1.0 } else { 0.0 }) } }
         }
         _ => assert false
     }

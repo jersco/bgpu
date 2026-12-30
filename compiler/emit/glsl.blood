@@ -342,6 +342,8 @@ fn glsl_global_name(m: shader_ir.Module, gid: shader_ir.GlobalId, suffix: str, a
             }
             mangle(g.name, .Glsl)
         }
+        // Two stages of one program may not call what is inside two different blocks by the same name.
+        _ if g.space == .Uniform && abi.glsl_stage_suffix_ubos => "${mangle(g.name, .Glsl)}_of_${suffix}"
         _ => mangle(g.name, .Glsl),
     }
 }
@@ -1210,7 +1212,7 @@ fn glsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, stage: shader_ir.St
         let block_name = if w.abi.glsl_stage_suffix_ubos { "${name}_${suffix}" } else { "${name}_ubo" }
         w.push("layout(std140) uniform ${block_name} {\n")
         w.push("    ")
-        w.push(glsl_decl(m, g.ty, name))
+        w.push(glsl_decl(m, g.ty, glsl_global_name(m, shader_ir.GlobalId { index: i.to_u32() }, suffix, w.abi)))
         w.push(";\n};\n")
     }
     // Storage buffers (compute)
