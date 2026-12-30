@@ -1,0 +1,742 @@
+/// Structured uniformity / uniform-control-flow analysis for the shader IR.
+/// Tracks Uniform vs NonUniform dataflow through expressions and locals and
+/// computes inter-procedural `Req { flow, params }` summaries bottom-up.
+namespace shader_check
+
+pub struct Req {
+    pub flow: bool = false
+    pub params: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+priv struct Taint {
+    nonuniform: bool = false
+    params: u64 = 0u64
+}
+
+priv fn t_union(a: Taint, b: Taint) -> Taint {
+    Taint { nonuniform: a.nonuniform || b.nonuniform, params: a.params | b.params }
+}
+
+struct FnCtx {
+    locals: Vec<Taint> = []
+    flow_nonuniform: bool = false
+    flow_params: u64 = 0u64
+    // C6 pending divergence for the remainder of the current block: a
+    // Return/Discard directly in a child branch under non-uniform (or
+    // param-dependent) control transfers here when that branch's controlling
+    // statement completes; it is folded into flow_* at statement boundaries
+    // in `u_block` and does not leak past the enclosing block, whose handler
+    // saved/restores these fields around its own branches.
+    pend_div: bool = false
+    pend_params: u64 = 0u64
+    // C6 divergence caused directly by a Return/Discard executed in the
+    // current block (as opposed to transferred from a child branch).
+    div_div: bool = false
+    div_params: u64 = 0u64
+    req_flow: bool = false
+    req_params: u64 = 0u64
+    diags: Vec<shader_ir.Diagnostic> = []
+}
+
+pub fn is_uniform_flow_intrinsic(i: shader_ir.Intrinsic) -> bool {
+    match i {
+        .Dpdx | .Dpdy | .Fwidth | .TextureSample | .TextureSampleCompare | .TextureSampleBias | .WorkgroupBarrier | .StorageBarrier => true,
+        _ => false,
+    }
+}
+
+pub fn flow_intrinsic_name(i: shader_ir.Intrinsic) -> str {
+    match i {
+        .Dpdx => "dpdx",
+        .Dpdy => "dpdy",
+        .Fwidth => "fwidth",
+        .TextureSample => "textureSample",
+        .TextureSampleCompare => "textureSampleCompare",
+        .TextureSampleBias => "textureSampleBias",
+        .WorkgroupBarrier => "workgroup_barrier",
+        .StorageBarrier => "storage_barrier",
+        _ => "intrinsic",
+    }
+}
+
+priv fn is_value_nonuniform_intrinsic(i: shader_ir.Intrinsic) -> bool {
+    match i {
+        .Dpdx | .Dpdy | .Fwidth | .TextureSample | .TextureSampleLevel | .TextureSampleCompare | .TextureSampleCompareLevel | .TextureSampleBias | .TextureSampleGrad
+        | .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr
+        | .AtomicXor | .AtomicExchange | .AtomicCas => true,
+        _ => false,
+    }
+}
+
+pub fn is_atomic_intrinsic(i: shader_ir.Intrinsic) -> bool {
+    match i {
+        .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr
+        | .AtomicXor | .AtomicExchange | .AtomicCas => true,
+        _ => false,
+    }
+}
+
+// ── Non-uniform parameter masks from entry-point IO ──────────────────────────
+
+priv fn struct_has_nonuniform_builtin(m: shader_ir.Module, sid: shader_ir.StructId) -> bool {
+    if sid.index >= m.structs.len() { return false }
+    for f in m.structs[sid.index].fields {
+        if f.builtin is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn type_struct(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+    if tid.index < m.types.len() {
+        match m.types[tid.index].kind {
+            .Struct(sid) => .Some(sid),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn set_bit(mask: u64, bit: u32) -> u64 {
+    if bit < 64u32 { mask | (1u64 << bit.to_u64()) } else { mask }
+}
+
+priv fn compute_param_masks(m: shader_ir.Module) -> Vec<u64> {
+    let n = m.funcs.len()
+    let masks = Vec.filled<u64>(n, 0u64)
+    for e in m.entries {
+        let fi = e.func.index
+        if fi >= n { continue }
+        let mask = masks[fi]
+        for slot in e.io.inputs {
+            // Every declared fragment/compute/vertex input is non-uniform
+            // (varyings, front_facing, position, invocation ids, attributes).
+            let _ = slot.builtin
+            let _ = slot.location
+            match slot.source {
+                .Param(i) => { mask = set_bit(mask, i) }
+                .Field { struct_, .. } => {
+                    for j in 0..m.funcs[fi].params.len() {
+                        if type_struct(m, m.funcs[fi].params[j].ty) == .Some(struct_) {
+                            mask = set_bit(mask, j.to_u32())
+                        }
+                    }
+                }
+                .Result => {}
+            }
+        }
+        if e.stage == .Fragment || e.stage == .Compute {
+            for j in 0..m.funcs[fi].params.len() {
+                if type_struct(m, m.funcs[fi].params[j].ty) is .Some(sid) {
+                    if m.structs[sid.index].flags.varying || struct_has_nonuniform_builtin(m, sid) {
+                        mask = set_bit(mask, j.to_u32())
+                    }
+                }
+            }
+        }
+        masks[fi] = mask
+    }
+    masks
+}
+
+// ── Expression evaluation (returns taint) ────────────────────────────────────
+
+priv fn u_eval(
+    m: shader_ir.Module,
+    eid: shader_ir.ExprId,
+    fi: shader_ir.FuncId,
+    reqs: Vec<Req>,
+    dirty: Vec<bool>,
+    mut cx: FnCtx,
+) -> Taint {
+    let _ = fi
+    if eid.index >= m.exprs.len() { return Taint {} }
+    let span = m.exprs[eid.index].span
+    match m.exprs[eid.index].kind {
+        .Literal(_) | .Zero => Taint {},
+        .Local(id) => {
+            if id.index < cx.locals.len() { cx.locals[id.index] } else { Taint {} }
+        }
+        .Global(g) => {
+            if g.index < m.globals.len() {
+                match m.globals[g.index].space {
+                    .Uniform => Taint {},
+                    _ => Taint { nonuniform: true, params: 0u64 },
+                }
+            } else {
+                Taint {}
+            }
+        }
+        .Const(_) => Taint {},
+        .Field { base, field } => {
+            let t = u_eval(m, base, fi, reqs, dirty, mut cx)
+            let bt = m.exprs[base.index].ty
+            if bt.index < m.types.len() {
+                match m.types[bt.index].kind {
+                    .Struct(sid) => {
+                        if sid.index < m.structs.len() {
+                            let s = m.structs[sid.index]
+                            if s.flags.varying {
+                                return Taint { nonuniform: true, params: t.params }
+                            }
+                            if field < s.fields.len() {
+                                let fd = s.fields[field]
+                                if fd.builtin is .Some(_) {
+                                    return Taint { nonuniform: true, params: t.params }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            t
+        }
+        .Swizzle { base, .. } => u_eval(m, base, fi, reqs, dirty, mut cx),
+        .Index { base, index } => {
+            let a = u_eval(m, base, fi, reqs, dirty, mut cx)
+            let b = u_eval(m, index, fi, reqs, dirty, mut cx)
+            t_union(a, b)
+        }
+        .Call { func, args } => {
+            let arg_taints = Vec.new<Taint>()
+            for a in args {
+                arg_taints.push(u_eval(m, a, fi, reqs, dirty, mut cx))
+            }
+            let result = Taint {}
+            for k in 0..arg_taints.len() {
+                let t = arg_taints[k]
+                result = t_union(result, t)
+            }
+            if func.index < reqs.len() {
+                let req_flow = reqs[func.index].flow
+                let req_params = reqs[func.index].params.clone()
+                if req_flow {
+                    if cx.flow_nonuniform {
+                        let nm = m.funcs[func.index].name
+                        cx.diags.push(shader_ir.diag_err(
+                            "call to `$nm` requires uniform control flow, but is under non-uniform control flow",
+                            span,
+                        ))
+                    } else {
+                        cx.req_params = cx.req_params | cx.flow_params
+                    }
+                    cx.req_flow = true
+                }
+                for p in req_params {
+                    let pi = p.to_u64()
+                    if pi < arg_taints.len() {
+                        let t = arg_taints[pi]
+                        if t.nonuniform {
+                            let nm = m.funcs[func.index].name
+                            cx.diags.push(shader_ir.diag_err(
+                                "call to `$nm` requires argument $p to be uniform, but it depends on a non-uniform value",
+                                span,
+                            ))
+                        } else {
+                            cx.req_params = cx.req_params | t.params
+                        }
+                    }
+                }
+            }
+            if func.index < dirty.len() && dirty[func.index] {
+                result.nonuniform = true
+            }
+            result
+        }
+        .Intrinsic { which, args } => {
+            let arg_taints = Vec.new<Taint>()
+            for a in args {
+                arg_taints.push(u_eval(m, a, fi, reqs, dirty, mut cx))
+            }
+            let result = Taint {}
+            for k in 0..arg_taints.len() {
+                let t = arg_taints[k]
+                result = t_union(result, t)
+            }
+            if is_uniform_flow_intrinsic(which) {
+                cx.req_flow = true
+                if cx.flow_nonuniform {
+                    let nm = flow_intrinsic_name(which)
+                    cx.diags.push(shader_ir.diag_err(
+                        "`$nm` requires uniform control flow, but is under non-uniform control flow",
+                        span,
+                    ))
+                } else {
+                    cx.req_params = cx.req_params | cx.flow_params
+                }
+                result.nonuniform = true
+            } else if is_value_nonuniform_intrinsic(which) {
+                result.nonuniform = true
+            }
+            result
+        }
+        .Convert { value, .. } => u_eval(m, value, fi, reqs, dirty, mut cx),
+        .Construct { kind, args } => {
+            let _ = kind
+            let result = Taint {}
+            for a in args {
+                let t = u_eval(m, a, fi, reqs, dirty, mut cx)
+                result = t_union(result, t)
+            }
+            result
+        }
+        .Unary { value, .. } => u_eval(m, value, fi, reqs, dirty, mut cx),
+        .Binary { lhs, rhs, .. } => {
+            let a = u_eval(m, lhs, fi, reqs, dirty, mut cx)
+            let b = u_eval(m, rhs, fi, reqs, dirty, mut cx)
+            t_union(a, b)
+        }
+        .Select { cond, accept, reject } => {
+            let a = u_eval(m, cond, fi, reqs, dirty, mut cx)
+            let b = u_eval(m, accept, fi, reqs, dirty, mut cx)
+            let c = u_eval(m, reject, fi, reqs, dirty, mut cx)
+            t_union(t_union(a, b), c)
+        }
+    }
+}
+
+priv fn store_local(id: shader_ir.LocalId, t: Taint, mut cx: FnCtx) {
+    if id.index < cx.locals.len() {
+        let old = cx.locals[id.index]
+        cx.locals[id.index] = t_union(old, t)
+    }
+}
+
+// C5: root local of an lvalue chain (`s.x`, `arr[i]`, `v.x`, `a.b[i]`, ...).
+priv fn u_root_local(m: shader_ir.Module, eid: shader_ir.ExprId, depth: u32) -> Option<shader_ir.LocalId> {
+    if depth > 64u32 || eid.index >= m.exprs.len() { return .None }
+    match m.exprs[eid.index].kind {
+        .Local(id) => .Some(id),
+        .Field { base, .. } => u_root_local(m, base, depth + 1u32),
+        .Swizzle { base, .. } => u_root_local(m, base, depth + 1u32),
+        .Index { base, .. } => u_root_local(m, base, depth + 1u32),
+        _ => .None,
+    }
+}
+
+// C6: a Return/Discard under non-uniform (or param-dependent) control marks
+// direct divergence for the remainder of the current block.
+priv fn u_mark_divergent(mut cx: FnCtx) {
+    let eff_nu = cx.flow_nonuniform || cx.pend_div || cx.div_div
+    let eff_params = cx.flow_params | cx.pend_params | cx.div_params
+    if eff_nu {
+        cx.div_div = true
+        cx.div_params = cx.div_params | eff_params
+    } else if eff_params != 0u64 {
+        cx.div_params = cx.div_params | eff_params
+    }
+}
+
+priv fn t_locals_same(a: Vec<Taint>, b: Vec<Taint>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.nonuniform != y.nonuniform || x.params != y.params { return false }
+    }
+    true
+}
+
+priv fn t_locals_union(a: Vec<Taint>, b: Vec<Taint>) -> Vec<Taint> {
+    let out = a.clone()
+    for i in 0..b.len() {
+        if i < out.len() {
+            let x = out[i]
+            let y = b[i]
+            out[i] = t_union(x, y)
+        } else {
+            out.push(b[i])
+        }
+    }
+    out
+}
+
+// Loop fixpoint iterations re-evaluate the same sites; keep only the first
+// occurrence of each (message, severity, span) among the new diagnostics.
+priv fn u_prune_duplicate_diags(mut cx: FnCtx, saved: Vec<shader_ir.Diagnostic>) {
+    let fresh = Vec.new<shader_ir.Diagnostic>()
+    let start = saved.len()
+    for i in start..cx.diags.len() {
+        let d = cx.diags[i].clone()
+        let dup = false
+        for e in saved.clone() {
+            if e.message == d.message && e.severity == d.severity && e.span == d.span { dup = true }
+        }
+        if !dup {
+            for e in fresh.clone() {
+                if e.message == d.message && e.severity == d.severity && e.span == d.span { dup = true }
+            }
+        }
+        if !dup { fresh.push(d) }
+    }
+    cx.diags = saved.clone()
+    for d in move fresh { cx.diags.push(d) }
+}
+
+// ── Statement traversal with structured control-flow taint ──────────────────
+
+priv fn u_block(
+    m: shader_ir.Module,
+    b: shader_ir.BlockId,
+    fi: shader_ir.FuncId,
+    reqs: Vec<Req>,
+    dirty: Vec<bool>,
+    mut cx: FnCtx,
+) {
+    if b.index >= m.blocks.len() { return }
+    for s in m.blocks[b.index].stmts {
+        // C6: pending/direct divergence taints every subsequent statement in
+        // this block (the controlling statement's handler restores flow_*
+        // when the block exits, bounding the taint to this block).
+        if cx.pend_div || cx.div_div { cx.flow_nonuniform = true }
+        cx.flow_params = cx.flow_params | cx.pend_params | cx.div_params
+        u_stmt(m, s, fi, reqs, dirty, mut cx)
+    }
+}
+
+priv fn u_stmt(
+    m: shader_ir.Module,
+    sid: shader_ir.StmtId,
+    fi: shader_ir.FuncId,
+    reqs: Vec<Req>,
+    dirty: Vec<bool>,
+    mut cx: FnCtx,
+) {
+    if sid.index >= m.stmts.len() { return }
+    match m.stmts[sid.index].kind {
+        .Let { local, init } => {
+            let t = u_eval(m, init, fi, reqs, dirty, mut cx)
+            store_local(local, t, mut cx)
+        }
+        .Var { local, init } => {
+            let t = if init is .Some(e) { u_eval(m, e, fi, reqs, dirty, mut cx) } else { Taint {} }
+            store_local(local, t, mut cx)
+        }
+        .Assign { target, value, .. } => {
+            let vt = u_eval(m, value, fi, reqs, dirty, mut cx)
+            let tt = u_eval(m, target, fi, reqs, dirty, mut cx)
+            let t = t_union(vt, tt)
+            // C5: stores through fields/arrays/swizzles taint the root base
+            // local (reads of the aggregate then union in that taint).
+            match u_root_local(m, target, 0u32) {
+                .Some(id) => store_local(id, t, mut cx),
+                .None => {}
+            }
+        }
+        .Expr(e) => {
+            let _ = u_eval(m, e, fi, reqs, dirty, mut cx)
+        }
+        .If { cond, then_, else_ } => {
+            let ct = u_eval(m, cond, fi, reqs, dirty, mut cx)
+            let before = cx.locals.clone()
+            let sn = cx.flow_nonuniform
+            let sp = cx.flow_params
+            let saved_pend = cx.pend_div
+            let saved_pend_p = cx.pend_params
+            let saved_div = cx.div_div
+            let saved_div_p = cx.div_params
+            let cap_div = saved_div
+            let cap_params = saved_div_p
+            // then branch
+            cx.locals = before.clone()
+            cx.flow_nonuniform = sn || ct.nonuniform
+            cx.flow_params = sp | ct.params
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            u_block(m, then_, fi, reqs, dirty, mut cx)
+            if cx.div_div { cap_div = true }
+            cap_params = cap_params | cx.div_params
+            let after_then = cx.locals.clone()
+            // else branch
+            cx.locals = before.clone()
+            cx.flow_nonuniform = sn || ct.nonuniform
+            cx.flow_params = sp | ct.params
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            if else_ is .Some(eb) { u_block(m, eb, fi, reqs, dirty, mut cx) }
+            if cx.div_div { cap_div = true }
+            cap_params = cap_params | cx.div_params
+            for i in 0..cx.locals.len() {
+                if i < after_then.len() {
+                    let a = after_then[i]
+                    let b = cx.locals[i]
+                    cx.locals[i] = t_union(a, b)
+                }
+            }
+            cx.flow_nonuniform = sn
+            cx.flow_params = sp
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            // C6: a return/discard in a branch taints the rest of this block.
+            if cap_div { cx.pend_div = true }
+            cx.pend_params = cx.pend_params | cap_params
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(st) { u_stmt(m, st, fi, reqs, dirty, mut cx) }
+            // C7: iterate the body (and condition) to a fixpoint, bounded by
+            // locals.len() + 2, so taint carried from the end of one
+            // iteration to the start of the next is caught on iteration 2+.
+            let entry_locals = cx.locals.clone()
+            let sn = cx.flow_nonuniform
+            let sp = cx.flow_params
+            let saved_pend = cx.pend_div
+            let saved_pend_p = cx.pend_params
+            let saved_div = cx.div_div
+            let saved_div_p = cx.div_params
+            let acc_locals = entry_locals.clone()
+            let cur_locals = entry_locals.clone()
+            let cap_div = saved_div
+            let cap_params = saved_div_p
+            let bound = cx.locals.len() + 2u64
+            let iter: u64 = 0u64
+            let stable = false
+            while iter < bound && !stable {
+                iter += 1u64
+                cx.locals = cur_locals.clone()
+                cx.flow_nonuniform = sn
+                cx.flow_params = sp
+                cx.pend_div = saved_pend
+                cx.pend_params = saved_pend_p
+                cx.div_div = saved_div
+                cx.div_params = saved_div_p
+                let saved_diags = cx.diags.clone()
+                let ct = if cond is .Some(e) { u_eval(m, e, fi, reqs, dirty, mut cx) } else { Taint {} }
+                cx.flow_nonuniform = sn || ct.nonuniform
+                cx.flow_params = sp | ct.params
+                u_block(m, body, fi, reqs, dirty, mut cx)
+                if cx.pend_div || cx.div_div { cx.flow_nonuniform = true }
+                cx.flow_params = cx.flow_params | cx.pend_params | cx.div_params
+                if update is .Some(st) { u_stmt(m, st, fi, reqs, dirty, mut cx) }
+                u_prune_duplicate_diags(mut cx, saved_diags.clone())
+                if cx.div_div { cap_div = true }
+                cap_params = cap_params | cx.div_params
+                let exit_locals = cx.locals.clone()
+                acc_locals = t_locals_union(acc_locals.clone(), exit_locals.clone())
+                let next_cur = t_locals_union(cur_locals.clone(), exit_locals.clone())
+                stable = t_locals_same(next_cur.clone(), cur_locals.clone())
+                cur_locals = next_cur
+            }
+            cx.locals = acc_locals
+            cx.flow_nonuniform = sn
+            cx.flow_params = sp
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            if cap_div { cx.pend_div = true }
+            cx.pend_params = cx.pend_params | cap_params
+        }
+        .While { cond, body } => {
+            // C7: fixpoint iteration as for `For` above.
+            let entry_locals = cx.locals.clone()
+            let sn = cx.flow_nonuniform
+            let sp = cx.flow_params
+            let saved_pend = cx.pend_div
+            let saved_pend_p = cx.pend_params
+            let saved_div = cx.div_div
+            let saved_div_p = cx.div_params
+            let acc_locals = entry_locals.clone()
+            let cur_locals = entry_locals.clone()
+            let cap_div = saved_div
+            let cap_params = saved_div_p
+            let bound = cx.locals.len() + 2u64
+            let iter: u64 = 0u64
+            let stable = false
+            while iter < bound && !stable {
+                iter += 1u64
+                cx.locals = cur_locals.clone()
+                cx.flow_nonuniform = sn
+                cx.flow_params = sp
+                cx.pend_div = saved_pend
+                cx.pend_params = saved_pend_p
+                cx.div_div = saved_div
+                cx.div_params = saved_div_p
+                let saved_diags = cx.diags.clone()
+                let ct = u_eval(m, cond, fi, reqs, dirty, mut cx)
+                cx.flow_nonuniform = sn || ct.nonuniform
+                cx.flow_params = sp | ct.params
+                u_block(m, body, fi, reqs, dirty, mut cx)
+                u_prune_duplicate_diags(mut cx, saved_diags.clone())
+                if cx.div_div { cap_div = true }
+                cap_params = cap_params | cx.div_params
+                let exit_locals = cx.locals.clone()
+                acc_locals = t_locals_union(acc_locals.clone(), exit_locals.clone())
+                let next_cur = t_locals_union(cur_locals.clone(), exit_locals.clone())
+                stable = t_locals_same(next_cur.clone(), cur_locals.clone())
+                cur_locals = next_cur
+            }
+            cx.locals = acc_locals
+            cx.flow_nonuniform = sn
+            cx.flow_params = sp
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            if cap_div { cx.pend_div = true }
+            cx.pend_params = cx.pend_params | cap_params
+        }
+        .Switch { scrutinee, cases } => {
+            let st = u_eval(m, scrutinee, fi, reqs, dirty, mut cx)
+            let before = cx.locals.clone()
+            let sn = cx.flow_nonuniform
+            let sp = cx.flow_params
+            let saved_pend = cx.pend_div
+            let saved_pend_p = cx.pend_params
+            let saved_div = cx.div_div
+            let saved_div_p = cx.div_params
+            let cap_div = saved_div
+            let cap_params = saved_div_p
+            let acc = before.clone()
+            for c in cases {
+                cx.locals = before.clone()
+                cx.flow_nonuniform = sn || st.nonuniform
+                cx.flow_params = sp | st.params
+                cx.pend_div = saved_pend
+                cx.pend_params = saved_pend_p
+                cx.div_div = saved_div
+                cx.div_params = saved_div_p
+                u_block(m, c.body, fi, reqs, dirty, mut cx)
+                if cx.div_div { cap_div = true }
+                cap_params = cap_params | cx.div_params
+                for i in 0..acc.len() {
+                    if i < cx.locals.len() {
+                        let a = acc[i]
+                        let b = cx.locals[i]
+                        acc[i] = t_union(a, b)
+                    }
+                }
+            }
+            cx.locals = acc
+            cx.flow_nonuniform = sn
+            cx.flow_params = sp
+            cx.pend_div = saved_pend
+            cx.pend_params = saved_pend_p
+            cx.div_div = saved_div
+            cx.div_params = saved_div_p
+            if cap_div { cx.pend_div = true }
+            cx.pend_params = cx.pend_params | cap_params
+        }
+        .Return { value } => {
+            if value is .Some(e) {
+                let _ = u_eval(m, e, fi, reqs, dirty, mut cx)
+            }
+            u_mark_divergent(mut cx)
+        }
+        .Discard => u_mark_divergent(mut cx),
+        .Break | .Continue => {}
+    }
+}
+
+// ── Entry point of the analysis ──────────────────────────────────────────────
+
+pub fn cg_order_all(cg: shader_ir.CallGraph, n: u64) -> Vec<shader_ir.FuncId> {
+    let order = Vec.new<shader_ir.FuncId>()
+    let seen = Vec.filled<bool>(n, false)
+    for f in cg.order {
+        if f.index < n && !seen[f.index] {
+            seen[f.index] = true
+            order.push(f)
+        }
+    }
+    for i in 0..n {
+        if !seen[i] {
+            seen[i] = true
+            order.push(shader_ir.FuncId { index: i.to_u32() })
+        }
+    }
+    order
+}
+
+priv fn fn_direct_nonuniform(m: shader_ir.Module, fi: shader_ir.FuncId, pmask: u64) -> bool {
+    if fi.index >= m.funcs.len() { return false }
+    let out = ExprScan {}
+    scan_block(m, m.funcs[fi.index].body, mut out)
+    for g in out.globals {
+        if g.index < m.globals.len() {
+            match m.globals[g.index].space {
+                .Uniform => {}
+                _ => return true,
+            }
+        }
+    }
+    for site in out.intrinsics {
+        if is_value_nonuniform_intrinsic(site.which) {
+            return true
+        }
+    }
+    if pmask != 0u64 && !m.funcs[fi.index].params.is_empty() {
+        return true
+    }
+    false
+}
+
+/// Analyze uniformity for every function in the module, bottom-up in `cg.order`.
+/// Emits errors for derivative/texture-implicit-sample/barrier intrinsics and
+/// calls under non-uniform control flow.
+pub fn check_uniformity(m: shader_ir.Module, cg: shader_ir.CallGraph) -> Vec<shader_ir.Diagnostic> {
+    let n = m.funcs.len()
+    let diags = Vec.new<shader_ir.Diagnostic>()
+    let order = cg_order_all(cg, n)
+    let pmask = compute_param_masks(m)
+    // Value dirtiness: does a function's result depend on a non-uniform source?
+    let dirty = Vec.filled<bool>(n, false)
+    for k in 0..order.len() {
+        let f = order[k]
+        if f.index >= n { continue }
+        let pm = if f.index < pmask.len() { pmask[f.index] } else { 0u64 }
+        let d = fn_direct_nonuniform(m, f, pm)
+        if !d && f.index < cg.callees.len() {
+            for c in cg.callees[f.index] {
+                if c.index < n && dirty[c.index] {
+                    d = true
+                }
+            }
+        }
+        dirty[f.index] = d
+    }
+    // Requirements (callee summaries) computed bottom-up.
+    let reqs = Vec.new<Req>()
+    for _ in 0..n {
+        reqs.push(Req { flow: false, params: Vec.new() })
+    }
+    for k in 0..order.len() {
+        let f = order[k]
+        if f.index >= n { continue }
+        let cx = FnCtx {}
+        let pm = if f.index < pmask.len() { pmask[f.index] } else { 0u64 }
+        let bit_i: u64 = 0u64
+        for _p in m.funcs[f.index].params {
+            let bit = if bit_i < 64u64 { (pm >> bit_i) & 1u64 } else { 0u64 }
+            let is_nu = bit == 1u64
+            // Unknown helper parameters are treated as uniform but tracked as
+            // parameter-dependent, so required-uniform params propagate upward.
+            let pbits = if is_nu { 0u64 } else if bit_i < 64u64 { 1u64 << bit_i } else { 0u64 }
+            cx.locals.push(Taint { nonuniform: is_nu, params: pbits })
+            bit_i += 1u64
+        }
+        for _l in m.funcs[f.index].locals {
+            cx.locals.push(Taint {})
+        }
+        u_block(m, m.funcs[f.index].body, f, reqs, dirty, mut cx)
+        let ps = Vec.new<u32>()
+        let limit = if m.funcs[f.index].params.len() < 64u64 { m.funcs[f.index].params.len() } else { 64u64 }
+        for pi in 0..limit {
+            if ((cx.req_params >> pi) & 1u64) == 1u64 {
+                ps.push(pi.to_u32())
+            }
+        }
+        reqs[f.index] = Req { flow: cx.req_flow, params: move ps }
+        for d in move cx.diags {
+            diags.push(d)
+        }
+    }
+    diags
+}

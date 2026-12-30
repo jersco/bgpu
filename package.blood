@@ -1,0 +1,24 @@
+/// `bgpu`: zero-dependency pure-Blood GPU shader DSL, multi-backend shader compiler
+/// (GLSL ES 3.00/3.10, MSL, WGSL, SPIR-V 1.3, HLSL SM6.0), generic zero-alloc animation &
+/// shader state machine, 3D scene/mesh/render-graph batches, and opt-in host ABI adapters
+/// (e.g. Vein Door).
+Package {
+    name: "bgpu"
+    caps: []
+    test_caps: [.Fs, .Process, .Env]
+    batches: [
+        Batch { name: "dsl",     include: ["dsl/*.blood"],     exclude: ["dsl/*_tests.blood"] }
+        Batch { name: "anim",    include: ["anim/*.blood"],    exclude: ["anim/*_tests.blood"] }
+        Batch { name: "scene3d", include: ["scene3d/*.blood"], exclude: ["scene3d/*_tests.blood"] }
+        Batch { name: "graph",   include: ["graph/*.blood"],   exclude: ["graph/*_tests.blood"] }
+        Batch { name: "ir",      include: ["compiler/ir/*.blood"] }
+        Batch { name: "mesh",    include: ["mesh/*.blood"],    exclude: ["mesh/*_tests.blood"] }
+        Batch { name: "front",   include: ["compiler/front/*.blood"], exclude: ["compiler/front/*_tests.blood"] }
+        Batch { name: "check",   include: ["compiler/check/*.blood"], exclude: ["compiler/check/*_tests.blood"] }
+        Batch { name: "emit",    include: ["compiler/emit/*.blood"],  exclude: ["compiler/emit/*_tests.blood"] }
+        Batch { name: "api",     include: ["compiler/*.blood"],       exclude: ["compiler/*_tests.blood"] }
+        Batch { name: "host",    include: ["host/*.blood"],    exclude: ["host/*_tests.blood"] }
+        Batch { name: "shaders", include: ["shaders/*.blood"], exclude: ["shaders/*_tests.blood"] }
+        Batch { name: "tests",   marks: [.Test, .Leaf], include: ["**/*_tests.blood"] }
+    ]
+}

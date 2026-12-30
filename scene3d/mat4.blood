@@ -1,0 +1,310 @@
+/// Column-major 4x4 matrix for `scene3d` (column-vector convention `M * v`,
+/// translation in `c[3].xyz`). Right-handed, Y-up view spaces: the camera
+/// looks along `-Z`, so view point `(0, 0, -near)` is on the near plane.
+namespace scene3d
+
+/// Column-major matrix: `c[j]` is the image of basis vector `j`
+/// (`M * e_j == c[j]`), except for the projective row in perspective matrices.
+@derive(Copy)
+pub struct Mat4 {
+    pub c: [simd<f32, 4>; 4]
+}
+
+/// `m[row][col]` (row-major element access for determinant / inverse math).
+fn mat4_elem(m: Mat4, row: u64, col: u64) -> f32 {
+    std.simd.f32x4.to_array(m.c[col])[row]
+}
+
+/// Determinant of a row-major 3x3 given as `[a, b, c, d, e, f, g, h, i]`.
+fn det3_rows(a: [f32; 9]) -> f32 {
+    a[0] * (a[4] * a[8] - a[5] * a[7])
+        - a[1] * (a[3] * a[8] - a[5] * a[6])
+        + a[2] * (a[3] * a[7] - a[4] * a[6])
+}
+
+/// Determinant of the 3x3 minor obtained by deleting `skip_row` / `skip_col`.
+fn mat4_minor_det(m: Mat4, skip_row: u64, skip_col: u64) -> f32 {
+    let vals: [f32; 9] = [0.0; 9]
+    let k: u64 = 0u64
+    for i in 0..4u64 {
+        if i != skip_row {
+            for j in 0..4u64 {
+                if j != skip_col {
+                    vals[k] = mat4_elem(m, i, j)
+                    k += 1u64
+                }
+            }
+        }
+    }
+    det3_rows(vals)
+}
+
+/// Cofactor `C[row][col] = (-1)^(row+col) * minor(row, col)`.
+fn mat4_cofactor(m: Mat4, row: u64, col: u64) -> f32 {
+    let d = mat4_minor_det(m, row, col)
+    if ((row + col) % 2u64) == 0u64 { d } else { -d }
+}
+
+/// Four columns.
+pub fn Mat4.new(c0: simd<f32, 4>, c1: simd<f32, 4>, c2: simd<f32, 4>, c3: simd<f32, 4>) -> Mat4 {
+    Mat4 { c: [c0, c1, c2, c3] }
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        c: [
+            gpu.v4(1.0, 0.0, 0.0, 0.0),
+            gpu.v4(0.0, 1.0, 0.0, 0.0),
+            gpu.v4(0.0, 0.0, 1.0, 0.0),
+            gpu.v4(0.0, 0.0, 0.0, 1.0),
+        ]
+    }
+}
+
+/// `a * b`: applies `b` first, then `a`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        c: [
+            a.mul_vec4(b.c[0]),
+            a.mul_vec4(b.c[1]),
+            a.mul_vec4(b.c[2]),
+            a.mul_vec4(b.c[3]),
+        ]
+    }
+}
+
+/// `m * v` (columns scaled by the vector's lanes and summed).
+pub fn Mat4.mul_vec4(m: Mat4, v: simd<f32, 4>) -> simd<f32, 4> {
+    m.c[0] * std.simd.f32x4.splat(gpu.x(v))
+        + m.c[1] * std.simd.f32x4.splat(gpu.y(v))
+        + m.c[2] * std.simd.f32x4.splat(gpu.z(v))
+        + m.c[3] * std.simd.f32x4.splat(gpu.w(v))
+}
+
+/// `m * (v, 1)` as a `Vec3`, with **no** perspective divide (affine points).
+pub fn Mat4.mul_vec3(m: Mat4, v: gpu.Vec3) -> gpu.Vec3 {
+    let r = m.mul_vec4(v.to4(1.0))
+    gpu.v3(gpu.x(r), gpu.y(r), gpu.z(r))
+}
+
+/// `m * (v, 0)`: direction transform (translation column dropped).
+pub fn Mat4.mul_dir(m: Mat4, v: gpu.Vec3) -> gpu.Vec3 {
+    let r = m.mul_vec4(v.to4(0.0))
+    gpu.v3(gpu.x(r), gpu.y(r), gpu.z(r))
+}
+
+/// `m * (v, 1)` as a `Vec3`, divided by the resulting `w` (projected points).
+/// When `w == 0.0` the undivided `xyz` is returned.
+pub fn Mat4.mul_point(m: Mat4, v: gpu.Vec3) -> gpu.Vec3 {
+    let r = m.mul_vec4(v.to4(1.0))
+    let rw = gpu.w(r)
+    if rw == 0.0 {
+        gpu.v3(gpu.x(r), gpu.y(r), gpu.z(r))
+    } else {
+        gpu.v3(gpu.x(r) / rw, gpu.y(r) / rw, gpu.z(r) / rw)
+    }
+}
+
+/// Transpose: the columns of the result are the rows of `m`.
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4 {
+        c: [
+            gpu.v4(gpu.x(m.c[0]), gpu.x(m.c[1]), gpu.x(m.c[2]), gpu.x(m.c[3])),
+            gpu.v4(gpu.y(m.c[0]), gpu.y(m.c[1]), gpu.y(m.c[2]), gpu.y(m.c[3])),
+            gpu.v4(gpu.z(m.c[0]), gpu.z(m.c[1]), gpu.z(m.c[2]), gpu.z(m.c[3])),
+            gpu.v4(gpu.w(m.c[0]), gpu.w(m.c[1]), gpu.w(m.c[2]), gpu.w(m.c[3])),
+        ]
+    }
+}
+
+/// Matrix determinant (expansion along row 0 over the cofactors).
+pub fn Mat4.determinant(m: Mat4) -> f32 {
+    mat4_elem(m, 0u64, 0u64) * mat4_cofactor(m, 0u64, 0u64)
+        + mat4_elem(m, 0u64, 1u64) * mat4_cofactor(m, 0u64, 1u64)
+        + mat4_elem(m, 0u64, 2u64) * mat4_cofactor(m, 0u64, 2u64)
+        + mat4_elem(m, 0u64, 3u64) * mat4_cofactor(m, 0u64, 3u64)
+}
+
+/// Inverse via the adjugate (transposed cofactor matrix) over the determinant.
+/// `.None` when `|det| < 1e-12` (singular or near-singular).
+pub fn Mat4.inverse(m: Mat4) -> Option<Mat4> {
+    let det = m.determinant()
+    if std.f32.abs(det) < 1.0e-12 { return .None }
+    // inv[i][j] = C[j][i] / det, so column j of the inverse is row j of the
+    // cofactor matrix, scaled by 1/det.
+    .Some(Mat4 {
+        c: [
+            gpu.v4(
+                mat4_cofactor(m, 0u64, 0u64) / det,
+                mat4_cofactor(m, 0u64, 1u64) / det,
+                mat4_cofactor(m, 0u64, 2u64) / det,
+                mat4_cofactor(m, 0u64, 3u64) / det
+            ),
+            gpu.v4(
+                mat4_cofactor(m, 1u64, 0u64) / det,
+                mat4_cofactor(m, 1u64, 1u64) / det,
+                mat4_cofactor(m, 1u64, 2u64) / det,
+                mat4_cofactor(m, 1u64, 3u64) / det
+            ),
+            gpu.v4(
+                mat4_cofactor(m, 2u64, 0u64) / det,
+                mat4_cofactor(m, 2u64, 1u64) / det,
+                mat4_cofactor(m, 2u64, 2u64) / det,
+                mat4_cofactor(m, 2u64, 3u64) / det
+            ),
+            gpu.v4(
+                mat4_cofactor(m, 3u64, 0u64) / det,
+                mat4_cofactor(m, 3u64, 1u64) / det,
+                mat4_cofactor(m, 3u64, 2u64) / det,
+                mat4_cofactor(m, 3u64, 3u64) / det
+            ),
+        ]
+    })
+}
+
+/// Rotation matrix of a quaternion (see `Quat.to_mat4`).
+pub fn Mat4.from_quat(q: Quat) -> Mat4 {
+    q.to_mat4()
+}
+
+/// The 16 elements in column-major order: `[c0.xyzw, c1.xyzw, c2.xyzw, c3.xyzw]`.
+/// This is the uniform-buffer upload layout; the integrator adds the GPU
+/// bridge at the Wave-1 gate.
+pub fn Mat4.to_array16(m: Mat4) -> [f32; 16] {
+    let a0 = std.simd.f32x4.to_array(m.c[0])
+    let a1 = std.simd.f32x4.to_array(m.c[1])
+    let a2 = std.simd.f32x4.to_array(m.c[2])
+    let a3 = std.simd.f32x4.to_array(m.c[3])
+    [
+        a0[0], a0[1], a0[2], a0[3],
+        a1[0], a1[1], a1[2], a1[3],
+        a2[0], a2[1], a2[2], a2[3],
+        a3[0], a3[1], a3[2], a3[3],
+    ]
+}
+
+/// Inverse of `to_array16` (column-major `[f32; 16]` -> columns).
+pub fn Mat4.from_array16(a: [f32; 16]) -> Mat4 {
+    Mat4 {
+        c: [
+            gpu.v4(a[0], a[1], a[2], a[3]),
+            gpu.v4(a[4], a[5], a[6], a[7]),
+            gpu.v4(a[8], a[9], a[10], a[11]),
+            gpu.v4(a[12], a[13], a[14], a[15]),
+        ]
+    }
+}
+
+/// Convert to `gpu.Mat4` for shader uniform upload / CPU shader tests.
+pub fn Mat4.to_gpu(m: Mat4) -> gpu.Mat4 {
+    gpu.Mat4.new(m.c[0], m.c[1], m.c[2], m.c[3])
+}
+
+/// Convert from `gpu.Mat4`.
+pub fn Mat4.from_gpu(m: gpu.Mat4) -> Mat4 {
+    Mat4 { c: [m.c0, m.c1, m.c2, m.c3] }
+}
+
+/// Right-handed perspective projection, camera looking along `-Z`.
+///
+/// NDC depth mapping by `mode` (view-space `z == -near` / `z == -far`):
+/// * `.ZeroToOne`    -> `0.0` / `1.0`   (Vulkan / Metal / WGSL clip space)
+/// * `.ReverseZ`     -> `1.0` / `0.0`   (reversed depth, equal to the
+///   zero-to-one form with near/far swapped)
+/// * `.NegOneToOne`  -> `-1.0` / `1.0`  (legacy GL clip space)
+pub fn Mat4.perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32, mode: DepthMode) -> Mat4 {
+    let (s, co) = std.f32.sin_cos(fov_y_rad * 0.5)
+    let f = co / s
+    let (m22, m23) = match mode {
+        .ZeroToOne => (far / (near - far), near * far / (near - far)),
+        .ReverseZ => (near / (far - near), near * far / (far - near)),
+        .NegOneToOne => ((far + near) / (near - far), 2.0 * far * near / (near - far)),
+    }
+    Mat4 {
+        c: [
+            gpu.v4(f / aspect, 0.0, 0.0, 0.0),
+            gpu.v4(0.0, f, 0.0, 0.0),
+            gpu.v4(0.0, 0.0, m22, -1.0),
+            gpu.v4(0.0, 0.0, m23, 0.0),
+        ]
+    }
+}
+
+/// `.ReverseZ` perspective (depth 1 at the near plane, 0 at the far plane).
+pub fn Mat4.perspective_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    Mat4.perspective(fov_y_rad, aspect, near, far, .ReverseZ)
+}
+
+/// `.ZeroToOne` perspective (depth 0 at the near plane, 1 at the far plane).
+pub fn Mat4.perspective_zero_to_one(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    Mat4.perspective(fov_y_rad, aspect, near, far, .ZeroToOne)
+}
+
+/// Right-handed orthographic projection, camera looking along `-Z`.
+/// Depth mapping follows `mode` exactly as in `Mat4.perspective`; `w` is 1,
+/// so no perspective divide is involved.
+pub fn Mat4.ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32, mode: DepthMode) -> Mat4 {
+    let m00 = 2.0 / (right - left)
+    let m03 = -(right + left) / (right - left)
+    let m11 = 2.0 / (top - bottom)
+    let m13 = -(top + bottom) / (top - bottom)
+    let (m22, m23) = match mode {
+        .ZeroToOne => (-1.0 / (far - near), -near / (far - near)),
+        .ReverseZ => (1.0 / (far - near), far / (far - near)),
+        .NegOneToOne => (-2.0 / (far - near), -(far + near) / (far - near)),
+    }
+    Mat4 {
+        c: [
+            gpu.v4(m00, 0.0, 0.0, 0.0),
+            gpu.v4(0.0, m11, 0.0, 0.0),
+            gpu.v4(0.0, 0.0, m22, 0.0),
+            gpu.v4(m03, m13, m23, 1.0),
+        ]
+    }
+}
+
+/// View matrix looking from `eye` toward `target` with the given world up hint.
+/// Right-handed: view-space `+X` is right, `+Y` is up, `-Z` is forward.
+/// Degenerate hints (forward parallel to `up`, or `eye == target`) fall back
+/// to the world `+Y`, then `+X`, axes instead of producing NaNs.
+pub fn Mat4.look_at(eye: gpu.Vec3, target: gpu.Vec3, up: gpu.Vec3) -> Mat4 {
+    let fwd_raw = target.sub(eye)
+    let fwd = if fwd_raw.dot(fwd_raw) < 1.0e-24 { gpu.v3(0.0, 0.0, -1.0) } else { fwd_raw.normalize() }
+    let right_raw = fwd.cross(up)
+    if right_raw.dot(right_raw) < 1.0e-12 { right_raw = fwd.cross(gpu.v3(0.0, 1.0, 0.0)) }
+    if right_raw.dot(right_raw) < 1.0e-12 { right_raw = fwd.cross(gpu.v3(1.0, 0.0, 0.0)) }
+    let right = right_raw.normalize()
+    let up_v = right.cross(fwd)
+    Mat4 {
+        c: [
+            gpu.v4(right.x, up_v.x, -fwd.x, 0.0),
+            gpu.v4(right.y, up_v.y, -fwd.y, 0.0),
+            gpu.v4(right.z, up_v.z, -fwd.z, 0.0),
+            gpu.v4(-right.dot(eye), -up_v.dot(eye), fwd.dot(eye), 1.0),
+        ]
+    }
+}
+
+/// Translation matrix (offset in `c[3].xyz`).
+pub fn Mat4.translation(v: gpu.Vec3) -> Mat4 {
+    Mat4 {
+        c: [
+            gpu.v4(1.0, 0.0, 0.0, 0.0),
+            gpu.v4(0.0, 1.0, 0.0, 0.0),
+            gpu.v4(0.0, 0.0, 1.0, 0.0),
+            gpu.v4(v.x, v.y, v.z, 1.0),
+        ]
+    }
+}
+
+/// Diagonal scale matrix.
+pub fn Mat4.scaling(v: gpu.Vec3) -> Mat4 {
+    Mat4 {
+        c: [
+            gpu.v4(v.x, 0.0, 0.0, 0.0),
+            gpu.v4(0.0, v.y, 0.0, 0.0),
+            gpu.v4(0.0, 0.0, v.z, 0.0),
+            gpu.v4(0.0, 0.0, 0.0, 1.0),
+        ]
+    }
+}

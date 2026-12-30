@@ -1,0 +1,850 @@
+/// Full module validation: call graph + recursion, uniformity, stage legality,
+/// Vein Door ABI, varying linkage, resource bindings, atomics, and storage arrays.
+namespace shader_check
+
+pub fn validate_module(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
+    validate_module_with(m, shader_ir.HostAbi.vein_door())
+}
+
+pub fn validate_module_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
+    let (cg, cg_diags) = build_call_graph(m)
+    let diags = Vec.new<shader_ir.Diagnostic>()
+    for d in move cg_diags { diags.push(d) }
+    let uni = check_uniformity(m, cg)
+    for d in move uni { diags.push(d) }
+    val_entries(m, mut diags)
+    val_varyings(m, mut diags)
+    val_door(m, mut diags)
+    val_resources(m, abi, mut diags)
+    val_abi_layouts(m, mut diags)
+    val_switch_defaults(m, mut diags)
+    val_stages(m, cg, mut diags)
+    val_atomics(m, mut diags)
+    val_runtime_arrays(m, mut diags)
+    (move cg, move diags)
+}
+
+// ── Type helpers ─────────────────────────────────────────────────────────────
+
+priv fn val_type_is_integer(m: shader_ir.Module, tid: shader_ir.TypeId, depth: u32) -> bool {
+    if depth > 16u32 || tid.index >= m.types.len() { return false }
+    match m.types[tid.index].kind {
+        .Scalar(.I32) | .Scalar(.U32) => true,
+        .Vec { lane, .. } => lane == .I32 || lane == .U32,
+        .Mat { lane, .. } => lane == .I32 || lane == .U32,
+        .Array { elem, .. } => val_type_is_integer(m, elem, depth + 1u32),
+        _ => false,
+    }
+}
+
+priv fn val_type_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+    if tid.index >= m.types.len() { return false }
+    match m.types[tid.index].kind {
+        .Texture { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn val_type_eq(m: shader_ir.Module, a: shader_ir.TypeId, b: shader_ir.TypeId) -> bool {
+    if a.index >= m.types.len() || b.index >= m.types.len() { return false }
+    m.types[a.index].kind == m.types[b.index].kind
+}
+
+priv fn val_stage_bit(stage: shader_ir.Stage) -> u8 {
+    match stage {
+        .Vertex => 1u8,
+        .Fragment => 2u8,
+        .Compute => 4u8,
+    }
+}
+
+priv fn val_slot_builtin(m: shader_ir.Module, slot: shader_ir.IoSlot) -> Option<shader_ir.Builtin> {
+    match slot.builtin {
+        .Some(b) => return .Some(b),
+        .None => {}
+    }
+    match slot.source {
+        .Field { struct_, field } => {
+            if struct_.index < m.structs.len() && field < m.structs[struct_.index].fields.len() {
+                match m.structs[struct_.index].fields[field].builtin {
+                    .Some(b) => .Some(b),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn val_check_slot_builtin(
+    m: shader_ir.Module,
+    e: shader_ir.EntryPoint,
+    slot: shader_ir.IoSlot,
+    is_output: bool,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    match val_slot_builtin(m, slot) {
+        .Some(.FragCoord) => {
+            if !(e.stage == .Fragment && !is_output) {
+                diags.push(shader_ir.diag_err(
+                    "frag_coord (@builtin(frag_coord), FragCoord) is only allowed as a fragment input",
+                    e.span,
+                ))
+            }
+        }
+        .Some(.Position) => {
+            let ok = (e.stage == .Vertex && is_output) || (e.stage == .Fragment && !is_output)
+            if !ok {
+                diags.push(shader_ir.diag_err(
+                    "position (@builtin(position), Position) is only valid as a vertex output or a fragment input",
+                    e.span,
+                ))
+            }
+        }
+        _ => {}
+    }
+}
+
+// ── Entry point checks (vertex position, compute workgroup size) ─────────────
+
+priv fn val_entry_has_position_output(m: shader_ir.Module, e: shader_ir.EntryPoint) -> bool {
+    for slot in e.io.outputs {
+        if slot.builtin is .Some(.Position) { return true }
+        match slot.source {
+            .Field { struct_, field } => {
+                if struct_.index < m.structs.len() && field < m.structs[struct_.index].fields.len() {
+                    if m.structs[struct_.index].fields[field].builtin is .Some(.Position) { return true }
+                }
+            }
+            _ => {}
+        }
+    }
+    if e.func.index < m.funcs.len() {
+        match type_struct(m, m.funcs[e.func.index].result) {
+            .Some(sid) => {
+                if sid.index < m.structs.len() {
+                    for f in m.structs[sid.index].fields {
+                        if f.builtin is .Some(.Position) { return true }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    for e in m.entries {
+        match e.stage {
+            .Vertex => {
+                if !val_entry_has_position_output(m, e) {
+                    diags.push(shader_ir.diag_err(
+                        "vertex entry `${e.name}` must output @builtin(position)",
+                        e.span,
+                    ))
+                }
+            }
+            .Compute => {
+                match e.workgroup {
+                    .None => diags.push(shader_ir.diag_err(
+                        "compute entry `${e.name}` must declare @gpu.workgroup_size(x, y, z)",
+                        e.span,
+                    )),
+                    .Some(ws) => {
+                        let x = ws[0]
+                        let y = ws[1]
+                        let z = ws[2]
+                        if x == 0u32 || y == 0u32 || z == 0u32 {
+                            diags.push(shader_ir.diag_err(
+                                "compute entry `${e.name}` has a zero @gpu.workgroup_size dimension (${x}, ${y}, ${z})",
+                                e.span,
+                            ))
+                        } else {
+                            let prod = x.to_u64() * y.to_u64() * z.to_u64()
+                            if prod > 256u64 {
+                                diags.push(shader_ir.diag_err(
+                                    "compute entry `${e.name}` workgroup size product $prod exceeds 256",
+                                    e.span,
+                                ))
+                            } else if prod > 128u64 {
+                                diags.push(shader_ir.diag_warn(
+                                    "compute entry `${e.name}` workgroup size product $prod exceeds 128 (GLES 3.1 portability)",
+                                    e.span,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+            .Fragment => {}
+        }
+        if e.stage != .Compute && e.workgroup is .Some(_) {
+            diags.push(shader_ir.diag_err(
+                "@gpu.workgroup_size is only valid on compute entries",
+                e.span,
+            ))
+        }
+    }
+}
+
+// ── Varying linkage and integer flat interpolation ───────────────────────────
+
+priv fn val_entry_vs_output_struct(m: shader_ir.Module, e: shader_ir.EntryPoint) -> Option<shader_ir.StructId> {
+    if e.io.varyings is .Some(sid) { return .Some(sid) }
+    if e.func.index < m.funcs.len() {
+        match type_struct(m, m.funcs[e.func.index].result) {
+            .Some(sid) => return .Some(sid),
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn val_entry_fs_input_struct(m: shader_ir.Module, e: shader_ir.EntryPoint) -> Option<shader_ir.StructId> {
+    if e.io.varyings is .Some(sid) { return .Some(sid) }
+    for slot in e.io.inputs {
+        match slot.source {
+            .Field { struct_, .. } => return .Some(struct_),
+            .Param(i) => {
+                if e.func.index < m.funcs.len() && i.to_u64() < m.funcs[e.func.index].params.len() {
+                    let pty = m.funcs[e.func.index].params[i.to_u64()].ty
+                    match type_struct(m, pty) {
+                        .Some(sid) => {
+                            if sid.index < m.structs.len() {
+                                let s = m.structs[sid.index]
+                                if s.flags.varying { return .Some(sid) }
+                                for f in s.fields {
+                                    if f.location is .Some(_) { return .Some(sid) }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .Result => {}
+        }
+    }
+    // Fallback: an entry whose varying struct parameter is declared without
+    // explicit IoSlot sources still links by its varying-flagged struct type.
+    if e.func.index < m.funcs.len() {
+        for p in m.funcs[e.func.index].params {
+            match type_struct(m, p.ty) {
+                .Some(sid) => {
+                    if sid.index < m.structs.len() {
+                        let s = m.structs[sid.index]
+                        if s.flags.varying { return .Some(sid) }
+                        for f in s.fields {
+                            if f.location is .Some(_) { return .Some(sid) }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn val_check_integer_varying_struct(
+    m: shader_ir.Module,
+    sid: shader_ir.StructId,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    if sid.index >= m.structs.len() { return }
+    let s = m.structs[sid.index]
+    for f in s.fields {
+        if f.location is .Some(loc) {
+            if val_type_is_integer(m, f.ty, 0u32) && f.interp != .Some(.Flat) {
+                diags.push(shader_ir.diag_err(
+                    "integer varying `${f.name}` at @location($loc) in `${s.name}` must carry @interpolate(flat)",
+                    f.span,
+                ))
+            }
+        }
+    }
+}
+
+priv fn val_compare_varyings(
+    m: shader_ir.Module,
+    vs_sid: shader_ir.StructId,
+    fs_sid: shader_ir.StructId,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    if vs_sid.index >= m.structs.len() || fs_sid.index >= m.structs.len() { return }
+    let vs = m.structs[vs_sid.index]
+    let fs = m.structs[fs_sid.index]
+    for vf in vs.fields {
+        if vf.location is .Some(loc) {
+            let found = false
+            for ff in fs.fields {
+                if ff.location is .Some(fl) {
+                    if fl == loc {
+                        found = true
+                        if !val_type_eq(m, vf.ty, ff.ty) {
+                            diags.push(shader_ir.diag_err(
+                                "varying @location($loc) type mismatch: vertex `${vs.name}` field `${vf.name}` differs from fragment `${fs.name}` field `${ff.name}`",
+                                vf.span,
+                            ))
+                        }
+                    }
+                }
+            }
+            if !found {
+                diags.push(shader_ir.diag_err(
+                    "fragment input struct `${fs.name}` is missing @location($loc) output by vertex output struct `${vs.name}`",
+                    vf.span,
+                ))
+            }
+        }
+    }
+    for ff in fs.fields {
+        if ff.location is .Some(loc) {
+            let found = false
+            for vf in vs.fields {
+                if vf.location is .Some(fl) {
+                    if fl == loc { found = true }
+                }
+            }
+            if !found {
+                diags.push(shader_ir.diag_err(
+                    "fragment input struct `${fs.name}` reads @location($loc), which vertex output struct `${vs.name}` does not output",
+                    ff.span,
+                ))
+            }
+        }
+    }
+}
+
+priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    let checked = Vec.filled<bool>(m.structs.len(), false)
+    for si in 0..m.structs.len() {
+        if m.structs[si].flags.varying && !checked[si] {
+            checked[si] = true
+            val_check_integer_varying_struct(m, shader_ir.StructId { index: si.to_u32() }, mut diags)
+        }
+    }
+    for e in m.entries {
+        if e.stage == .Vertex {
+            match val_entry_vs_output_struct(m, e) {
+                .Some(sid) => {
+                    if sid.index < checked.len() && !checked[sid.index] {
+                        checked[sid.index] = true
+                        val_check_integer_varying_struct(m, sid, mut diags)
+                    }
+                }
+                .None => {
+                    for slot in e.io.outputs {
+                        if slot.location is .Some(loc) && slot.builtin is .None {
+                            if val_type_is_integer(m, slot.ty, 0u32) && slot.interp != .Some(.Flat) {
+                                diags.push(shader_ir.diag_err(
+                                    "integer varying `${slot.name}` at @location($loc) must carry @interpolate(flat)",
+                                    e.span,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        } else if e.stage == .Fragment {
+            match val_entry_fs_input_struct(m, e) {
+                .Some(sid) => {
+                    if sid.index < checked.len() && !checked[sid.index] {
+                        checked[sid.index] = true
+                        val_check_integer_varying_struct(m, sid, mut diags)
+                    }
+                }
+                .None => {
+                    for slot in e.io.inputs {
+                        if slot.location is .Some(loc) && slot.builtin is .None {
+                            if val_type_is_integer(m, slot.ty, 0u32) && slot.interp != .Some(.Flat) {
+                                diags.push(shader_ir.diag_err(
+                                    "integer varying `${slot.name}` at @location($loc) must carry @interpolate(flat)",
+                                    e.span,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ve in m.entries {
+        if ve.stage != .Vertex { continue }
+        let vs_sid = val_entry_vs_output_struct(m, ve)
+        for fe in m.entries {
+            if fe.stage != .Fragment { continue }
+            let fs_sid = val_entry_fs_input_struct(m, fe)
+            match (vs_sid, fs_sid) {
+                (.Some(a), .Some(b)) => val_compare_varyings(m, a, b, mut diags),
+                (.None, .Some(b)) => {
+                    if b.index < m.structs.len() {
+                        diags.push(shader_ir.diag_err(
+                            "fragment input struct `${m.structs[b.index].name}` has varyings, but vertex entry `${ve.name}` outputs no varying struct",
+                            fe.span,
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── Door record/shape ABI ────────────────────────────────────────────────────
+
+priv fn val_door_struct_own(
+    m: shader_ir.Module,
+    sid: shader_ir.StructId,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    if sid.index >= m.structs.len() { return }
+    let s = m.structs[sid.index]
+    let has_prev = false
+    let prev_loc: u32 = 0u32
+    let prev_name = ""
+    for f in s.fields {
+        if f.builtin is .Some(_) { continue }
+        if f.location is .None {
+            diags.push(shader_ir.diag_err(
+                "field `${f.name}` of record/shape struct `${s.name}` has no @location",
+                f.span,
+            ))
+            continue
+        }
+        let loc = f.location ?? 0u32
+        if has_prev && loc <= prev_loc {
+            diags.push(shader_ir.diag_err(
+                "`${f.name}` has @location($loc) but stands after `${prev_name}` with @location($prev_loc) in `${s.name}`: locations must strictly increase",
+                f.span,
+            ))
+        }
+        if loc > 15u32 {
+            diags.push(shader_ir.diag_err(
+                "@location($loc) of `${f.name}` in `${s.name}` is outside 0..=15",
+                f.span,
+            ))
+        }
+        has_prev = true
+        prev_loc = loc
+        prev_name = f.name.clone()
+    }
+}
+
+priv fn val_door_cross(
+    m: shader_ir.Module,
+    rid: shader_ir.StructId,
+    sid: shader_ir.StructId,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    if rid.index >= m.structs.len() || sid.index >= m.structs.len() { return }
+    let r = m.structs[rid.index]
+    let s = m.structs[sid.index]
+    for rf in r.fields {
+        if rf.location is .Some(rloc) {
+            for sf in s.fields {
+                if sf.location is .Some(sloc) {
+                    if rloc == sloc {
+                        diags.push(shader_ir.diag_err(
+                            "location $rloc is used by both record `${r.name}` and shape `${s.name}`",
+                            sf.span,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn val_door(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    let checked = Vec.filled<bool>(m.structs.len(), false)
+    let recs = Vec.new<shader_ir.StructId>()
+    let shps = Vec.new<shader_ir.StructId>()
+    for si in 0..m.structs.len() {
+        let any = m.structs[si].flags.record || m.structs[si].flags.shape
+        if any {
+            checked[si] = true
+            let id = shader_ir.StructId { index: si.to_u32() }
+            if m.structs[si].flags.record { recs.push(id) }
+            if m.structs[si].flags.shape { shps.push(id) }
+            val_door_struct_own(m, id, mut diags)
+        }
+    }
+    let paired = false
+    for e in m.entries {
+        if e.io.record is .Some(rid) {
+            if rid.index < checked.len() && !checked[rid.index] {
+                checked[rid.index] = true
+                val_door_struct_own(m, rid, mut diags)
+            }
+        }
+        if e.io.shape is .Some(sid) {
+            if sid.index < checked.len() && !checked[sid.index] {
+                checked[sid.index] = true
+                val_door_struct_own(m, sid, mut diags)
+            }
+        }
+        if e.io.record is .Some(rid) {
+            if e.io.shape is .Some(sid) {
+                paired = true
+                val_door_cross(m, rid, sid, mut diags)
+            }
+        }
+    }
+    // A module with exactly one flagged record and one flagged shape but no
+    // entry pairing them still must keep their locations disjoint.
+    if !paired && recs.len() == 1u64 && shps.len() == 1u64 {
+        let r0 = recs[0]
+        let s0 = shps[0]
+        val_door_cross(m, r0, s0, mut diags)
+    }
+}
+
+// ── Resources: textures and duplicate bindings ───────────────────────────────
+
+priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Vec<shader_ir.Diagnostic>) {
+    // C11: every Uniform/Storage/Handle global needs an explicit @binding.
+    for g in m.globals {
+        match g.space {
+            .Uniform | .Storage | .Handle => {
+                if g.binding is .None {
+                    diags.push(shader_ir.diag_err(
+                        "global `${g.name}` has no @binding",
+                        g.span,
+                    ))
+                }
+            }
+            _ => {}
+        }
+    }
+    let tex_count: u64 = 0u64
+    for g in m.globals {
+        if val_type_is_texture(m, g.ty) {
+            tex_count += 1u64
+            match g.binding {
+                .Some(b) => {
+                    if b.binding < abi.texture_binding_min || b.binding > abi.texture_binding_max {
+                        diags.push(shader_ir.diag_err(
+                            "texture `${g.name}` has @binding(${b.binding}); textures must be bound at @binding(${abi.texture_binding_min}..=${abi.texture_binding_max})",
+                            g.span,
+                        ))
+                    }
+                }
+                .None => diags.push(shader_ir.diag_err(
+                    "texture `${g.name}` has no @binding; textures must be bound at @binding(${abi.texture_binding_min}..=${abi.texture_binding_max})",
+                    g.span,
+                )),
+            }
+        }
+    }
+    if tex_count > abi.max_textures.to_u64() {
+        diags.push(shader_ir.diag_err(
+            "at most ${abi.max_textures} textures are allowed (found $tex_count)",
+            shader_ir.Span {},
+        ))
+    }
+    let keys = Vec.new<u64>()
+    let names = Vec.new<str>()
+    for g in m.globals {
+        if g.binding is .Some(b) {
+            let key = b.group.to_u64() * 1000000u64 + b.binding.to_u64()
+            let found = keys.len()
+            for k in 0..keys.len() {
+                if keys[k] == key && found == keys.len() { found = k }
+            }
+            if found < keys.len() {
+                let prev = names[found]
+                diags.push(shader_ir.diag_err(
+                    "duplicate @group(${b.group}) @binding(${b.binding}): `${g.name}` and `$prev` share a binding",
+                    g.span,
+                ))
+            } else {
+                keys.push(key)
+                names.push(g.name.clone())
+            }
+        }
+    }
+}
+
+// ── ABI struct layouts (C1–C4 diagnostics fire during validation) ───────────
+
+priv fn val_abi_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, space: shader_ir.Space) -> shader_ir.LayoutRule {
+    if sid.index >= m.structs.len() { return .Std140 }
+    let declared = m.structs[sid.index].rule
+    if declared != .Natural { return declared }
+    match space {
+        .Uniform => .Std140,
+        _ => .Std430,
+    }
+}
+
+priv fn val_abi_layouts(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    let checked = Vec.filled<bool>(m.structs.len(), false)
+    for g in m.globals {
+        match g.space {
+            .Uniform | .Storage => {}
+            _ => continue,
+        }
+        if g.ty.index >= m.types.len() { continue }
+        match m.types[g.ty.index].kind {
+            .Struct(sid) => {
+                if sid.index < checked.len() && !checked[sid.index] {
+                    checked[sid.index] = true
+                    let rule = val_abi_effective_rule(m, sid, g.space)
+                    let (_, lay_diags) = compute_layout(m, sid, rule)
+                    for d in move lay_diags { diags.push(d) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ── Switch default case (WGSL requires one; validator enforces it) ──────────
+
+priv fn val_switch_block(m: shader_ir.Module, b: shader_ir.BlockId, mut diags: Vec<shader_ir.Diagnostic>) {
+    if b.index >= m.blocks.len() { return }
+    for s in m.blocks[b.index].stmts {
+        val_switch_stmt(m, s, mut diags)
+    }
+}
+
+priv fn val_switch_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut diags: Vec<shader_ir.Diagnostic>) {
+    if sid.index >= m.stmts.len() { return }
+    let span = m.stmts[sid.index].span
+    match m.stmts[sid.index].kind {
+        .If { then_, else_, .. } => {
+            val_switch_block(m, then_, mut diags)
+            if else_ is .Some(eb) { val_switch_block(m, eb, mut diags) }
+        }
+        .For { init, update, body, .. } => {
+            if init is .Some(st) { val_switch_stmt(m, st, mut diags) }
+            if update is .Some(st) { val_switch_stmt(m, st, mut diags) }
+            val_switch_block(m, body, mut diags)
+        }
+        .While { body, .. } => val_switch_block(m, body, mut diags),
+        .Switch { cases, .. } => {
+            let has_default = false
+            for c in cases {
+                if c.is_default { has_default = true }
+            }
+            if !has_default {
+                diags.push(shader_ir.diag_err(
+                    "switch statement has no default case",
+                    span,
+                ))
+            }
+            for c in cases {
+                val_switch_block(m, c.body, mut diags)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn val_switch_defaults(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    for f in m.funcs {
+        val_switch_block(m, f.body, mut diags)
+    }
+}
+
+// ── Stage legality ───────────────────────────────────────────────────────────
+
+priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<shader_ir.Diagnostic>) {
+    let n = m.funcs.len()
+    let masks = Vec.filled<u8>(n, 0u8)
+    for fi in 0..n {
+        match m.funcs[fi].stage {
+            .Some(st) => masks[fi] = masks[fi] | val_stage_bit(st),
+            .None => {}
+        }
+    }
+    for e in m.entries {
+        if e.func.index < n {
+            masks[e.func.index] = masks[e.func.index] | val_stage_bit(e.stage)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for fi in 0..n {
+            let mk = masks[fi]
+            if mk == 0u8 || fi >= cg.callees.len() { continue }
+            for c in cg.callees[fi] {
+                if c.index < n {
+                    let before = masks[c.index]
+                    let after = before | mk
+                    if after != before {
+                        masks[c.index] = after
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    // Fragment-only builtins declared on entry IO slots.
+    for e in m.entries {
+        if e.stage != .Fragment {
+            for slot in e.io.inputs {
+                match slot.builtin {
+                    .Some(.FrontFacing) => diags.push(shader_ir.diag_err(
+                        "front_facing is only allowed in fragment shaders",
+                        e.span,
+                    )),
+                    _ => {}
+                }
+            }
+            for slot in e.io.outputs {
+                match slot.builtin {
+                    .Some(.FrontFacing) => diags.push(shader_ir.diag_err(
+                        "front_facing is only allowed in fragment shaders",
+                        e.span,
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // FragCoord is fragment-input-only; Position is a vertex output or a
+    // fragment input (never a vertex/compute input or a fragment output).
+    for e in m.entries {
+        for slot in e.io.inputs {
+            val_check_slot_builtin(m, e, slot, false, mut diags)
+        }
+        for slot in e.io.outputs {
+            val_check_slot_builtin(m, e, slot, true, mut diags)
+        }
+    }
+    for fi in 0..n {
+        let mk = masks[fi]
+        if mk == 0u8 { continue }
+        let out = ExprScan {}
+        scan_block(m, m.funcs[fi].body, mut out)
+        if out.discards.len() > 0u64 && (mk & 5u8) != 0u8 {
+            diags.push(shader_ir.diag_err(
+                "discard is only allowed in fragment shaders",
+                out.discards[0],
+            ))
+        }
+        for site in out.intrinsics {
+            match site.which {
+                .Dpdx | .Dpdy | .Fwidth => {
+                    if (mk & 5u8) != 0u8 {
+                        let nm = flow_intrinsic_name(site.which)
+                        diags.push(shader_ir.diag_err(
+                            "`$nm` is only allowed in fragment shaders",
+                            site.span,
+                        ))
+                    }
+                }
+                .WorkgroupBarrier | .StorageBarrier | .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub
+                | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr | .AtomicXor | .AtomicExchange | .AtomicCas => {
+                    if (mk & 3u8) != 0u8 {
+                        let nm = if is_atomic_intrinsic(site.which) { "atomic operation" } else { flow_intrinsic_name(site.which) }
+                        diags.push(shader_ir.diag_err(
+                            "`$nm` is only allowed in compute shaders",
+                            site.span,
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+        for b in out.builtin_reads {
+            match b {
+                .FrontFacing => {
+                    if (mk & 5u8) != 0u8 {
+                        diags.push(shader_ir.diag_err(
+                            "front_facing is only allowed in fragment shaders",
+                            m.funcs[fi].span,
+                        ))
+                    }
+                }
+                .FragCoord => {
+                    if (mk & 5u8) != 0u8 {
+                        diags.push(shader_ir.diag_err(
+                            "frag_coord (@builtin(frag_coord), FragCoord) is only allowed as a fragment input",
+                            m.funcs[fi].span,
+                        ))
+                    }
+                }
+                .Position => {
+                    if (mk & 4u8) != 0u8 {
+                        diags.push(shader_ir.diag_err(
+                            "position (@builtin(position), Position) is only valid as a vertex output or a fragment input",
+                            m.funcs[fi].span,
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+        for g in out.globals {
+            if g.index < m.globals.len() {
+                match m.globals[g.index].space {
+                    .Workgroup => {
+                        if (mk & 3u8) != 0u8 {
+                            let nm = m.globals[g.index].name
+                            diags.push(shader_ir.diag_err(
+                                "workgroup memory `$nm` is only allowed in compute shaders",
+                                m.funcs[fi].span,
+                            ))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ── Atomics and runtime-sized arrays ─────────────────────────────────────────
+
+priv fn val_atomics(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    for ti in 0..m.types.len() {
+        match m.types[ti].kind {
+            .Atomic(lane) => {
+                match lane {
+                    .U32 | .I32 => {}
+                    _ => diags.push(shader_ir.diag_err(
+                        "atomics must be 32-bit (u32 or i32)",
+                        shader_ir.Span {},
+                    )),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn val_runtime_arrays(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+    for si in 0..m.structs.len() {
+        let s = m.structs[si]
+        let n = s.fields.len()
+        for i in 0..n {
+            let f = s.fields[i]
+            if f.ty.index >= m.types.len() { continue }
+            match m.types[f.ty.index].kind {
+                .Array { len, .. } => {
+                    if len is .None {
+                        if i + 1u64 != n {
+                            diags.push(shader_ir.diag_err(
+                                "runtime-sized array field `${f.name}` must be the last field of a storage struct",
+                                f.span,
+                            ))
+                        } else if s.rule != .Std430 {
+                            diags.push(shader_ir.diag_err(
+                                "runtime-sized array field `${f.name}` is only allowed as the last field of a std430 storage struct",
+                                f.span,
+                            ))
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

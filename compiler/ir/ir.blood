@@ -1,0 +1,669 @@
+/// Canonical typed structured shader IR, spans, diagnostics, and analysis result structs.
+/// Pure Blood, zero external dependencies (`caps: []`).
+namespace shader_ir
+
+// ── Spans & Diagnostics ──────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub file: u32 = 0u32
+    pub start: u32 = 0u32
+    pub end: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Error
+    Warning
+}
+
+pub struct Note {
+    pub message: str
+    pub span: Option<Span> = .None
+}
+
+pub struct Diagnostic {
+    pub severity: Severity = .Error
+    pub message: str
+    pub span: Span = Span {}
+    pub notes: Vec<Note> = []
+}
+
+pub fn diag_err(move message: str, span: Span) -> Diagnostic {
+    Diagnostic { severity: .Error, message: move message, span, notes: [] }
+}
+
+pub fn diag_warn(move message: str, span: Span) -> Diagnostic {
+    Diagnostic { severity: .Warning, message: move message, span, notes: [] }
+}
+
+// ── Arena Handle IDs ─────────────────────────────────────────────────────────
+
+@derive(Copy, Eq) pub struct TypeId { pub index: u32 }
+@derive(Copy, Eq) pub struct StructId { pub index: u32 }
+@derive(Copy, Eq) pub struct GlobalId { pub index: u32 }
+@derive(Copy, Eq) pub struct ConstId { pub index: u32 }
+@derive(Copy, Eq) pub struct FuncId { pub index: u32 }
+@derive(Copy, Eq) pub struct LocalId { pub index: u32 }
+@derive(Copy, Eq) pub struct BlockId { pub index: u32 }
+@derive(Copy, Eq) pub struct StmtId { pub index: u32 }
+@derive(Copy, Eq) pub struct ExprId { pub index: u32 }
+
+// ── Types & Layouts ──────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum Scalar {
+    Bool
+    F32
+    I32
+    U32
+}
+
+@derive(Copy, Eq)
+pub enum TexDim {
+    D1
+    D2
+    D3
+    Cube
+}
+
+@derive(Copy, Eq)
+pub enum TypeKind {
+    Void
+    Scalar(Scalar)
+    Vec { lane: Scalar, width: u8 }
+    Mat { cols: u8, rows: u8, lane: Scalar }
+    Array { elem: TypeId, len: Option<u32> }
+    Struct(StructId)
+    Texture { dim: TexDim, arrayed: bool, depth: bool, sampled: bool }
+    Sampler { comparison: bool }
+    Atomic(Scalar)
+}
+
+@derive(Copy, Eq)
+pub struct Type {
+    pub kind: TypeKind
+}
+
+@derive(Copy, Eq)
+pub enum LayoutRule {
+    Natural
+    Packed
+    Std140
+    Std430
+    WgslUniform
+}
+
+@derive(Copy, Eq)
+pub enum Interp {
+    Flat
+    NoPerspective
+}
+
+@derive(Copy, Eq)
+pub enum PackedKind {
+    Float32
+    Float16
+    Uint32
+    Sint32
+    Uint16
+    Sint16
+    Unorm16
+    Unorm8
+    Snorm8
+    Uint8
+    Sint8
+    Snorm16
+}
+
+@derive(Copy, Eq)
+pub enum Builtin {
+    Position
+    VertexIndex
+    InstanceIndex
+    FrontFacing
+    FragDepth
+    LocalInvocationId
+    LocalInvocationIndex
+    WorkgroupId
+    NumWorkgroups
+    GlobalInvocationId
+    FragCoord
+}
+
+@derive(Copy, Eq)
+pub struct StructFlags {
+    pub record: bool = false
+    pub shape: bool = false
+    pub varying: bool = false
+    pub frag_out: bool = false
+}
+
+pub struct FieldDef {
+    pub name: str
+    pub ty: TypeId
+    pub span: Span = Span {}
+    pub location: Option<u32> = .None
+    pub builtin: Option<Builtin> = .None
+    pub interp: Option<Interp> = .None
+    pub packed: Option<PackedKind> = .None
+    pub is_discard: bool = false
+    pub offset: u32 = 0u32
+    pub size: u32 = 0u32
+}
+
+pub struct StructDef {
+    pub name: str
+    pub span: Span = Span {}
+    pub rule: LayoutRule = .Natural
+    pub fields: Vec<FieldDef> = []
+    pub flags: StructFlags = StructFlags {}
+}
+
+// ── Globals, Bindings & Constants ────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub struct Binding {
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub enum Space {
+    Uniform
+    Storage
+    Private
+    Workgroup
+    Handle
+}
+
+@derive(Copy, Eq)
+pub enum Access {
+    Read
+    ReadWrite
+}
+
+pub struct Global {
+    pub name: str
+    pub span: Span = Span {}
+    pub ty: TypeId
+    pub space: Space
+    pub binding: Option<Binding> = .None
+    pub access: Access = .Read
+    pub init: Option<ExprId> = .None
+}
+
+pub enum ConstValue {
+    Bool(bool)
+    F32(f32)
+    I32(i32)
+    U32(u32)
+    Vec(Vec<ConstValue>)
+    Mat(Vec<ConstValue>)
+    Array(Vec<ConstValue>)
+    Struct(Vec<ConstValue>)
+}
+
+pub struct ConstDef {
+    pub name: str
+    pub span: Span = Span {}
+    pub ty: TypeId
+    pub value: ConstValue
+}
+
+// ── Functions, Statements & Expressions ──────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Vertex
+    Fragment
+    Compute
+}
+
+pub struct Param {
+    pub name: str
+    pub ty: TypeId
+    pub by_ref: bool = false
+    pub span: Span = Span {}
+}
+
+pub struct Local {
+    pub name: str
+    pub ty: TypeId
+    pub span: Span = Span {}
+}
+
+pub struct Block {
+    pub stmts: Vec<StmtId> = []
+    pub span: Span = Span {}
+}
+
+@derive(Copy, Eq)
+pub enum AssignOp {
+    Assign
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+}
+
+pub struct SwitchCase {
+    pub selectors: Vec<i32> = []
+    pub is_default: bool = false
+    pub body: BlockId
+    pub span: Span = Span {}
+}
+
+pub enum StmtKind {
+    Let { local: LocalId, init: ExprId }
+    Var { local: LocalId, init: Option<ExprId> }
+    Assign { target: ExprId, op: AssignOp, value: ExprId }
+    Expr(ExprId)
+    If { cond: ExprId, then_: BlockId, else_: Option<BlockId> }
+    For { init: Option<StmtId>, cond: Option<ExprId>, update: Option<StmtId>, body: BlockId }
+    While { cond: ExprId, body: BlockId }
+    Switch { scrutinee: ExprId, cases: Vec<SwitchCase> }
+    Break
+    Continue
+    Return { value: Option<ExprId> }
+    Discard
+}
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span = Span {}
+}
+
+@derive(Copy)
+pub enum Literal {
+    Bool(bool)
+    F32(f32)
+    I32(i32)
+    U32(u32)
+}
+
+@derive(Copy, Eq)
+pub enum ConvertKind {
+    Convert
+    Bitcast
+}
+
+@derive(Copy, Eq)
+pub enum ConstructKind {
+    Vector
+    Matrix
+    Array
+    Struct(StructId)
+}
+
+@derive(Copy, Eq)
+pub enum UnaryOp {
+    Neg
+    Not
+    BitNot
+}
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    LogicalAnd
+    LogicalOr
+}
+
+@derive(Copy, Eq)
+pub enum Intrinsic {
+    // Math
+    Abs
+    Sign
+    Floor
+    Ceil
+    Fract
+    Trunc
+    Round
+    Sqrt
+    InverseSqrt
+    Exp
+    Exp2
+    Log
+    Log2
+    Pow
+    Sin
+    Cos
+    Tan
+    Asin
+    Acos
+    Atan
+    Atan2
+    Min
+    Max
+    Clamp
+    Mix
+    Step
+    Smoothstep
+    Fma
+    Distance
+    Length
+    Normalize
+    Dot
+    Cross
+    Reflect
+    All
+    Any
+    // Derivatives (fragment, uniform flow required)
+    Dpdx
+    Dpdy
+    Fwidth
+    // Textures
+    TextureSample
+    TextureSampleLevel
+    TextureSampleBias
+    TextureSampleGrad
+    TextureDimensions
+    TextureSampleCompare
+    TextureSampleCompareLevel
+    // Packing
+    Unpack2x16snorm
+    Pack2x16snorm
+    // Phase 2 Compute & Atomics
+    WorkgroupBarrier
+    StorageBarrier
+    AtomicLoad
+    AtomicStore
+    AtomicAdd
+    AtomicSub
+    AtomicMin
+    AtomicMax
+    AtomicAnd
+    AtomicOr
+    AtomicXor
+    AtomicExchange
+    AtomicCas
+}
+
+pub enum ExprKind {
+    Literal(Literal)
+    Local(LocalId)
+    Global(GlobalId)
+    Const(ConstId)
+    Field { base: ExprId, field: u32 }
+    Swizzle { base: ExprId, parts: Vec<u8> }
+    Index { base: ExprId, index: ExprId }
+    Call { func: FuncId, args: Vec<ExprId> }
+    Intrinsic { which: Intrinsic, args: Vec<ExprId> }
+    Convert { value: ExprId, from: TypeId, kind: ConvertKind }
+    Construct { kind: ConstructKind, args: Vec<ExprId> }
+    Unary { op: UnaryOp, value: ExprId }
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId }
+    Select { cond: ExprId, accept: ExprId, reject: ExprId }
+    Zero
+}
+
+pub struct Expr {
+    pub kind: ExprKind
+    pub ty: TypeId
+    pub span: Span = Span {}
+}
+
+pub struct Function {
+    pub name: str
+    pub span: Span = Span {}
+    pub params: Vec<Param> = []
+    pub result: TypeId
+    pub body: BlockId
+    pub locals: Vec<Local> = []
+    pub stage: Option<Stage> = .None
+}
+
+// ── Entry Points & IO ────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum IoSource {
+    Param(u32)
+    Field { struct_: StructId, field: u32 }
+    Result
+}
+
+pub struct IoSlot {
+    pub name: str
+    pub ty: TypeId
+    pub source: IoSource
+    pub location: Option<u32> = .None
+    pub builtin: Option<Builtin> = .None
+    pub interp: Option<Interp> = .None
+}
+
+pub struct EntryIo {
+    pub record: Option<StructId> = .None
+    pub shape: Option<StructId> = .None
+    pub varyings: Option<StructId> = .None
+    pub inputs: Vec<IoSlot> = []
+    pub outputs: Vec<IoSlot> = []
+}
+
+pub struct EntryPoint {
+    pub stage: Stage
+    pub name: str
+    pub func: FuncId
+    pub io: EntryIo = EntryIo {}
+    pub workgroup: Option<[u32; 3]> = .None
+    pub span: Span = Span {}
+}
+
+// ── Module Container & Builder Helpers ───────────────────────────────────────
+
+pub struct Module {
+    pub types: Vec<Type> = []
+    pub structs: Vec<StructDef> = []
+    pub consts: Vec<ConstDef> = []
+    pub globals: Vec<Global> = []
+    pub funcs: Vec<Function> = []
+    pub entries: Vec<EntryPoint> = []
+    pub exprs: Vec<Expr> = []
+    pub stmts: Vec<Stmt> = []
+    pub blocks: Vec<Block> = []
+    pub sources: Vec<str> = []
+}
+
+pub fn Module.new() -> Module { Module {} }
+
+pub fn Module.add_type(mut m: Module, kind: TypeKind) -> TypeId {
+    for i in 0u64..m.types.len() {
+        if m.types[i].kind == kind { return TypeId { index: i.to_u32() } }
+    }
+    let idx = m.types.len().to_u32()
+    m.types.push(Type { kind })
+    TypeId { index: idx }
+}
+
+pub fn Module.add_struct(mut m: Module, move s: StructDef) -> StructId {
+    let idx = m.structs.len().to_u32()
+    m.structs.push(move s)
+    StructId { index: idx }
+}
+
+pub fn Module.add_const(mut m: Module, move c: ConstDef) -> ConstId {
+    let idx = m.consts.len().to_u32()
+    m.consts.push(move c)
+    ConstId { index: idx }
+}
+
+pub fn Module.add_global(mut m: Module, move g: Global) -> GlobalId {
+    let idx = m.globals.len().to_u32()
+    m.globals.push(move g)
+    GlobalId { index: idx }
+}
+
+pub fn Module.add_func(mut m: Module, move f: Function) -> FuncId {
+    let idx = m.funcs.len().to_u32()
+    m.funcs.push(move f)
+    FuncId { index: idx }
+}
+
+pub fn Module.add_expr(mut m: Module, move e: Expr) -> ExprId {
+    let idx = m.exprs.len().to_u32()
+    m.exprs.push(move e)
+    ExprId { index: idx }
+}
+
+pub fn Module.add_stmt(mut m: Module, move s: Stmt) -> StmtId {
+    let idx = m.stmts.len().to_u32()
+    m.stmts.push(move s)
+    StmtId { index: idx }
+}
+
+pub fn Module.add_block(mut m: Module, move b: Block) -> BlockId {
+    let idx = m.blocks.len().to_u32()
+    m.blocks.push(move b)
+    BlockId { index: idx }
+}
+
+// ── Shared Analysis Result Structs (used by shader_check & shader_emit) ──────
+
+@derive(Copy, Eq)
+pub struct FieldLayout {
+    pub offset: u32
+    pub size: u32
+    pub align: u32
+}
+
+pub struct StructLayout {
+    pub size: u32
+    pub align: u32
+    pub fields: Vec<FieldLayout> = []
+}
+
+pub struct MslFieldPlan {
+    pub pad_before: u32 = 0u32
+    pub use_packed_float3: bool = false
+    pub offset: u32 = 0u32
+    pub emitted_size: u32 = 0u32
+}
+
+pub struct MslStructPlan {
+    pub fields: Vec<MslFieldPlan> = []
+    pub tail_pad: u32 = 0u32
+    pub total_size: u32 = 0u32
+}
+
+pub struct CallGraph {
+    pub callees: Vec<Vec<FuncId>> = []
+    pub callers: Vec<Vec<FuncId>> = []
+    pub order: Vec<FuncId> = []
+}
+
+pub struct Needs {
+    pub funcs: Vec<bool> = []
+    pub globals: Vec<bool> = []
+    pub consts: Vec<bool> = []
+    pub structs: Vec<bool> = []
+}
+
+// ── Shared PackedKind Helpers ────────────────────────────────────────────────
+
+pub fn packed_scalar_bytes(p: PackedKind) -> u32 {
+    match p {
+        .Float32 | .Uint32 | .Sint32 => 4u32
+        .Float16 | .Uint16 | .Sint16 | .Unorm16 | .Snorm16 => 2u32
+        .Unorm8 | .Snorm8 | .Uint8 | .Sint8 => 1u32
+    }
+}
+
+pub fn packed_name(p: PackedKind) -> str {
+    match p {
+        .Float32 => "float32"
+        .Float16 => "float16"
+        .Uint32 => "uint32"
+        .Sint32 => "sint32"
+        .Uint16 => "uint16"
+        .Sint16 => "sint16"
+        .Unorm16 => "unorm16"
+        .Unorm8 => "unorm8"
+        .Snorm8 => "snorm8"
+        .Uint8 => "uint8"
+        .Sint8 => "sint8"
+        .Snorm16 => "snorm16"
+    }
+}
+
+// ── Configurable Host ABI Profile & Reflection ───────────────────────────────
+
+@derive(Copy, Eq)
+pub enum DepthRange {
+    ZeroToOne
+    NegOneToOne
+}
+
+@derive(Copy, Eq)
+pub struct HostAbi {
+    /// Target clip-space Z convention (authoritative from Wave 1).
+    pub depth_range: DepthRange = .ZeroToOne
+    /// Target GLSL ES version (300 default; compute forces >= 310 at emit).
+    pub glsl_es_version: u32 = 300u32
+    /// Suffix GLSL uniform block names with `_{vs,fs,cs}` (e.g. `door_vs`).
+    pub glsl_stage_suffix_ubos: bool = false
+    /// Rename GLSL textures at bindings >= `texture_binding_min` to `picture<b-min>_{stage}`.
+    pub glsl_vein_picture_names: bool = false
+    /// Use Vein's Metal slot map (0->buf2, 3->buf3, 2->buf5, 1->samp0, 2->samp1, 4+n->texN).
+    /// When false, Metal uses direct binding numbers (`buffer(b)`, `sampler(b)`, `texture(b)`).
+    pub msl_vein_slots: bool = false
+    /// Allowed texture binding range (generic: 0..=255; Vein Door: 4..=11).
+    pub texture_binding_min: u32 = 0u32
+    pub texture_binding_max: u32 = 255u32
+    pub max_textures: u32 = 32u32
+}
+
+pub fn HostAbi.generic() -> HostAbi { HostAbi {} }
+
+pub fn HostAbi.vein_door() -> HostAbi {
+    HostAbi {
+        depth_range: .NegOneToOne
+        glsl_es_version: 300u32
+        glsl_stage_suffix_ubos: true
+        glsl_vein_picture_names: true
+        msl_vein_slots: true
+        texture_binding_min: 4u32
+        texture_binding_max: 11u32
+        max_textures: 8u32
+    }
+}
+
+pub struct BindingEntry {
+    pub name: str
+    pub space: Space
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub ty: TypeId
+    pub struct_: Option<StructId> = .None
+    pub access: Access = .Read
+    pub layout_size: u32 = 0u32
+    pub layout_align: u32 = 0u32
+    pub glsl_name: str = ""
+    pub msl_buffer: u32 = 0u32
+    pub msl_texture: u32 = 0u32
+    pub msl_sampler: u32 = 0u32
+}
+
+pub struct BindingTable {
+    pub entries: Vec<BindingEntry> = []
+}

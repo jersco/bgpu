@@ -1,0 +1,574 @@
+namespace render_graph
+
+// Data-driven render graph: targets and passes are declared once, then
+// compile() culls dead passes, topologically sorts the live ones,
+// hazard-checks the order, allocates transient targets into reusable
+// physical slots, and emits the per-pass state transitions a GPU driver
+// must perform. 100% self-contained (caps: []): no imports at all.
+
+/// A render-graph diagnostic. `pass` is the offending pass index (or, for a
+/// dependency cycle, a pass that is part of the cycle); `0` when no single
+/// pass applies.
+pub struct GDiag {
+    pub message: str,
+    pub pass: u32 = 0u32,
+    pub is_error: bool = true,
+}
+
+/// Error diagnostic constructor.
+pub fn GDiag.error(message: str, pass: u32) -> GDiag {
+    GDiag { message: message.clone(), pass, is_error: true }
+}
+
+/// Pixel formats a graph target may use.
+@derive(Copy, Eq)
+pub enum Format {
+    Rgba8,
+    Rgba16F,
+    Rg16F,
+    R32F,
+    Depth32F,
+    Depth24,
+}
+
+/// Logical class of a graph target.
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Color,
+    Depth,
+    Storage,
+}
+
+/// How a pass touches a target.
+@derive(Copy, Eq)
+pub enum AccessKind {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// Kind of graph pass.
+@derive(Copy, Eq)
+pub enum PassKind {
+    Render,
+    ShadowDepth,
+    Compute,
+    Copy,
+    Present,
+}
+
+/// GPU-side layout state a target must be in for a given access.
+@derive(Copy, Eq)
+pub enum TargetState {
+    Undefined,
+    ColorWrite,
+    DepthWrite,
+    SampledRead,
+    StorageRead,
+    StorageWrite,
+    TransferRead,
+    Present,
+}
+
+/// A named render target (transient or `external`).
+pub struct TargetDesc {
+    pub name: str,
+    pub kind: TargetKind,
+    pub format: Format,
+    pub wide: u32,
+    pub high: u32,
+    pub samples: u32 = 1u32,
+    /// Swapchain/screen target: never culled and never aliased.
+    pub external: bool = false,
+}
+
+/// One pass's use of one target.
+@derive(Copy, Eq)
+pub struct TargetUse {
+    pub target: u32,
+    pub access: AccessKind,
+}
+
+/// One pass: reads/writes target uses plus opaque host handles.
+pub struct PassDesc {
+    pub name: str,
+    pub kind: PassKind,
+    pub reads: Vec<TargetUse> = [],
+    pub writes: Vec<TargetUse> = [],
+    /// Opaque host shader handle.
+    pub shader: u32 = 0u32,
+    /// Opaque host mesh handle (Render/ShadowDepth).
+    pub mesh: u32 = 0u32,
+    /// Compute dispatch groups `(x, y, z)`.
+    pub groups: [u32; 3] = [1u32, 1u32, 1u32],
+}
+
+/// The declared graph: targets and passes in declaration order. Pass and
+/// target indices are positions in these vectors.
+pub struct RenderGraph {
+    pub targets: Vec<TargetDesc>,
+    pub passes: Vec<PassDesc>,
+}
+
+/// Empty graph.
+pub fn RenderGraph.new() -> RenderGraph {
+    RenderGraph { targets: [], passes: [] }
+}
+
+/// Appends a target; returns its index.
+pub fn RenderGraph.add_target(mut g: RenderGraph, d: TargetDesc) -> u32 {
+    let idx = g.targets.len().to_u32()
+    g.targets.push(d.clone())
+    idx
+}
+
+/// Appends a pass; returns its index.
+pub fn RenderGraph.add_pass(mut g: RenderGraph, p: PassDesc) -> u32 {
+    let idx = g.passes.len().to_u32()
+    g.passes.push(p.clone())
+    idx
+}
+
+/// A required layout change for `target` before `to_pass` runs. `from_pass`
+/// is the last pass that touched the target (or `to_pass` itself for the
+/// first, `Undefined`-state transition).
+@derive(Copy, Eq)
+pub struct Transition {
+    pub target: u32,
+    pub from_pass: u32,
+    pub to_pass: u32,
+    pub from_state: TargetState,
+    pub to_state: TargetState,
+}
+
+/// Physical slot a target is allocated into. Reused slots hold disjoint
+/// lifetimes; `offset_bytes` is always `0` (whole-slot reuse).
+@derive(Copy, Eq)
+pub struct Allocation {
+    pub target: u32,
+    pub slot: u32,
+    pub offset_bytes: u32,
+    pub size_bytes: u32,
+}
+
+/// The result of [[compile]]: execution order, culling, barriers,
+/// allocations, and every diagnostic raised along the way.
+pub struct CompiledGraph {
+    /// Topo-sorted live pass indices, in execution order.
+    pub order: Vec<u32> = [],
+    /// Per original pass index: `true` when the pass was culled as dead.
+    pub culled: Vec<bool> = [],
+    pub transitions: Vec<Transition> = [],
+    pub allocations: Vec<Allocation> = [],
+    pub diagnostics: Vec<GDiag> = [],
+}
+
+/// Decimal text for a `u32` (shared by diagnostics and the driver trace).
+pub fn u32_str(x: u32) -> str {
+    let s = ""
+    s.push_u64(x.to_u64())
+    s
+}
+
+/// Name of pass `idx`, or `"<unknown>"` when out of range.
+priv fn pass_name(g: RenderGraph, idx: u32) -> str {
+    if idx.to_u64() < g.passes.len() { g.passes[idx].name.clone() } else { "<unknown>".clone() }
+}
+
+/// Name of target `idx`, or `"<unknown>"` when out of range.
+priv fn target_name(g: RenderGraph, idx: u32) -> str {
+    if idx.to_u64() < g.targets.len() { g.targets[idx].name.clone() } else { "<unknown>".clone() }
+}
+
+/// All passes (in declaration order) that write `target`.
+priv fn writers_of(g: RenderGraph, target: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for pi in 0..g.passes.len() {
+        for wu in g.passes[pi].writes {
+            if wu.target == target && wu.access != .Read {
+                out.push(pi.to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// Whether `target` is in `v`.
+priv fn contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Topological sort (Kahn, declaration-order tiebreak)
+// ---------------------------------------------------------------------------
+
+/// Kahn topological sort over the included passes. Edges run writer ->
+/// reader for every target (raw dependencies only), so mutual reader/writer
+/// cycles surface as errors even when declaration order alone would be
+/// acyclic. Ties break toward the lowest declaration index, making the
+/// order fully deterministic. On a cycle the returned order holds the
+/// passes that could still be scheduled and `diags` names one pass that is
+/// part of the cycle.
+priv fn topo_over(g: RenderGraph, include: Vec<bool>) -> (Vec<u32>, Vec<GDiag>) {
+    let n = g.passes.len()
+    let succ = Vec.new<Vec<u32>>()
+    for _ in 0..n {
+        succ.push(Vec.new<u32>())
+    }
+    let indeg = Vec.filled<u32>(n, 0u32)
+    for ri in 0..n {
+        if ri >= include.len() || !include[ri] { continue }
+        for ru in g.passes[ri].reads {
+            if ru.access == .Write { continue }
+            if ru.target.to_u64() >= g.targets.len() { continue }
+            for w in writers_of(g, ru.target) {
+                if w == ri.to_u32() { continue }
+                if w.to_u64() >= n || !include[w] { continue }
+                if !contains_u32(succ[w], ri.to_u32()) {
+                    succ[w].push(ri.to_u32())
+                    indeg[ri] += 1u32
+                }
+            }
+        }
+    }
+
+    let done = Vec.filled<bool>(n, false)
+    let order = Vec.new<u32>()
+    let included: u64 = 0u64
+    for i in 0..n {
+        if i < include.len() && include[i] { included += 1u64 }
+    }
+    while order.len() < included {
+        let pick: u64 = 0u64
+        let found: bool = false
+        for i in 0..n {
+            if i < include.len() && include[i] && !done[i] && indeg[i] == 0u32 && !found {
+                pick = i
+                found = true
+            }
+        }
+        if !found { break }
+        done[pick] = true
+        order.push(pick.to_u32())
+        for s in succ[pick] {
+            indeg[s] = indeg[s] - 1u32
+        }
+    }
+
+    let diags = Vec.new<GDiag>()
+    if order.len() < included {
+        // Every unscheduled pass still has an unscheduled predecessor, so
+        // walking predecessors must eventually revisit a node: that node is
+        // on a dependency cycle.
+        let start: u64 = 0u64
+        let have_start: bool = false
+        for i in 0..n {
+            if i < include.len() && include[i] && !done[i] && !have_start {
+                start = i
+                have_start = true
+            }
+        }
+        let cycle_pass: u32 = start.to_u32()
+        let visited = Vec.new<u32>()
+        let cur: u32 = start.to_u32()
+        let steps: u64 = 0u64
+        let stuck: bool = false
+        while steps <= n && !stuck {
+            if contains_u32(visited, cur) {
+                cycle_pass = cur
+                stuck = true
+            } else {
+                visited.push(cur)
+                let pred: u32 = 0u32
+                let have_pred: bool = false
+                for i in 0..n {
+                    if i < include.len() && include[i] && !done[i] && !have_pred && contains_u32(succ[i], cur) {
+                        pred = i.to_u32()
+                        have_pred = true
+                    }
+                }
+                if have_pred { cur = pred } else { stuck = true }
+            }
+            steps += 1u64
+        }
+        let nm = pass_name(g, cycle_pass)
+        diags.push(GDiag.error(
+            "render graph cycle involving pass `${nm}` (#${u32_str(cycle_pass)}); dependency cycle detected",
+            cycle_pass,
+        ))
+    }
+    (order, diags)
+}
+
+/// Topologically sorts all passes of `g` (writer before reader), breaking
+/// ties by declaration order. A dependency cycle yields an error diagnostic
+/// naming a pass in the cycle.
+pub fn topo_sort(g: RenderGraph) -> (Vec<u32>, Vec<GDiag>) {
+    let all = Vec.filled<bool>(g.passes.len(), true)
+    topo_over(g, all)
+}
+
+// ---------------------------------------------------------------------------
+// Dead-pass culling (backward reachability)
+// ---------------------------------------------------------------------------
+
+/// Flags culled (dead) passes. Seeds are `Present` passes and passes that
+/// write an `external` target; liveness then propagates backwards: every
+/// writer of a target read by a live pass is itself live.
+pub fn cull_dead_passes(g: RenderGraph) -> Vec<bool> {
+    let n = g.passes.len()
+    let live = Vec.filled<bool>(n, false)
+    for pi in 0..n {
+        let p = g.passes[pi]
+        if p.kind == .Present {
+            live[pi] = true
+        } else {
+            for wu in p.writes {
+                if wu.access != .Read && wu.target.to_u64() < g.targets.len() && g.targets[wu.target].external {
+                    live[pi] = true
+                }
+            }
+        }
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for pi in 0..n {
+            if !live[pi] { continue }
+            for ru in g.passes[pi].reads {
+                if ru.access == .Write { continue }
+                for w in writers_of(g, ru.target) {
+                    if !live[w] {
+                        live[w] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let culled = Vec.new<bool>()
+    for pi in 0..n {
+        culled.push(!live[pi])
+    }
+    culled
+}
+
+// ---------------------------------------------------------------------------
+// Hazard checks
+// ---------------------------------------------------------------------------
+
+/// The layout state a read of a `tkind` target by a `kind` pass requires.
+pub fn read_state_for(kind: PassKind, tkind: TargetKind) -> TargetState {
+    if tkind == .Storage || kind == .Compute {
+        .StorageRead
+    } else if kind == .Copy || kind == .Present {
+        .TransferRead
+    } else {
+        .SampledRead
+    }
+}
+
+/// The layout state a write of a `tkind` target by a `kind` pass leaves the
+/// target in.
+pub fn write_state_for(kind: PassKind, tkind: TargetKind) -> TargetState {
+    if kind == .Present {
+        .Present
+    } else if tkind == .Storage || kind == .Compute {
+        .StorageWrite
+    } else if tkind == .Depth {
+        .DepthWrite
+    } else {
+        .ColorWrite
+    }
+}
+
+/// Checks `order` for structural hazards:
+/// * same-pass feedback: a raster pass reads and writes the same target
+///   (including a lone `ReadWrite` use on a Render/ShadowDepth pass);
+/// * read-before-write: a pass reads a non-`external` target no earlier
+///   pass in `order` wrote;
+/// * duplicate writes of one target by the same pass.
+/// Compute passes may update a `Storage` target in place (`ReadWrite`).
+pub fn hazard_check(g: RenderGraph, order: Vec<u32>) -> Vec<GDiag> {
+    let diags = Vec.new<GDiag>()
+    let written = Vec.filled<bool>(g.targets.len(), false)
+    for oi in 0..order.len() {
+        let pi = order[oi]
+        if pi.to_u64() >= g.passes.len() {
+            diags.push(GDiag.error("order references unknown pass #${u32_str(pi)}", pi))
+            continue
+        }
+        let p = g.passes[pi]
+        let pname = pass_name(g, pi)
+        let reported = Vec.new<u32>()
+
+        // Duplicate writes of the same target by this pass.
+        for wi in 0..p.writes.len() {
+            let wt = p.writes[wi].target
+            let dup: bool = false
+            for wj in 0..wi {
+                if p.writes[wj].target == wt { dup = true }
+            }
+            if dup && !contains_u32(reported, wt) {
+                reported.push(wt)
+                let tnm = target_name(g, wt)
+                diags.push(GDiag.error(
+                    "pass `${pname}` (#${u32_str(pi)}) writes target `${tnm}` (#${u32_str(wt)}) more than once (duplicate writes in same pass)",
+                    pi,
+                ))
+            }
+        }
+
+        // Same-pass feedback: sampled read of a target the pass also writes.
+        let fb: Vec<u32> = Vec.new<u32>()
+        for ru in p.reads {
+            if ru.access == .Write { continue }
+            for wu in p.writes {
+                if wu.access == .Read { continue }
+                if ru.target == wu.target && !contains_u32(fb, ru.target) {
+                    fb.push(ru.target)
+                }
+            }
+        }
+        let raster: bool = p.kind == .Render || p.kind == .ShadowDepth
+        if raster {
+            for ru in p.reads {
+                if ru.access == .ReadWrite && !contains_u32(fb, ru.target) { fb.push(ru.target) }
+            }
+            for wu in p.writes {
+                if wu.access == .ReadWrite && !contains_u32(fb, wu.target) { fb.push(wu.target) }
+            }
+        }
+        for t in fb {
+            let compute_storage: bool = p.kind == .Compute && t.to_u64() < g.targets.len() && g.targets[t].kind == .Storage
+            if !compute_storage {
+                let tnm = target_name(g, t)
+                diags.push(GDiag.error(
+                    "pass `${pname}` (#${u32_str(pi)}) has a feedback read+write of target `${tnm}` (#${u32_str(t)}) in the same pass",
+                    pi,
+                ))
+            }
+        }
+
+        // Read-before-write of a non-external transient.
+        let rbw: Vec<u32> = Vec.new<u32>()
+        for ru in p.reads {
+            if ru.access == .Write { continue }
+            let t = ru.target
+            if t.to_u64() >= g.targets.len() {
+                if !contains_u32(rbw, t) {
+                    rbw.push(t)
+                    diags.push(GDiag.error(
+                        "pass `${pname}` (#${u32_str(pi)}) reads unknown target #${u32_str(t)}",
+                        pi,
+                    ))
+                }
+            } else if !g.targets[t].external && !written[t] && !contains_u32(rbw, t) {
+                rbw.push(t)
+                let tnm = target_name(g, t)
+                diags.push(GDiag.error(
+                    "pass `${pname}` (#${u32_str(pi)}) reads target `${tnm}` (#${u32_str(t)}) before any earlier pass writes it (read-before-write of a non-external transient)",
+                    pi,
+                ))
+            }
+        }
+
+        // Writes take effect for later passes; unknown write targets error.
+        let wrep: Vec<u32> = Vec.new<u32>()
+        for wu in p.writes {
+            if wu.access == .Read { continue }
+            let t = wu.target
+            if t.to_u64() >= g.targets.len() {
+                if !contains_u32(wrep, t) {
+                    wrep.push(t)
+                    diags.push(GDiag.error(
+                        "pass `${pname}` (#${u32_str(pi)}) writes unknown target #${u32_str(t)}",
+                        pi,
+                    ))
+                }
+            } else {
+                written[t] = true
+            }
+        }
+    }
+    diags
+}
+
+// ---------------------------------------------------------------------------
+// Layout transitions
+// ---------------------------------------------------------------------------
+
+/// Walks `order`, tracking each target's layout state from `Undefined`, and
+/// emits a [[Transition]] before the consuming pass whenever the state a
+/// pass needs differs from the state the target is currently in.
+pub fn build_transitions(g: RenderGraph, order: Vec<u32>) -> Vec<Transition> {
+    let nt = g.targets.len()
+    let cur = Vec.filled<TargetState>(nt, .Undefined)
+    let last = Vec.filled<u32>(nt, 0u32)
+    let touched = Vec.filled<bool>(nt, false)
+    let out = Vec.new<Transition>()
+    for oi in 0..order.len() {
+        let pi = order[oi]
+        if pi.to_u64() >= g.passes.len() { continue }
+        let p = g.passes[pi]
+        for ru in p.reads {
+            if ru.access == .Write { continue }
+            let t = ru.target
+            if t.to_u64() >= nt { continue }
+            let want = read_state_for(p.kind, g.targets[t].kind)
+            if cur[t] != want {
+                let from_pass = if touched[t] { last[t] } else { pi }
+                out.push(Transition { target: t, from_pass, to_pass: pi, from_state: cur[t], to_state: want })
+                cur[t] = want
+            }
+            touched[t] = true
+            last[t] = pi
+        }
+        for wu in p.writes {
+            if wu.access == .Read { continue }
+            let t = wu.target
+            if t.to_u64() >= nt { continue }
+            let want = write_state_for(p.kind, g.targets[t].kind)
+            if cur[t] != want {
+                let from_pass = if touched[t] { last[t] } else { pi }
+                out.push(Transition { target: t, from_pass, to_pass: pi, from_state: cur[t], to_state: want })
+                cur[t] = want
+            }
+            touched[t] = true
+            last[t] = pi
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Whole-graph compile
+// ---------------------------------------------------------------------------
+
+/// Compiles `g`: cull dead passes, topo-sort the live ones, hazard-check
+/// the order, then allocate transient targets and build layout transitions.
+/// Diagnostics from every stage are collected in `CompiledGraph.diagnostics`.
+pub fn compile(g: RenderGraph) -> CompiledGraph {
+    let culled = cull_dead_passes(g)
+    let live = Vec.new<bool>()
+    for i in 0..culled.len() {
+        live.push(!culled[i])
+    }
+    let (order, topo_diags) = topo_over(g, live)
+    let diags = topo_diags
+    for d in hazard_check(g, order.clone()) {
+        diags.push(d.clone())
+    }
+    let allocations = allocate_targets(g, order.clone())
+    let transitions = build_transitions(g, order.clone())
+    CompiledGraph {
+        order,
+        culled,
+        transitions,
+        allocations,
+        diagnostics: diags,
+    }
+}

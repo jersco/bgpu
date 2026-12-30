@@ -1,0 +1,267 @@
+/// Binding reflection: turn a module's Uniform/Storage/Handle globals into a
+/// sorted `BindingTable` with canonical layout sizes and effective Metal
+/// slots, validating that no two globals collide on an effective slot.
+///
+/// Metal slot map (frozen, must match the MSL emitter exactly):
+/// - `abi.msl_vein_slots == false`: identity (`buffer(b)`/`texture(b)`/`sampler(b)`).
+/// - `abi.msl_vein_slots == true`: Uniform/Storage `0->2, 3->3, 2->5, other b->b`;
+///   Sampler `1->0, 2->1, other b->b`; Texture `b->b-4` (for `b >= 4`).
+///
+/// `glsl_name` mirrors the GLSL emitter's naming. Because reflection is
+/// stage-agnostic (one entry per global), the stage suffix (`_vs`/`_fs`/`_cs`)
+/// is appended only when every entry point that (transitively) uses the
+/// global agrees on a single stage; otherwise the stage-less base name is
+/// reported (`picture<n>` for Vein textures, the raw global name for UBOs).
+/// With `glsl_stage_suffix_ubos == false` UBO names use the emitter's `_ubo`
+/// form instead.
+namespace shader_check
+
+priv fn reflect_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+    if tid.index >= m.types.len() { return false }
+    match m.types[tid.index].kind {
+        .Texture { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn reflect_is_sampler(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+    if tid.index >= m.types.len() { return false }
+    match m.types[tid.index].kind {
+        .Sampler { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn reflect_direct_struct(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+    if tid.index >= m.types.len() { return .None }
+    match m.types[tid.index].kind {
+        .Struct(sid) => .Some(sid),
+        _ => .None,
+    }
+}
+
+priv fn reflect_struct_of(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+    if tid.index >= m.types.len() { return .None }
+    match m.types[tid.index].kind {
+        .Struct(sid) => .Some(sid),
+        .Array { elem, .. } => reflect_direct_struct(m, elem),
+        _ => .None,
+    }
+}
+
+priv fn reflect_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, space: shader_ir.Space) -> shader_ir.LayoutRule {
+    if sid.index >= m.structs.len() { return .Std140 }
+    let declared = m.structs[sid.index].rule
+    if declared != .Natural { return declared }
+    match space {
+        .Uniform => .Std140,
+        _ => .Std430,
+    }
+}
+
+priv fn reflect_msl_buffer_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+    if !abi.msl_vein_slots { return b }
+    if b == 0u32 { 2u32 } else if b == 3u32 { 3u32 } else if b == 2u32 { 5u32 } else { b }
+}
+
+priv fn reflect_msl_sampler_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+    if !abi.msl_vein_slots { return b }
+    if b == 1u32 { 0u32 } else if b == 2u32 { 1u32 } else { b }
+}
+
+priv fn reflect_msl_texture_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+    if !abi.msl_vein_slots { return b }
+    if b >= 4u32 { b - 4u32 } else { b }
+}
+
+priv fn reflect_str_cmp(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            if x < y { return -1i32 }
+            return 1i32
+        }
+        i += 1u64
+    }
+    if a.len() == b.len() { 0i32 } else if a.len() < b.len() { -1i32 } else { 1i32 }
+}
+
+priv fn reflect_entry_less(a: shader_ir.BindingEntry, b: shader_ir.BindingEntry) -> bool {
+    if a.group != b.group { return a.group < b.group }
+    if a.binding != b.binding { return a.binding < b.binding }
+    reflect_str_cmp(a.name.clone(), b.name.clone()) < 0i32
+}
+
+priv fn reflect_stage_suffix(m: shader_ir.Module, cg: shader_ir.CallGraph, gid: shader_ir.GlobalId) -> Option<str> {
+    let stages = Vec.new<shader_ir.Stage>()
+    for e in m.entries {
+        let needs = needs_of(m, cg, e.func)
+        if gid.index < needs.globals.len() && needs.globals[gid.index] {
+            let found = false
+            for i in 0..stages.len() {
+                if stages[i] == e.stage { found = true }
+            }
+            if !found { stages.push(e.stage) }
+        }
+    }
+    if stages.len() != 1u64 { return .None }
+    match stages[0] {
+        .Vertex => .Some("vs".clone()),
+        .Fragment => .Some("fs".clone()),
+        .Compute => .Some("cs".clone()),
+    }
+}
+
+priv fn reflect_glsl_name(
+    m: shader_ir.Module,
+    g: shader_ir.Global,
+    abi: shader_ir.HostAbi,
+    stage_suffix: Option<str>,
+) -> str {
+    let binding_num = match g.binding {
+        .Some(b) => b.binding,
+        .None => 0u32,
+    }
+    let has_binding = g.binding is .Some(_)
+    if reflect_is_texture(m, g.ty) && abi.glsl_vein_picture_names && has_binding && binding_num >= abi.texture_binding_min {
+        let base = "picture${binding_num - abi.texture_binding_min}"
+        match stage_suffix {
+            .Some(s) => "${base}_${s}",
+            .None => base,
+        }
+    } else if g.space == .Uniform {
+        if abi.glsl_stage_suffix_ubos {
+            match stage_suffix {
+                .Some(s) => "${g.name}_${s}",
+                .None => g.name.clone(),
+            }
+        } else {
+            "${g.name}_ubo"
+        }
+    } else {
+        g.name.clone()
+    }
+}
+
+// Resource class of an entry for collision detection: 1 = buffer, 2 = texture, 3 = sampler.
+priv fn reflect_entry_class(m: shader_ir.Module, e: shader_ir.BindingEntry) -> (u8, u32, str) {
+    match e.space {
+        .Uniform | .Storage => (1u8, e.msl_buffer, "buffer".clone()),
+        .Handle => {
+            if reflect_is_sampler(m, e.ty) {
+                (3u8, e.msl_sampler, "sampler".clone())
+            } else {
+                (2u8, e.msl_texture, "texture".clone())
+            }
+        }
+        _ => (0u8, 0u32, "".clone()),
+    }
+}
+
+/// Reflect every Uniform/Storage/Handle global of `m` under `abi`, sorted by
+/// `(group, binding, name)`. Layout diagnostics from `compute_layout` (e.g.
+/// bool-in-ABI) are forwarded, and any two globals landing on the same
+/// effective Metal slot within a resource class produce a collision error.
+pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.BindingTable, Vec<shader_ir.Diagnostic>) {
+    let diags = Vec.new<shader_ir.Diagnostic>()
+    let entries = Vec.new<shader_ir.BindingEntry>()
+    let (cg, _) = build_call_graph(m)
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        let include = match g.space {
+            .Uniform | .Storage | .Handle => true,
+            _ => false,
+        }
+        if !include { continue }
+        let (group, binding) = match g.binding {
+            .Some(b) => (b.group, b.binding),
+            .None => (0u32, 0u32),
+        }
+        let gid = shader_ir.GlobalId { index: gi.to_u32() }
+        let struct_opt = reflect_struct_of(m, g.ty)
+        let layout_size: u32 = 0u32
+        let layout_align: u32 = 0u32
+        match struct_opt {
+            .Some(sid) => {
+                match g.space {
+                    .Uniform | .Storage => {
+                        let rule = reflect_effective_rule(m, sid, g.space)
+                        let (lay, lay_diags) = compute_layout(m, sid, rule)
+                        for d in move lay_diags { diags.push(d) }
+                        layout_align = lay.align
+                        match m.types[g.ty.index].kind {
+                            .Array { len, .. } => {
+                                match len {
+                                    .Some(n) => { layout_size = lay.size * n }
+                                    .None => { layout_size = lay.size }
+                                }
+                            }
+                            _ => { layout_size = lay.size }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        let glsl_name = reflect_glsl_name(m, g, abi, reflect_stage_suffix(m, cg, gid))
+        let ent = shader_ir.BindingEntry {
+            name: g.name.clone(),
+            space: g.space,
+            group,
+            binding,
+            ty: g.ty,
+            struct_: struct_opt,
+            access: g.access,
+            layout_size,
+            layout_align,
+            glsl_name,
+        }
+        match g.space {
+            .Uniform | .Storage => {
+                ent.msl_buffer = reflect_msl_buffer_slot(binding, abi)
+            }
+            .Handle => {
+                if reflect_is_sampler(m, g.ty) {
+                    ent.msl_sampler = reflect_msl_sampler_slot(binding, abi)
+                } else {
+                    ent.msl_texture = reflect_msl_texture_slot(binding, abi)
+                }
+            }
+            _ => {}
+        }
+        entries.push(ent)
+    }
+    // Insertion sort by (group, binding, name); global counts are small.
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let key = entries[i].clone()
+        let j: u64 = i
+        while j > 0u64 && reflect_entry_less(key.clone(), entries[j - 1u64].clone()) {
+            entries[j] = entries[j - 1u64].clone()
+            j -= 1u64
+        }
+        entries[j] = key
+        i += 1u64
+    }
+    // Effective Metal slot collisions, per resource class.
+    for i in 0..entries.len() {
+        for j in (i + 1u64)..entries.len() {
+            let (ca, sa, na) = reflect_entry_class(m, entries[i].clone())
+            let (cb, sb, _) = reflect_entry_class(m, entries[j].clone())
+            if ca != 0u8 && ca == cb && sa == sb {
+                let an = entries[i].name.clone()
+                let bn = entries[j].name.clone()
+                diags.push(shader_ir.diag_err(
+                    "MSL $na slot collision: globals `$an` and `$bn` both map to $na($sa)",
+                    shader_ir.Span {},
+                ))
+            }
+        }
+    }
+    let table = shader_ir.BindingTable { entries }
+    (move table, move diags)
+}

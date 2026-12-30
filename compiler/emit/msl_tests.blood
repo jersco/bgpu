@@ -1,0 +1,548 @@
+/// MSL production-wiring tests (W2-D): fail-closed layout reconciliation,
+/// frozen Vein slot map (C12), fragment FrontFacing/FragCoord varyings (C8),
+/// depth/cube compare sampling, and raw/wrapped array crossing (C9).
+/// Metal-source tests compile with the real `xcrun -sdk macosx metal -c`.
+namespace shader_emit
+
+// ── Small IR Builder Helpers (prefixed; emit_tests owns the unprefixed ones) ──
+
+fn mt_f32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.F32)) }
+fn mt_u32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.U32)) }
+fn mt_bool(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.Bool)) }
+fn mt_v2f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
+fn mt_v3f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 3u8 }) }
+fn mt_v4f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
+fn mt_arr(mut m: shader_ir.Module, elem: shader_ir.TypeId, n: u32) -> shader_ir.TypeId {
+    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.Some(n) })
+}
+fn mt_arr_dyn(mut m: shader_ir.Module, elem: shader_ir.TypeId) -> shader_ir.TypeId {
+    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.None })
+}
+fn mt_struct_t(mut m: shader_ir.Module, sid: shader_ir.StructId) -> shader_ir.TypeId {
+    m.add_type(shader_ir.TypeKind.Struct(sid))
+}
+fn mt_tex(mut m: shader_ir.Module, dim: shader_ir.TexDim, arrayed: bool, depth: bool) -> shader_ir.TypeId {
+    m.add_type(shader_ir.TypeKind.Texture { dim, arrayed, depth, sampled: true })
+}
+fn mt_samp(mut m: shader_ir.Module, comparison: bool) -> shader_ir.TypeId {
+    m.add_type(shader_ir.TypeKind.Sampler { comparison })
+}
+
+fn mex(mut m: shader_ir.Module, kind: shader_ir.ExprKind, ty: shader_ir.TypeId) -> shader_ir.ExprId {
+    m.add_expr(shader_ir.Expr { kind: kind.clone(), ty, span: shader_ir.Span {} })
+}
+fn mlit_f(mut m: shader_ir.Module, x: f32) -> shader_ir.ExprId {
+    let ty = mt_f32(mut m)
+    mex(mut m, shader_ir.ExprKind.Literal(.F32(x)), ty)
+}
+fn mlit_u(mut m: shader_ir.Module, x: u32) -> shader_ir.ExprId {
+    let ty = mt_u32(mut m)
+    mex(mut m, shader_ir.ExprKind.Literal(.U32(x)), ty)
+}
+fn mlocal(mut m: shader_ir.Module, id: shader_ir.LocalId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
+    mex(mut m, shader_ir.ExprKind.Local(id), ty)
+}
+fn mglobal(mut m: shader_ir.Module, gid: shader_ir.GlobalId) -> shader_ir.ExprId {
+    let ty = m.globals[gid.index.to_u64()].ty
+    mex(mut m, shader_ir.ExprKind.Global(gid), ty)
+}
+fn mfield(mut m: shader_ir.Module, base: shader_ir.ExprId, field: u32) -> shader_ir.ExprId {
+    let bty = m.exprs[base.index.to_u64()].ty
+    let bsid = match m.types[bty.index.to_u64()].kind {
+        .Struct(sid) => sid
+        _ => shader_ir.StructId { index: 0u32 },
+    }
+    let ty = m.structs[bsid.index.to_u64()].fields[field.to_u64()].ty
+    mex(mut m, shader_ir.ExprKind.Field { base, field }, ty)
+}
+fn mswz1(mut m: shader_ir.Module, base: shader_ir.ExprId, p: u8) -> shader_ir.ExprId {
+    let bty = m.exprs[base.index.to_u64()].ty
+    let lane = match m.types[bty.index.to_u64()].kind {
+        .Vec { lane, .. } => lane,
+        .Scalar(s) => s,
+        _ => shader_ir.Scalar.F32,
+    }
+    let ty = m.add_type(shader_ir.TypeKind.Scalar(lane))
+    let parts = Vec.new<u8>()
+    parts.push(p)
+    mex(mut m, shader_ir.ExprKind.Swizzle { base, parts }, ty)
+}
+fn mvec(mut m: shader_ir.Module, ty: shader_ir.TypeId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
+    mex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Vector, args: args.to_vec() }, ty)
+}
+fn mstruct_c(mut m: shader_ir.Module, sid: shader_ir.StructId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
+    let ty = mt_struct_t(mut m, sid)
+    mex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Struct(sid), args: args.to_vec() }, ty)
+}
+fn marr_c(mut m: shader_ir.Module, ty: shader_ir.TypeId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
+    mex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Array, args: args.to_vec() }, ty)
+}
+fn mintr(mut m: shader_ir.Module, which: shader_ir.Intrinsic, args: [shader_ir.ExprId], ret: shader_ir.TypeId) -> shader_ir.ExprId {
+    mex(mut m, shader_ir.ExprKind.Intrinsic { which, args: args.to_vec() }, ret)
+}
+fn mbind(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
+    mex(mut m, shader_ir.ExprKind.Binary { op, lhs, rhs }, ty)
+}
+fn mindex(mut m: shader_ir.Module, base: shader_ir.ExprId, index: shader_ir.ExprId) -> shader_ir.ExprId {
+    let bty = m.exprs[base.index.to_u64()].ty
+    let ty = match m.types[bty.index.to_u64()].kind {
+        .Array { elem, .. } => elem,
+        _ => bty,
+    }
+    mex(mut m, shader_ir.ExprKind.Index { base, index }, ty)
+}
+
+fn mblk(mut m: shader_ir.Module, stmts: [shader_ir.StmtId]) -> shader_ir.BlockId {
+    m.add_block(shader_ir.Block { stmts: stmts.to_vec(), span: shader_ir.Span {} })
+}
+fn mlet(mut m: shader_ir.Module, local: shader_ir.LocalId, init: shader_ir.ExprId) -> shader_ir.StmtId {
+    m.add_stmt(shader_ir.Stmt { kind: shader_ir.StmtKind.Let { local, init }, span: shader_ir.Span {} })
+}
+fn mvar(mut m: shader_ir.Module, local: shader_ir.LocalId, init: shader_ir.ExprId) -> shader_ir.StmtId {
+    m.add_stmt(shader_ir.Stmt { kind: shader_ir.StmtKind.Var { local, init: Option.Some(init) }, span: shader_ir.Span {} })
+}
+fn massign(mut m: shader_ir.Module, target: shader_ir.ExprId, value: shader_ir.ExprId) -> shader_ir.StmtId {
+    m.add_stmt(shader_ir.Stmt { kind: shader_ir.StmtKind.Assign { target, op: shader_ir.AssignOp.Assign, value }, span: shader_ir.Span {} })
+}
+fn mreturn(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
+    m.add_stmt(shader_ir.Stmt { kind: shader_ir.StmtKind.Return { value: Option.Some(e) }, span: shader_ir.Span {} })
+}
+
+fn madd_local(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str, ty: shader_ir.TypeId) -> shader_ir.LocalId {
+    let fi = fid.index.to_u64()
+    let pcount = m.funcs[fi].params.len().to_u32()
+    let idx = m.funcs[fi].locals.len().to_u32()
+    m.funcs[fi].locals.push(shader_ir.Local { name: name.clone(), ty, span: shader_ir.Span {} })
+    shader_ir.LocalId { index: pcount + idx }
+}
+
+fn mfdef(name: str, ty: shader_ir.TypeId, loc: Option<u32>, offset: u32, size: u32) -> shader_ir.FieldDef {
+    shader_ir.FieldDef {
+        name: name.clone(), ty, span: shader_ir.Span {}, location: loc,
+        builtin: Option.None, interp: Option.None, packed: Option.None,
+        is_discard: false, offset, size,
+    }
+}
+fn mfdef_plain(name: str, ty: shader_ir.TypeId, offset: u32, size: u32) -> shader_ir.FieldDef {
+    mfdef(name, ty, Option.None, offset, size)
+}
+fn mfdef_builtin(name: str, ty: shader_ir.TypeId, b: shader_ir.Builtin) -> shader_ir.FieldDef {
+    shader_ir.FieldDef {
+        name: name.clone(), ty, span: shader_ir.Span {}, location: Option.None,
+        builtin: Option.Some(b), interp: Option.None, packed: Option.None,
+        is_discard: false, offset: 0u32, size: 0u32,
+    }
+}
+fn mparam(name: str, ty: shader_ir.TypeId) -> shader_ir.Param {
+    shader_ir.Param { name: name.clone(), ty, by_ref: false, span: shader_ir.Span {} }
+}
+fn mglobal_def(name: str, ty: shader_ir.TypeId, space: shader_ir.Space, binding: u32) -> shader_ir.Global {
+    shader_ir.Global {
+        name: name.clone(), span: shader_ir.Span {}, ty, space,
+        binding: Option.Some(shader_ir.Binding { group: 0u32, binding }), access: .Read, init: Option.None,
+    }
+}
+
+// ── Real Apple Metal Compiler Validation ─────────────────────────────────────
+
+fn mt_compile_msl(name: str, src: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/shader_msl_w2d_${name}"
+    let metal_path = "${base}.metal"
+    let air_path = "${base}.air"
+    std.sys.write_text(metal_path.clone(), src)?
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, metal_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, air_path.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        dbg(out.stderr.clone())
+        dbg(out.stdout.clone())
+    }
+    assert out.status == (std.sys.Exit.Code { code: 0u8 })
+    assert std.sys.Fs.exists(air_path)?
+}
+
+// ── C8-C14 production wiring: fail-closed layout reconciliation ──────────────
+
+test "msl emit fails closed on unrepresentable ABI layout" {
+    // Std140 { f32 a; vec3 b; f32 c; }: canonical b sits at 16 (12 bytes, next field
+    // at 28) — neither natural float3 (16 bytes, would end at 32) nor packed_float3
+    // aligned to 4 (would start at 4) can represent it, so reconcile_msl errors.
+    let m = shader_ir.Module.new()
+    let sf = mt_f32(mut m)
+    let v3f = mt_v3f(mut m)
+    let bf: Vec<shader_ir.FieldDef> = []
+    bf.push(mfdef_plain("a", sf, 0u32, 4u32))
+    bf.push(mfdef_plain("b", v3f, 16u32, 12u32))
+    bf.push(mfdef_plain("c", sf, 28u32, 4u32))
+    m.add_struct(shader_ir.StructDef { name: "Bad", rule: .Std140, fields: bf })
+    let gf: Vec<shader_ir.FieldDef> = []
+    let v4f = mt_v4f(mut m)
+    gf.push(mfdef_plain("time", sf, 0u32, 4u32))
+    gf.push(mfdef_plain("tint", v4f, 16u32, 16u32))
+    m.add_struct(shader_ir.StructDef { name: "Good", rule: .Std140, fields: gf })
+
+    // auto_msl_plans stays public and usable for existing callers.
+    let plans = auto_msl_plans(m)
+    assert plans.len() == 2u64
+
+    let (src, diags) = emit_msl_with(m, shader_ir.HostAbi.generic())
+    assert src == ""
+    assert diags.len() >= 1u64
+    let has_err = false
+    let mut_seen = false
+    for d in diags {
+        if d.severity == .Error { has_err = true }
+        if d.message.contains("cannot be represented") { mut_seen = true }
+    }
+    assert has_err
+    assert mut_seen
+
+    // The representable struct alone emits cleanly with no diagnostics.
+    let m2 = shader_ir.Module.new()
+    let sf2 = mt_f32(mut m2)
+    let v4b = mt_v4f(mut m2)
+    let gf2: Vec<shader_ir.FieldDef> = []
+    gf2.push(mfdef_plain("time", sf2, 0u32, 4u32))
+    gf2.push(mfdef_plain("tint", v4b, 16u32, 16u32))
+    m2.add_struct(shader_ir.StructDef { name: "Good", rule: .Std140, fields: gf2 })
+    let (src2, diags2) = emit_msl_with(m2, shader_ir.HostAbi.generic())
+    assert diags2.len() == 0u64
+    assert src2.starts_with("#include <metal_stdlib>\n")
+}
+
+// ── C12: frozen Vein slot map vs generic identity map ────────────────────────
+
+test "msl vein and generic slot mapping" {
+    // Unit-level frozen table (PLAN.md §5.6).
+    assert msl_vein_buffer_slot(0u32) == 2u32
+    assert msl_vein_buffer_slot(3u32) == 3u32
+    assert msl_vein_buffer_slot(2u32) == 5u32
+    assert msl_vein_buffer_slot(1u32) == 1u32
+    assert msl_vein_buffer_slot(4u32) == 4u32
+    assert msl_vein_sampler_slot(1u32) == 0u32
+    assert msl_vein_sampler_slot(2u32) == 1u32
+    assert msl_vein_sampler_slot(3u32) == 3u32
+    assert msl_vein_texture_slot(4u32) == 0u32
+    assert msl_vein_texture_slot(7u32) == 3u32
+    assert msl_vein_texture_slot(2u32) == 2u32
+
+    let m = shader_ir.Module.new()
+    let sf = mt_f32(mut m)
+    let v4f = mt_v4f(mut m)
+    let slot_fields: Vec<shader_ir.FieldDef> = []
+    slot_fields.push(mfdef_plain("x", sf, 0u32, 4u32))
+    let slot_u = m.add_struct(shader_ir.StructDef { name: "SlotU", rule: .Std140, fields: slot_fields })
+    let slotu_ty = mt_struct_t(mut m, slot_u)
+    let tex2d = mt_tex(mut m, .D2, false, false)
+    let samp = mt_samp(mut m, false)
+    let frag_fields: Vec<shader_ir.FieldDef> = []
+    frag_fields.push(mfdef("colour", v4f, Option.Some(0u32), 0u32, 16u32))
+    let frag_out = m.add_struct(shader_ir.StructDef { name: "SlotFragOut", rule: .Natural, fields: frag_fields, flags: shader_ir.StructFlags { frag_out: true } })
+
+    let g_u0 = m.add_global(mglobal_def("u0", slotu_ty, .Uniform, 0u32))
+    let g_u1 = m.add_global(mglobal_def("u1", slotu_ty, .Uniform, 1u32))
+    let g_u2 = m.add_global(mglobal_def("u2", slotu_ty, .Uniform, 2u32))
+    let g_u3 = m.add_global(mglobal_def("u3", slotu_ty, .Uniform, 3u32))
+    let g_u4 = m.add_global(mglobal_def("u4", slotu_ty, .Uniform, 4u32))
+    let g_st0 = m.add_global(mglobal_def("st0", mt_arr_dyn(mut m, slotu_ty), .Storage, 0u32))
+    let g_st1 = m.add_global(mglobal_def("st1", mt_arr_dyn(mut m, slotu_ty), .Storage, 1u32))
+    let g_s1 = m.add_global(mglobal_def("s1", samp, .Handle, 1u32))
+    let g_s2 = m.add_global(mglobal_def("s2", samp, .Handle, 2u32))
+    let g_s3 = m.add_global(mglobal_def("s3", samp, .Handle, 3u32))
+    let g_t4 = m.add_global(mglobal_def("t4", tex2d, .Handle, 4u32))
+    let g_t7 = m.add_global(mglobal_def("t7", tex2d, .Handle, 7u32))
+
+    let fs_params: Vec<shader_ir.Param> = []
+    fs_params.push(mparam("dummy", sf))
+    let e0 = mblk(mut m, [])
+    let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: mt_struct_t(mut m, frag_out), body: e0, locals: [], stage: Option.Some(.Fragment) })
+    let r_u0 = madd_local(mut m, fs, "r_u0", slotu_ty)
+    let r_u2 = madd_local(mut m, fs, "r_u2", slotu_ty)
+    let r_s1 = madd_local(mut m, fs, "r_s1", samp)
+    let r_s2 = madd_local(mut m, fs, "r_s2", samp)
+    let r_s3 = madd_local(mut m, fs, "r_s3", samp)
+    let r_t4 = madd_local(mut m, fs, "r_t4", tex2d)
+    let r_t7 = madd_local(mut m, fs, "r_t7", tex2d)
+    let r_st0 = madd_local(mut m, fs, "r_st0", sf)
+    let r_st1 = madd_local(mut m, fs, "r_st1", sf)
+    let stmts: Vec<shader_ir.StmtId> = []
+    stmts.push(mlet(mut m, r_u0, mglobal(mut m, g_u0)))
+    stmts.push(mlet(mut m, r_u2, mglobal(mut m, g_u2)))
+    stmts.push(mlet(mut m, r_s1, mglobal(mut m, g_s1)))
+    stmts.push(mlet(mut m, r_s2, mglobal(mut m, g_s2)))
+    stmts.push(mlet(mut m, r_s3, mglobal(mut m, g_s3)))
+    stmts.push(mlet(mut m, r_t4, mglobal(mut m, g_t4)))
+    stmts.push(mlet(mut m, r_t7, mglobal(mut m, g_t7)))
+    // Touch the remaining globals (binding 1/3/4 uniforms, both storage buffers).
+    stmts.push(mlet(mut m, r_st0, mfield(mut m, mindex(mut m, mglobal(mut m, g_st0), mlit_u(mut m, 0u32)), 0u32)))
+    stmts.push(mlet(mut m, r_st1, mfield(mut m, mindex(mut m, mglobal(mut m, g_st1), mlit_u(mut m, 0u32)), 0u32)))
+    let u1x = mfield(mut m, mglobal(mut m, g_u1), 0u32)
+    let u3x = mfield(mut m, mglobal(mut m, g_u3), 0u32)
+    let u4x = mfield(mut m, mglobal(mut m, g_u4), 0u32)
+    let acc = mbind(mut m, .Add, mbind(mut m, .Add, u1x, u3x, sf), u4x, sf)
+    let col = mvec(mut m, v4f, [mlocal(mut m, r_st0, sf), acc, mlocal(mut m, r_st1, sf), mlit_f(mut m, 0.0)])
+    stmts.push(mreturn(mut m, mstruct_c(mut m, frag_out, [col])))
+    m.funcs[fs.index.to_u64()].body = mblk(mut m, stmts)
+    let fs_outputs: Vec<shader_ir.IoSlot> = []
+    fs_outputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 }, location: Option.Some(0u32) })
+    m.entries.push(shader_ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
+        io: shader_ir.EntryIo { outputs: fs_outputs },
+    })
+
+    // Vein Door slots: uniforms frozen map, storage keeps asserted 4+b compute slots.
+    let (vein, vd) = emit_msl_with(m, shader_ir.HostAbi.vein_door())
+    assert vd.len() == 0u64
+    assert vein.contains("constant SlotU& u0 [[buffer(2)]]")
+    assert vein.contains("constant SlotU& u3 [[buffer(3)]]")
+    assert vein.contains("constant SlotU& u2 [[buffer(5)]]")
+    assert vein.contains("constant SlotU& u1 [[buffer(1)]]")
+    assert vein.contains("constant SlotU& u4 [[buffer(4)]]")
+    assert vein.contains("device const SlotU* st0 [[buffer(4)]]")
+    assert vein.contains("device const SlotU* st1 [[buffer(5)]]")
+    assert vein.contains("sampler s1 [[sampler(0)]]")
+    assert vein.contains("sampler s2 [[sampler(1)]]")
+    assert vein.contains("sampler s3 [[sampler(3)]]")
+    assert vein.contains("texture2d<float> t4 [[texture(0)]]")
+    assert vein.contains("texture2d<float> t7 [[texture(3)]]")
+
+    // Generic ABI: identity map everywhere.
+    let (gen, gd) = emit_msl_with(m, shader_ir.HostAbi.generic())
+    assert gd.len() == 0u64
+    assert gen.contains("constant SlotU& u0 [[buffer(0)]]")
+    assert gen.contains("constant SlotU& u1 [[buffer(1)]]")
+    assert gen.contains("constant SlotU& u2 [[buffer(2)]]")
+    assert gen.contains("constant SlotU& u3 [[buffer(3)]]")
+    assert gen.contains("constant SlotU& u4 [[buffer(4)]]")
+    assert gen.contains("device const SlotU* st0 [[buffer(0)]]")
+    assert gen.contains("device const SlotU* st1 [[buffer(1)]]")
+    assert gen.contains("sampler s1 [[sampler(1)]]")
+    assert gen.contains("sampler s2 [[sampler(2)]]")
+    assert gen.contains("sampler s3 [[sampler(3)]]")
+    assert gen.contains("texture2d<float> t4 [[texture(4)]]")
+    assert gen.contains("texture2d<float> t7 [[texture(7)]]")
+}
+
+// ── C8: FrontFacing + FragCoord fields inside the fragment varying struct ────
+
+test "msl fragment front_facing and frag_coord varying compiles with xcrun metal" {
+    provide { std.sys.Host } {
+        let m = shader_ir.Module.new()
+        let sf = mt_f32(mut m)
+        let sb = mt_bool(mut m)
+        let v4f = mt_v4f(mut m)
+
+        let vf: Vec<shader_ir.FieldDef> = []
+        vf.push(mfdef_builtin("position", v4f, .Position))
+        vf.push(mfdef("colour", v4f, Option.Some(0u32), 16u32, 16u32))
+        vf.push(mfdef_builtin("front", sb, .FrontFacing))
+        vf.push(mfdef_builtin("fragcoord", v4f, .FragCoord))
+        let varying = m.add_struct(shader_ir.StructDef { name: "FFVarying", rule: .Natural, fields: vf, flags: shader_ir.StructFlags { varying: true } })
+        let of: Vec<shader_ir.FieldDef> = []
+        of.push(mfdef("colour", v4f, Option.Some(0u32), 0u32, 16u32))
+        let frag_out = m.add_struct(shader_ir.StructDef { name: "FFFragOut", rule: .Natural, fields: of, flags: shader_ir.StructFlags { frag_out: true } })
+        let var_ty = mt_struct_t(mut m, varying)
+
+        // vs(v: FFVarying) -> FFVarying { v.position, v.colour, v.front, v.fragcoord }
+        let vs_params: Vec<shader_ir.Param> = []
+        vs_params.push(mparam("v", var_ty))
+        let ve0 = mblk(mut m, [])
+        let vs = m.add_func(shader_ir.Function { name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: var_ty, body: ve0, locals: [], stage: Option.Some(.Vertex) })
+        let vp = mlocal(mut m, shader_ir.LocalId { index: 0u32 }, var_ty)
+        let vs_ret = mstruct_c(mut m, varying, [
+            mfield(mut m, vp, 0u32), mfield(mut m, vp, 1u32), mfield(mut m, vp, 2u32), mfield(mut m, vp, 3u32),
+        ])
+        m.funcs[vs.index.to_u64()].body = mblk(mut m, [mreturn(mut m, vs_ret)])
+
+        // fs(v: FFVarying) -> FFFragOut: select(v.front, v.colour, vec4(v.fragcoord.x))
+        let fs_params: Vec<shader_ir.Param> = []
+        fs_params.push(mparam("v", var_ty))
+        let fe0 = mblk(mut m, [])
+        let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: mt_struct_t(mut m, frag_out), body: fe0, locals: [], stage: Option.Some(.Fragment) })
+        let gp = mlocal(mut m, shader_ir.LocalId { index: 0u32 }, var_ty)
+        let fcx = mswz1(mut m, mfield(mut m, gp, 3u32), 0u8)
+        let wvec = mvec(mut m, v4f, [fcx, mlit_f(mut m, 0.0), mlit_f(mut m, 0.0), mlit_f(mut m, 0.0)])
+        let sel = mex(mut m, shader_ir.ExprKind.Select { cond: mfield(mut m, gp, 2u32), accept: mfield(mut m, gp, 1u32), reject: wvec }, v4f)
+        m.funcs[fs.index.to_u64()].body = mblk(mut m, [mreturn(mut m, mstruct_c(mut m, frag_out, [sel]))])
+
+        let vs_inputs: Vec<shader_ir.IoSlot> = []
+        vs_inputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: varying, field: 1u32 }, location: Option.Some(0u32) })
+        let vs_outputs: Vec<shader_ir.IoSlot> = []
+        vs_outputs.push(shader_ir.IoSlot { name: "position".clone(), ty: v4f, source: .Field { struct_: varying, field: 0u32 }, builtin: Option.Some(.Position) })
+        vs_outputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: varying, field: 1u32 }, location: Option.Some(0u32) })
+        m.entries.push(shader_ir.EntryPoint {
+            stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
+            io: shader_ir.EntryIo { varyings: Option.Some(varying), inputs: vs_inputs, outputs: vs_outputs },
+        })
+        let fs_inputs: Vec<shader_ir.IoSlot> = []
+        fs_inputs.push(shader_ir.IoSlot { name: "v".clone(), ty: var_ty, source: .Param(0u32) })
+        let fs_outputs: Vec<shader_ir.IoSlot> = []
+        fs_outputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 }, location: Option.Some(0u32) })
+        m.entries.push(shader_ir.EntryPoint {
+            stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
+            io: shader_ir.EntryIo { varyings: Option.Some(varying), inputs: fs_inputs, outputs: fs_outputs },
+        })
+
+        let (msl, diags) = emit_msl_with(m, shader_ir.HostAbi.vein_door())
+        assert diags.len() == 0u64
+        assert msl.contains("bool _sh_ff [[front_facing]]")
+        assert msl.contains("_sh_ff, in.position")
+        assert msl.contains("_sh_b0 [[front_facing]]") == false
+        let _ = sf
+        mt_compile_msl("frontfacing", msl)?
+    }
+}
+
+// ── Depth textures, comparison samplers, cube textures ───────────────────────
+
+test "msl depth cube compare sampling compiles with xcrun metal" {
+    provide { std.sys.Host } {
+        let m = shader_ir.Module.new()
+        let sf = mt_f32(mut m)
+        let v2f = mt_v2f(mut m)
+        let v3f = mt_v3f(mut m)
+        let v4f = mt_v4f(mut m)
+        let tex_depth = mt_tex(mut m, .D2, false, true)
+        let tex_cube = mt_tex(mut m, .Cube, false, false)
+        let samp_cmp = mt_samp(mut m, true)
+        let samp_plain = mt_samp(mut m, false)
+
+        let of: Vec<shader_ir.FieldDef> = []
+        of.push(mfdef("colour", v4f, Option.Some(0u32), 0u32, 16u32))
+        let frag_out = m.add_struct(shader_ir.StructDef { name: "DepthFragOut", rule: .Natural, fields: of, flags: shader_ir.StructFlags { frag_out: true } })
+
+        let g_depth = m.add_global(mglobal_def("depth_tex", tex_depth, .Handle, 4u32))
+        let g_dsamp = m.add_global(mglobal_def("depth_samp", samp_cmp, .Handle, 1u32))
+        let g_cube = m.add_global(mglobal_def("cube_tex", tex_cube, .Handle, 5u32))
+        let g_samp = m.add_global(mglobal_def("plain_samp", samp_plain, .Handle, 2u32))
+
+        let fs_params: Vec<shader_ir.Param> = []
+        fs_params.push(mparam("dummy", sf))
+        let fe0 = mblk(mut m, [])
+        let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: mt_struct_t(mut m, frag_out), body: fe0, locals: [], stage: Option.Some(.Fragment) })
+        let l_uv = madd_local(mut m, fs, "uv", v2f)
+        let l_dir = madd_local(mut m, fs, "dir", v3f)
+        let l_d = madd_local(mut m, fs, "d", sf)
+        let l_d2 = madd_local(mut m, fs, "d2", sf)
+        let l_c = madd_local(mut m, fs, "c", v4f)
+        let stmts: Vec<shader_ir.StmtId> = []
+        stmts.push(mlet(mut m, l_uv, mvec(mut m, v2f, [mlit_f(mut m, 0.25), mlit_f(mut m, 0.5)])))
+        stmts.push(mlet(mut m, l_dir, mvec(mut m, v3f, [mlit_f(mut m, 1.0), mlit_f(mut m, 0.0), mlit_f(mut m, 0.0)])))
+        let uvx = mlocal(mut m, l_uv, v2f)
+        let d = mintr(mut m, .TextureSampleCompare, [
+            mglobal(mut m, g_depth), mglobal(mut m, g_dsamp), uvx, mlit_f(mut m, 0.5),
+        ], sf)
+        stmts.push(mlet(mut m, l_d, d))
+        let uvx2 = mlocal(mut m, l_uv, v2f)
+        let d2 = mintr(mut m, .TextureSampleCompareLevel, [
+            mglobal(mut m, g_depth), mglobal(mut m, g_dsamp), uvx2, mlit_f(mut m, 0.25), mlit_f(mut m, 1.0),
+        ], sf)
+        stmts.push(mlet(mut m, l_d2, d2))
+        let c = mintr(mut m, .TextureSample, [
+            mglobal(mut m, g_cube), mglobal(mut m, g_samp), mlocal(mut m, l_dir, v3f),
+        ], v4f)
+        stmts.push(mlet(mut m, l_c, c))
+        let cx = mswz1(mut m, mlocal(mut m, l_c, v4f), 0u8)
+        let cy = mswz1(mut m, mlocal(mut m, l_c, v4f), 1u8)
+        let col = mvec(mut m, v4f, [mlocal(mut m, l_d, sf), mlocal(mut m, l_d2, sf), cx, cy])
+        stmts.push(mreturn(mut m, mstruct_c(mut m, frag_out, [col])))
+        m.funcs[fs.index.to_u64()].body = mblk(mut m, stmts)
+        let fs_outputs: Vec<shader_ir.IoSlot> = []
+        fs_outputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 }, location: Option.Some(0u32) })
+        m.entries.push(shader_ir.EntryPoint {
+            stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
+            io: shader_ir.EntryIo { outputs: fs_outputs },
+        })
+
+        let (msl, diags) = emit_msl_with(m, shader_ir.HostAbi.vein_door())
+        assert diags.len() == 0u64
+        assert msl.contains("depth2d<float> depth_tex [[texture(0)]]")
+        assert msl.contains("texturecube<float> cube_tex [[texture(1)]]")
+        assert msl.contains("sampler depth_samp [[sampler(0)]]")
+        assert msl.contains("sampler plain_samp [[sampler(1)]]")
+        assert msl.contains(".sample_compare(")
+        assert msl.contains("metal::level(float(")
+        mt_compile_msl("depthcube", msl)?
+    }
+}
+
+// ── C9: raw-array vs wrapped-array crossing ──────────────────────────────────
+
+test "msl array crossing compiles with xcrun metal" {
+    provide { std.sys.Host } {
+        let m = shader_ir.Module.new()
+        let sf = mt_f32(mut m)
+        let v4f = mt_v4f(mut m)
+        let arr3 = mt_arr(mut m, sf, 3u32)
+
+        let bag_fields: Vec<shader_ir.FieldDef> = []
+        bag_fields.push(mfdef_plain("vals", arr3, 0u32, 12u32))
+        let bag = m.add_struct(shader_ir.StructDef { name: "Bag", rule: .Std430, fields: bag_fields })
+        let hold_fields: Vec<shader_ir.FieldDef> = []
+        hold_fields.push(mfdef_plain("vals", arr3, 0u32, 12u32))
+        let hold = m.add_struct(shader_ir.StructDef { name: "Hold", rule: .Natural, fields: hold_fields })
+        let of: Vec<shader_ir.FieldDef> = []
+        of.push(mfdef("colour", v4f, Option.Some(0u32), 0u32, 16u32))
+        let frag_out = m.add_struct(shader_ir.StructDef { name: "ArrFragOut", rule: .Natural, fields: of, flags: shader_ir.StructFlags { frag_out: true } })
+        let bag_ty = mt_struct_t(mut m, bag)
+        let hold_ty = mt_struct_t(mut m, hold)
+
+        let g_bag = m.add_global(mglobal_def("bag_u", bag_ty, .Uniform, 0u32))
+        let g_hold = m.add_global(mglobal_def("hold_u", hold_ty, .Uniform, 3u32))
+
+        let fs_params: Vec<shader_ir.Param> = []
+        fs_params.push(mparam("dummy", sf))
+        let fe0 = mblk(mut m, [])
+        let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: mt_struct_t(mut m, frag_out), body: fe0, locals: [], stage: Option.Some(.Fragment) })
+        let l_arr = madd_local(mut m, fs, "arr", arr3)
+        let l_bag = madd_local(mut m, fs, "bag", bag_ty)
+        let l_bag2 = madd_local(mut m, fs, "bag2", bag_ty)
+        let l_back = madd_local(mut m, fs, "back", arr3)
+        let l_hold = madd_local(mut m, fs, "hold", hold_ty)
+        let l_h0 = madd_local(mut m, fs, "h0", sf)
+        let stmts: Vec<shader_ir.StmtId> = []
+        // let arr: [f32; 3] = [1.0, 2.0, 3.0]            (wrapped local)
+        stmts.push(mlet(mut m, l_arr, marr_c(mut m, arr3, [mlit_f(mut m, 1.0), mlit_f(mut m, 2.0), mlit_f(mut m, 3.0)])))
+        // let bag: Bag = Bag(vals: arr)                  (wrapped -> raw field, ctor crossing)
+        stmts.push(mlet(mut m, l_bag, mstruct_c(mut m, bag, [mlocal(mut m, l_arr, arr3)])))
+        stmts.push(mvar(mut m, l_bag2, mlocal(mut m, l_bag, bag_ty)))
+        // bag2.vals = arr                                (wrapped -> raw field, assign crossing)
+        stmts.push(massign(mut m, mfield(mut m, mlocal(mut m, l_bag2, bag_ty), 0u32), mlocal(mut m, l_arr, arr3)))
+        // let back: [f32; 3] = bag2.vals                 (raw field -> wrapped local)
+        stmts.push(mlet(mut m, l_back, mfield(mut m, mlocal(mut m, l_bag2, bag_ty), 0u32)))
+        // let hold: Hold = Hold(vals: bag2.vals)         (raw field -> wrapped field)
+        stmts.push(mlet(mut m, l_hold, mstruct_c(mut m, hold, [mfield(mut m, mlocal(mut m, l_bag2, bag_ty), 0u32)])))
+        let h0x = mindex(mut m, mfield(mut m, mlocal(mut m, l_hold, hold_ty), 0u32), mlit_u(mut m, 0u32))
+        stmts.push(mlet(mut m, l_h0, h0x))
+        // Touch the uniform globals so both structs are resource-threaded too.
+        let bx = mfield(mut m, mglobal(mut m, g_bag), 0u32)
+        let hx = mfield(mut m, mglobal(mut m, g_hold), 0u32)
+        let b0 = mindex(mut m, bx, mlit_u(mut m, 0u32))
+        let h1 = mindex(mut m, hx, mlit_u(mut m, 1u32))
+        let bback = mindex(mut m, mlocal(mut m, l_back, arr3), mlit_u(mut m, 2u32))
+        let col = mvec(mut m, v4f, [
+            mlocal(mut m, l_h0, sf), b0, mbind(mut m, .Add, h1, bback, sf), mlit_f(mut m, 0.0),
+        ])
+        stmts.push(mreturn(mut m, mstruct_c(mut m, frag_out, [col])))
+        m.funcs[fs.index.to_u64()].body = mblk(mut m, stmts)
+        let fs_outputs: Vec<shader_ir.IoSlot> = []
+        fs_outputs.push(shader_ir.IoSlot { name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 }, location: Option.Some(0u32) })
+        m.entries.push(shader_ir.EntryPoint {
+            stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
+            io: shader_ir.EntryIo { outputs: fs_outputs },
+        })
+
+        let (msl, diags) = emit_msl_with(m, shader_ir.HostAbi.vein_door())
+        assert diags.len() == 0u64
+        assert msl.contains("struct Bag {")
+        assert msl.contains("float vals[3];")
+        assert msl.contains("_sh_ai")
+        mt_compile_msl("arraycross", msl)?
+    }
+}

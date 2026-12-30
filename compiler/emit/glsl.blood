@@ -1,0 +1,1874 @@
+/// GLSL ES 3.00 (vertex + fragment) and GLSL ES 3.10 (compute) backend.
+namespace shader_emit
+
+// ── Type Spelling ────────────────────────────────────────────────────────────
+
+pub fn glsl_scalar_type(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "bool".clone()
+        .F32 => "float".clone()
+        .I32 => "int".clone()
+        .U32 => "uint".clone()
+    }
+}
+
+pub fn glsl_vec_prefix(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "bvec".clone()
+        .F32 => "vec".clone()
+        .I32 => "ivec".clone()
+        .U32 => "uvec".clone()
+    }
+}
+
+pub fn glsl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+    if width <= 1u32 { return glsl_scalar_type(s) }
+    "${glsl_vec_prefix(s)}${fmt_u32(width)}"
+}
+
+pub fn glsl_tex_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Texture { dim, arrayed, depth, sampled: _ } => {
+            if depth {
+                match dim {
+                    .D2 => if arrayed { "sampler2DArrayShadow".clone() } else { "sampler2DShadow".clone() }
+                    .Cube => "samplerCubeShadow".clone()
+                    _ => "sampler2DShadow".clone()
+                }
+            } else {
+                match dim {
+                    .D1 => "sampler2D".clone()
+                    .D2 => if arrayed { "sampler2DArray".clone() } else { "sampler2D".clone() }
+                    .D3 => "sampler3D".clone()
+                    .Cube => "samplerCube".clone()
+                }
+            }
+        }
+        _ => "sampler2D".clone(),
+    }
+}
+
+pub fn glsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "void".clone()
+        .Scalar(s) => glsl_scalar_type(s)
+        .Vec { lane, width } => glsl_vec_type(lane, width.to_u32())
+        .Mat { cols, rows, lane: _ } => "mat${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}"
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "${glsl_type_name(m, elem)}[${fmt_u32(n)}]"
+                .None => glsl_type_name(m, elem)
+            }
+        }
+        .Struct(sid) => mangle(m.structs[sid.index.to_u64()].name, .Glsl)
+        .Texture { .. } => glsl_tex_type(m, ty)
+        .Sampler { .. } => "sampler2D".clone()
+        .Atomic(s) => match s {
+            .I32 => "int".clone()
+            _ => "uint".clone()
+        }
+    }
+}
+
+/// Declaration spelling (`<type> <name>`, with array brackets attached to the name).
+pub fn glsl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "${glsl_decl(m, elem, name)}[${fmt_u32(n)}]"
+                .None => "${glsl_decl(m, elem, name)}[]"
+            }
+        }
+        _ => "${glsl_type_name(m, ty)} ${name}"
+    }
+}
+
+pub fn glsl_scalar_zero(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "false".clone()
+        .F32 => "0.0".clone()
+        .I32 => "0".clone()
+        .U32 => "0u".clone()
+    }
+}
+
+pub fn glsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "".clone()
+        .Scalar(s) => glsl_scalar_zero(s)
+        .Vec { lane, width } => {
+            let out = glsl_vec_type(lane, width.to_u32())
+            out.push("(")
+            out.push(glsl_scalar_zero(lane))
+            out.push(")")
+            out
+        }
+        .Mat { cols, rows, lane: _ } => {
+            "mat${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}(0.0)"
+        }
+        .Array { elem, len } => {
+            let out = glsl_type_name(m, ty)
+            out.push("(")
+            match len {
+                .Some(n) => {
+                    let i = 0u32
+                    while i < n {
+                        if i > 0u32 { out.push(", ") }
+                        out.push(glsl_zero(m, elem))
+                        i += 1u32
+                    }
+                }
+                .None => {}
+            }
+            out.push(")")
+            out
+        }
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let out = mangle(sd.name, .Glsl)
+            out.push("(")
+            let i = 0u64
+            while i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(glsl_zero(m, sd.fields[i].ty))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Texture { .. } => "sampler2D".clone()
+        .Sampler { .. } => "".clone()
+        .Atomic(s) => glsl_scalar_zero(s)
+    }
+}
+
+// ── Const Value Spelling ─────────────────────────────────────────────────────
+
+fn glsl_const_scalar(cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        _ => "0".clone()
+    }
+}
+
+pub fn glsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        .Vec(items) => {
+            let out = glsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(glsl_const_scalar(items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Mat(items) => {
+            let k = m.types[ty.index.to_u64()].kind
+            let col_ty = match k {
+                .Mat { cols: _, rows, lane } => glsl_vec_type(lane, rows.to_u32())
+                _ => "vec4".clone()
+            }
+            let out = glsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(col_ty.clone())
+                out.push("(")
+                match items[i] {
+                    .Vec(comps) => {
+                        let j = 0u64
+                        while j < comps.len() {
+                            if j > 0u64 { out.push(", ") }
+                            out.push(glsl_const_scalar(comps[j]))
+                            j += 1u64
+                        }
+                    }
+                    _ => out.push(glsl_const_scalar(items[i])),
+                }
+                out.push(")")
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Array(items) => {
+            let elem = match m.types[ty.index.to_u64()].kind {
+                .Array { elem, len: _ } => elem
+                _ => ty
+            }
+            let out = glsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(glsl_const_value(m, elem, items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Struct(items) => {
+            let sid = match m.types[ty.index.to_u64()].kind {
+                .Struct(sid) => sid
+                _ => return "".clone(),
+            }
+            let sd = m.structs[sid.index.to_u64()]
+            let out = mangle(sd.name, .Glsl)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() && i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(glsl_const_value(m, sd.fields[i].ty, items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+// ── Small Type Queries ───────────────────────────────────────────────────────
+
+pub fn type_struct_sid(m: shader_ir.Module, ty: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+    match m.types[ty.index.to_u64()].kind {
+        .Struct(sid) => .Some(sid)
+        _ => .None,
+    }
+}
+
+pub fn type_is_vec(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Vec { .. } => true
+        _ => false,
+    }
+}
+
+pub fn type_vec_width(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+    match m.types[ty.index.to_u64()].kind {
+        .Vec { width, .. } => width.to_u32()
+        _ => 1u32,
+    }
+}
+
+pub fn type_lane(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.Scalar {
+    match m.types[ty.index.to_u64()].kind {
+        .Scalar(s) => s
+        .Vec { lane, .. } => lane
+        .Atomic(s) => s
+        _ => .F32,
+    }
+}
+
+pub fn type_is_bool_scalar(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Scalar(.Bool) => true
+        _ => false,
+    }
+}
+
+pub fn type_is_array(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Array { .. } => true
+        _ => false,
+    }
+}
+
+pub fn type_is_sampler(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Sampler { .. } => true
+        _ => false,
+    }
+}
+
+pub fn type_tex_arrayed(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Texture { arrayed, .. } => arrayed
+        _ => false,
+    }
+}
+
+fn glsl_scalar_family(s: shader_ir.Scalar) -> u8 {
+    match s {
+        .Bool | .F32 => 0u8
+        .U32 => 1u8
+        .I32 => 2u8
+    }
+}
+
+fn glsl_attr_kind(field: shader_ir.FieldDef, field_ty: shader_ir.TypeId, m: shader_ir.Module) -> u8 {
+    match field.packed {
+        .Some(p) => match p {
+            .Float32 | .Float16 | .Unorm16 | .Snorm16 | .Unorm8 | .Snorm8 => 0u8
+            .Uint32 | .Uint16 | .Uint8 => 1u8
+            .Sint32 | .Sint16 | .Sint8 => 2u8
+        },
+        .None => glsl_scalar_family(type_lane(m, field_ty)),
+    }
+}
+
+fn glsl_attr_type(kind: u8, width: u32) -> str {
+    let prefix = if kind == 0u8 { "vec" } else if kind == 1u8 { "uvec" } else { "ivec" }
+    let base = if kind == 0u8 { "float" } else if kind == 1u8 { "uint" } else { "int" }
+    if width <= 1u32 { return base.clone() }
+    "${prefix}${fmt_u32(width)}"
+}
+
+fn glsl_global_name(m: shader_ir.Module, gid: shader_ir.GlobalId, suffix: str, abi: shader_ir.HostAbi) -> str {
+    let g = m.globals[gid.index.to_u64()]
+    let k = m.types[g.ty.index.to_u64()].kind
+    match k {
+        .Texture { .. } => {
+            if abi.glsl_vein_picture_names {
+                if g.binding is .Some(b) {
+                    if b.binding >= abi.texture_binding_min {
+                        return "picture${fmt_u32(b.binding - abi.texture_binding_min)}_${suffix}"
+                    }
+                }
+            }
+            mangle(g.name, .Glsl)
+        }
+        _ => mangle(g.name, .Glsl),
+    }
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+fn glsl_swizzle_chars(parts: Vec<u8>) -> str {
+    let out = ""
+    for p in parts {
+        match p {
+            0u8 => out.push("x")
+            1u8 => out.push("y")
+            2u8 => out.push("z")
+            _ => out.push("w")
+        }
+    }
+    out
+}
+
+pub fn glsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Local(id) => w.push(mangle(local_name_raw(f, id), .Glsl)),
+        .Global(gid) => w.push(glsl_global_name(m, gid, w.suffix, w.abi)),
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Glsl)),
+        .Field { base, field } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            let bsid = type_struct_sid(m, base_ty)
+            glsl_expr(m, f, base, mut w)
+            w.push(".")
+            match bsid {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    if field.to_u64() < sd.fields.len() {
+                        w.push(mangle(sd.fields[field.to_u64()].name, .Glsl))
+                    }
+                }
+                .None => w.push("_f${fmt_u32(field)}"),
+            }
+        }
+        .Swizzle { base, parts } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            glsl_expr(m, f, base, mut w)
+            if type_is_vec(m, base_ty) {
+                w.push(".")
+                w.push(glsl_swizzle_chars(parts))
+            }
+        }
+        .Index { base, index } => {
+            glsl_expr(m, f, base, mut w)
+            w.push("[")
+            glsl_expr(m, f, index, mut w)
+            w.push("]")
+        }
+        .Call { func, args } => {
+            let cf = m.funcs[func.index.to_u64()]
+            w.push(mangle(cf.name, .Glsl))
+            w.push("(")
+            let first = true
+            let i = 0u64
+            while i < args.len() {
+                let skip = i < cf.params.len() && type_is_sampler(m, cf.params[i].ty)
+                if !skip {
+                    if !first { w.push(", ") }
+                    glsl_expr(m, f, args[i], mut w)
+                    first = false
+                }
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Intrinsic { which, args } => glsl_intrinsic(m, f, ex.ty, which, args, mut w),
+        .Convert { value, from, kind } => glsl_convert(m, f, value, from, ex.ty, kind, mut w),
+        .Construct { kind, args } => glsl_construct(m, f, kind, args, ex.ty, mut w),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            glsl_expr(m, f, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => glsl_binary(m, f, op, lhs, rhs, ex.ty, mut w),
+        .Select { cond, accept, reject } => {
+            let cty = m.exprs[cond.index.to_u64()].ty
+            if type_is_vec(m, cty) {
+                w.push("mix(")
+                glsl_expr(m, f, reject, mut w)
+                w.push(", ")
+                glsl_expr(m, f, accept, mut w)
+                w.push(", ")
+                glsl_expr(m, f, cond, mut w)
+                w.push(")")
+            } else {
+                w.push("(")
+                glsl_expr(m, f, cond, mut w)
+                w.push(" ? ")
+                glsl_expr(m, f, accept, mut w)
+                w.push(" : ")
+                glsl_expr(m, f, reject, mut w)
+                w.push(")")
+            }
+        }
+        .Zero => w.push(glsl_zero(m, ex.ty)),
+    }
+}
+
+fn glsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+    let lhs_ty = m.exprs[lhs.index.to_u64()].ty
+    let rhs_ty = m.exprs[rhs.index.to_u64()].ty
+    match op {
+        .Rem => {
+            // Portable remainder: a - b * (a / b) (truncated toward zero on every backend).
+            w.push("(")
+            glsl_expr(m, f, lhs, mut w)
+            w.push(" - (")
+            glsl_expr(m, f, rhs, mut w)
+            w.push(") * ((")
+            glsl_expr(m, f, lhs, mut w)
+            w.push(") / (")
+            glsl_expr(m, f, rhs, mut w)
+            w.push(")))")
+            let _ = result_ty
+            return
+        }
+        _ => {}
+    }
+    if op == .Shl || op == .Shr {
+        let is_u = type_lane(m, rhs_ty) == .U32
+        let mask = if is_u { "31u".clone() } else { "31".clone() }
+        w.push("(")
+        glsl_expr(m, f, lhs, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        glsl_expr(m, f, rhs, mut w)
+        w.push(" & ${mask}))")
+        return
+    }
+    let lhs_bool = type_is_bool_scalar(m, lhs_ty)
+    let sep = match op {
+        .Add => " + "
+        .Sub => " - "
+        .Mul => " * "
+        .Div => " / "
+        .And => if lhs_bool { " && " } else { " & " }
+        .Or => if lhs_bool { " || " } else { " | " }
+        .Xor => if lhs_bool { " != " } else { " ^ " }
+        .Eq => " == "
+        .Ne => " != "
+        .Lt => " < "
+        .Le => " <= "
+        .Gt => " > "
+        .Ge => " >= "
+        .LogicalAnd => " && "
+        .LogicalOr => " || "
+        _ => " + "
+    }
+    w.push("(")
+    glsl_expr(m, f, lhs, mut w)
+    w.push(sep)
+    glsl_expr(m, f, rhs, mut w)
+    w.push(")")
+}
+
+fn glsl_convert(m: shader_ir.Module, f: shader_ir.Function, value: shader_ir.ExprId, from: shader_ir.TypeId, to: shader_ir.TypeId, kind: shader_ir.ConvertKind, mut w: Writer) {
+    let from_k = m.types[from.index.to_u64()].kind
+    let to_k = m.types[to.index.to_u64()].kind
+    if from == to {
+        glsl_expr(m, f, value, mut w)
+        return
+    }
+    if kind == .Bitcast {
+        let fl = type_lane(m, from)
+        let tl = type_lane(m, to)
+        let fw = type_vec_width(m, from)
+        let tw = type_vec_width(m, to)
+        if fw == tw {
+            if fl == .F32 && tl == .U32 { w.push("floatBitsToUint("); glsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .F32 && tl == .I32 { w.push("floatBitsToInt("); glsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .U32 && tl == .F32 { w.push("uintBitsToFloat("); glsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .I32 && tl == .F32 { w.push("intBitsToFloat("); glsl_expr(m, f, value, mut w); w.push(")"); return }
+        }
+        // Integer reinterpretation (two's complement modulo conversion has identical bits).
+        w.push(glsl_type_name(m, to))
+        w.push("(")
+        glsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    // Saturating float -> uint conversion to match WGSL's defined semantics.
+    let fl = type_lane(m, from)
+    let tl = type_lane(m, to)
+    if fl == .F32 && tl == .U32 {
+        let width = type_vec_width(m, to)
+        if width <= 1u32 {
+            w.push("sh_f2u32(")
+            glsl_expr(m, f, value, mut w)
+            w.push(")")
+        } else {
+            w.push("${glsl_vec_type(.U32, width)}(")
+            w.push("sh_f2u32((")
+            glsl_expr(m, f, value, mut w)
+            w.push(").x), sh_f2u32((")
+            glsl_expr(m, f, value, mut w)
+            w.push(").y)")
+            if width >= 3u32 {
+                w.push(", sh_f2u32((")
+                glsl_expr(m, f, value, mut w)
+                w.push(").z)")
+            }
+            if width >= 4u32 {
+                w.push(", sh_f2u32((")
+                glsl_expr(m, f, value, mut w)
+                w.push(").w)")
+            }
+            w.push(")")
+        }
+        return
+    }
+    let _ = (from_k, to_k)
+    w.push(glsl_type_name(m, to))
+    w.push("(")
+    glsl_expr(m, f, value, mut w)
+    w.push(")")
+}
+
+fn glsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+    match kind {
+        .Vector => {
+            w.push(glsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                glsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Matrix => {
+            w.push(glsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                glsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Array => {
+            w.push(glsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                glsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Struct(sid) => {
+            w.push(mangle(m.structs[sid.index.to_u64()].name, .Glsl))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                glsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+    }
+}
+
+fn glsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+    w.push(name)
+    w.push("(")
+    let i = from
+    while i < args.len() {
+        if i > from { w.push(", ") }
+        glsl_expr(m, f, args[i], mut w)
+        i += 1u64
+    }
+    w.push(")")
+}
+
+/// Index of the coordinate expression in texture intrinsic args: supports both
+/// `(tex, sampler, coords...)` and `(tex, coords...)`.
+fn glsl_tex_coord_start(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+    if args.len() >= 3u64 {
+        let a1_ty = m.exprs[args[1u64].index.to_u64()].ty
+        if type_is_sampler(m, a1_ty) { return 2u64 }
+        let a0_ty = m.exprs[args[0u64].index.to_u64()].ty
+        match m.types[a0_ty.index.to_u64()].kind {
+            .Texture { .. } => {
+                // (tex, coords, ...) where coords is a vector, not a sampler.
+                let a1_k = m.types[a1_ty.index.to_u64()].kind
+                match a1_k {
+                    .Vec { .. } => return 1u64,
+                    _ => return 2u64,
+                }
+            }
+            _ => return 2u64,
+        }
+    }
+    1u64
+}
+
+fn glsl_emit_tex_coords(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, coord_idx: u64, extra_idx: u64, mut w: Writer) {
+    let arrayed = type_tex_arrayed(m, tex_ty)
+    let ci = args[coord_idx].index.to_u64()
+    let cw = type_vec_width(m, m.exprs[ci].ty)
+    if arrayed && cw == 2u32 && extra_idx < args.len() {
+        w.push("vec3(")
+        glsl_expr(m, f, args[coord_idx], mut w)
+        w.push(", float(")
+        glsl_expr(m, f, args[extra_idx], mut w)
+        w.push("))")
+    } else {
+        glsl_expr(m, f, args[coord_idx], mut w)
+    }
+}
+
+fn glsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    match which {
+        .Abs => glsl_named_call(m, f, "abs", args, 0u64, mut w),
+        .Sign => glsl_named_call(m, f, "sign", args, 0u64, mut w),
+        .Floor => glsl_named_call(m, f, "floor", args, 0u64, mut w),
+        .Ceil => glsl_named_call(m, f, "ceil", args, 0u64, mut w),
+        .Fract => glsl_named_call(m, f, "fract", args, 0u64, mut w),
+        .Trunc => glsl_named_call(m, f, "trunc", args, 0u64, mut w),
+        .Round => glsl_named_call(m, f, "round", args, 0u64, mut w),
+        .Sqrt => glsl_named_call(m, f, "sqrt", args, 0u64, mut w),
+        .InverseSqrt => glsl_named_call(m, f, "inversesqrt", args, 0u64, mut w),
+        .Exp => glsl_named_call(m, f, "exp", args, 0u64, mut w),
+        .Exp2 => glsl_named_call(m, f, "exp2", args, 0u64, mut w),
+        .Log => glsl_named_call(m, f, "log", args, 0u64, mut w),
+        .Log2 => glsl_named_call(m, f, "log2", args, 0u64, mut w),
+        .Pow => glsl_named_call(m, f, "pow", args, 0u64, mut w),
+        .Sin => glsl_named_call(m, f, "sin", args, 0u64, mut w),
+        .Cos => glsl_named_call(m, f, "cos", args, 0u64, mut w),
+        .Tan => glsl_named_call(m, f, "tan", args, 0u64, mut w),
+        .Asin => glsl_named_call(m, f, "asin", args, 0u64, mut w),
+        .Acos => glsl_named_call(m, f, "acos", args, 0u64, mut w),
+        .Atan => glsl_named_call(m, f, "atan", args, 0u64, mut w),
+        .Atan2 => glsl_named_call(m, f, "atan", args, 0u64, mut w),
+        .Min => glsl_named_call(m, f, "min", args, 0u64, mut w),
+        .Max => glsl_named_call(m, f, "max", args, 0u64, mut w),
+        .Clamp => glsl_named_call(m, f, "clamp", args, 0u64, mut w),
+        .Mix => glsl_named_call(m, f, "mix", args, 0u64, mut w),
+        .Step => glsl_named_call(m, f, "step", args, 0u64, mut w),
+        .Smoothstep => glsl_named_call(m, f, "sh_smoothstep", args, 0u64, mut w),
+        .Fma => {
+            // GLSL ES 3.00 has no fma(); fused multiply-add lowered portably.
+            w.push("((")
+            glsl_expr(m, f, args[0u64], mut w)
+            w.push(") * (")
+            glsl_expr(m, f, args[1u64], mut w)
+            w.push(") + (")
+            glsl_expr(m, f, args[2u64], mut w)
+            w.push("))")
+        }
+        .Distance => glsl_named_call(m, f, "distance", args, 0u64, mut w),
+        .Length => glsl_named_call(m, f, "length", args, 0u64, mut w),
+        .Normalize => glsl_named_call(m, f, "normalize", args, 0u64, mut w),
+        .Dot => glsl_named_call(m, f, "dot", args, 0u64, mut w),
+        .Cross => glsl_named_call(m, f, "cross", args, 0u64, mut w),
+        .Reflect => glsl_named_call(m, f, "reflect", args, 0u64, mut w),
+        .All => glsl_named_call(m, f, "all", args, 0u64, mut w),
+        .Any => glsl_named_call(m, f, "any", args, 0u64, mut w),
+        .Dpdx => glsl_named_call(m, f, "dFdx", args, 0u64, mut w),
+        .Dpdy => glsl_named_call(m, f, "dFdy", args, 0u64, mut w),
+        .Fwidth => glsl_named_call(m, f, "fwidth", args, 0u64, mut w),
+        .TextureSample => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = glsl_tex_coord_start(m, args)
+            w.push("texture(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if tex_ty_is_arrayed_sep(m, tex_ty, args, ci) {
+                glsl_emit_tex_coords(m, f, tex_ty, args, ci, ci + 1u64, mut w)
+            } else {
+                glsl_expr(m, f, args[ci], mut w)
+            }
+            w.push(")")
+        }
+        .TextureSampleLevel => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = glsl_tex_coord_start(m, args)
+            let lvl = args.len() - 1u64
+            w.push("textureLod(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if glsl_tex_arrayed_extra(m, tex_ty, args, ci) {
+                glsl_emit_tex_coords(m, f, tex_ty, args, ci, ci + 1u64, mut w)
+            } else {
+                glsl_expr(m, f, args[ci], mut w)
+            }
+            w.push(", float(")
+            glsl_expr(m, f, args[lvl], mut w)
+            w.push("))")
+        }
+        .TextureSampleBias => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = glsl_tex_coord_start(m, args)
+            let bias = args.len() - 1u64
+            w.push("texture(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if glsl_tex_arrayed_extra(m, tex_ty, args, ci) {
+                glsl_emit_tex_coords(m, f, tex_ty, args, ci, ci + 1u64, mut w)
+            } else {
+                glsl_expr(m, f, args[ci], mut w)
+            }
+            w.push(", float(")
+            glsl_expr(m, f, args[bias], mut w)
+            w.push("))")
+        }
+        .TextureSampleGrad => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = glsl_tex_coord_start(m, args)
+            let n = args.len()
+            w.push("textureGrad(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if glsl_tex_arrayed_extra(m, tex_ty, args, ci) {
+                glsl_emit_tex_coords(m, f, tex_ty, args, ci, ci + 1u64, mut w)
+                w.push(", ")
+                glsl_expr(m, f, args[n - 2u64], mut w)
+                w.push(", ")
+                glsl_expr(m, f, args[n - 1u64], mut w)
+            } else {
+                glsl_expr(m, f, args[ci], mut w)
+                w.push(", ")
+                glsl_expr(m, f, args[n - 2u64], mut w)
+                w.push(", ")
+                glsl_expr(m, f, args[n - 1u64], mut w)
+            }
+            w.push(")")
+        }
+        .TextureDimensions => {
+            let tex = args[0u64]
+            let has_lvl = args.len() >= 2u64
+            if !type_is_vec(m, result_ty) {
+                // scalar width (1D)
+                w.push("int(textureSize(")
+                glsl_expr(m, f, tex, mut w)
+                w.push(", ")
+                if has_lvl {
+                    w.push("int(")
+                    glsl_expr(m, f, args[1u64], mut w)
+                    w.push(")")
+                } else { w.push("0") }
+                w.push(").x)")
+            } else {
+                w.push(glsl_type_name(m, result_ty))
+                w.push("(textureSize(")
+                glsl_expr(m, f, tex, mut w)
+                w.push(", ")
+                if has_lvl {
+                    w.push("int(")
+                    glsl_expr(m, f, args[1u64], mut w)
+                    w.push(")")
+                } else { w.push("0") }
+                w.push(").xy)")
+            }
+        }
+        .TextureSampleCompare => {
+            let tex = args[0u64]
+            let ci = glsl_tex_coord_start(m, args)
+            w.push("texture(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", vec3(")
+            glsl_expr(m, f, args[ci], mut w)
+            w.push(", float(")
+            glsl_expr(m, f, args[ci + 1u64], mut w)
+            w.push(")))")
+        }
+        .TextureSampleCompareLevel => {
+            // Explicit-LOD compare: textureLod(sampler2DShadow, vec3(uv, ref), level).
+            let tex = args[0u64]
+            let ci = glsl_tex_coord_start(m, args)
+            w.push("textureLod(")
+            glsl_expr(m, f, tex, mut w)
+            w.push(", vec3(")
+            glsl_expr(m, f, args[ci], mut w)
+            w.push(", float(")
+            glsl_expr(m, f, args[ci + 1u64], mut w)
+            w.push(")), float(")
+            if args.len() > ci + 2u64 {
+                glsl_expr(m, f, args[args.len() - 1u64], mut w)
+            } else {
+                w.push("0.0")
+            }
+            w.push("))")
+        }
+        .Unpack2x16snorm => glsl_named_call(m, f, "unpackSnorm2x16", args, 0u64, mut w),
+        .Pack2x16snorm => glsl_named_call(m, f, "packSnorm2x16", args, 0u64, mut w),
+        .WorkgroupBarrier => {
+            w.push("memoryBarrierShared(); barrier()")
+        }
+        .StorageBarrier => {
+            w.push("memoryBarrierBuffer(); barrier()")
+        }
+        .AtomicLoad => {
+            let ptr_ty = m.exprs[args[0u64].index.to_u64()].ty
+            let zero = if type_lane(m, ptr_ty) == .I32 { "0" } else { "0u" }
+            w.push("atomicAdd(")
+            glsl_expr(m, f, args[0u64], mut w)
+            w.push(", ${zero})")
+        }
+        .AtomicStore => {
+            w.push("atomicExchange(")
+            glsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            glsl_expr(m, f, args[1u64], mut w)
+            w.push(")")
+        }
+        .AtomicAdd => glsl_named_call(m, f, "atomicAdd", args, 0u64, mut w),
+        .AtomicSub => {
+            let ptr_ty = m.exprs[args[0u64].index.to_u64()].ty
+            w.push("atomicAdd(")
+            glsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            if type_lane(m, ptr_ty) == .I32 {
+                w.push("(-(")
+                glsl_expr(m, f, args[1u64], mut w)
+                w.push("))")
+            } else {
+                w.push("(0u - (")
+                glsl_expr(m, f, args[1u64], mut w)
+                w.push("))")
+            }
+            w.push(")")
+        }
+        .AtomicMin => glsl_named_call(m, f, "atomicMin", args, 0u64, mut w),
+        .AtomicMax => glsl_named_call(m, f, "atomicMax", args, 0u64, mut w),
+        .AtomicAnd => glsl_named_call(m, f, "atomicAnd", args, 0u64, mut w),
+        .AtomicOr => glsl_named_call(m, f, "atomicOr", args, 0u64, mut w),
+        .AtomicXor => glsl_named_call(m, f, "atomicXor", args, 0u64, mut w),
+        .AtomicExchange => glsl_named_call(m, f, "atomicExchange", args, 0u64, mut w),
+        .AtomicCas => glsl_named_call(m, f, "atomicCompSwap", args, 0u64, mut w),
+    }
+}
+
+fn tex_ty_is_arrayed_sep(m: shader_ir.Module, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64) -> bool {
+    if !type_tex_arrayed(m, tex_ty) { return false }
+    let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    cw == 2u32 && ci + 1u64 < args.len()
+}
+
+fn glsl_tex_arrayed_extra(m: shader_ir.Module, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64) -> bool {
+    tex_ty_is_arrayed_sep(m, tex_ty, args, ci)
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+fn glsl_assign_op_text(op: shader_ir.AssignOp) -> str {
+    match op {
+        .Assign => "=".clone()
+        .Add => "+=".clone()
+        .Sub => "-=".clone()
+        .Mul => "*=".clone()
+        .Div => "/=".clone()
+        .Rem => "%=".clone()
+        .And => "&=".clone()
+        .Or => "|=".clone()
+        .Xor => "^=".clone()
+        .Shl => "<<=".clone()
+        .Shr => ">>=".clone()
+    }
+}
+
+fn glsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Glsl)
+            let ty = local_ty(f, local)
+            w.push(glsl_decl(m, ty, name))
+            w.push(" = ")
+            glsl_expr(m, f, init, mut w)
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Glsl)
+            let ty = local_ty(f, local)
+            w.push(glsl_decl(m, ty, name))
+            if init is .Some(e) {
+                w.push(" = ")
+                glsl_expr(m, f, e, mut w)
+            }
+        }
+        .Assign { target, op, value } => glsl_assign(m, f, target, op, value, mut w),
+        .Expr(e) => glsl_expr(m, f, e, mut w),
+        _ => {}
+    }
+}
+
+fn glsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+    let tty = m.exprs[target.index.to_u64()].ty
+    let vty = m.exprs[value.index.to_u64()].ty
+    if op == .Assign && type_is_array(m, tty) && type_is_array(m, vty) {
+        // GLSL ES has no whole-array assignment: copy element-wise.
+        let n = match m.types[tty.index.to_u64()].kind {
+            .Array { elem: _, len } => match len { .Some(n) => n, .None => 0u32 }
+            _ => 0u32,
+        }
+        let k = w.fresh()
+        let idx = "_sh_c${fmt_u32(k)}"
+        w.push("for (int ${idx} = 0; ${idx} < ${fmt_u32(n)}; ++${idx}) { ")
+        glsl_expr(m, f, target, mut w)
+        w.push("[${idx}] = ")
+        glsl_expr(m, f, value, mut w)
+        w.push("[${idx}]; }")
+        return
+    }
+    if op == .Rem {
+        // t = t - v * (t / v)
+        glsl_expr(m, f, target, mut w)
+        w.push(" = ")
+        glsl_expr(m, f, target, mut w)
+        w.push(" - (")
+        glsl_expr(m, f, value, mut w)
+        w.push(") * ((")
+        glsl_expr(m, f, target, mut w)
+        w.push(") / (")
+        glsl_expr(m, f, value, mut w)
+        w.push("))")
+        return
+    }
+    if op == .Shl || op == .Shr {
+        let mask = if type_lane(m, vty) == .U32 { "31u".clone() } else { "31".clone() }
+        glsl_expr(m, f, target, mut w)
+        w.push(if op == .Shl { " <<= (" } else { " >>= (" })
+        glsl_expr(m, f, value, mut w)
+        w.push(" & ${mask})")
+        return
+    }
+    glsl_expr(m, f, target, mut w)
+    w.push(" ")
+    w.push(glsl_assign_op_text(op))
+    w.push(" ")
+    glsl_expr(m, f, value, mut w)
+}
+
+fn glsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Glsl)
+            let ty = local_ty(f, local)
+            let init_ty = m.exprs[init.index.to_u64()].ty
+            let init_kind = m.exprs[init.index.to_u64()].kind
+            let is_ctor = match init_kind {
+                .Construct { kind: .Array, args: _ } => true
+                .Zero => true
+                _ => false,
+            }
+            w.indent(ind)
+            if type_is_array(m, ty) && type_is_array(m, init_ty) && !is_ctor {
+                w.push(glsl_decl(m, ty, name))
+                w.push(";\n")
+                glsl_array_copy(m, f, name, ty, init, mut w, ind)
+            } else {
+                w.push(glsl_decl(m, ty, name))
+                w.push(" = ")
+                glsl_expr(m, f, init, mut w)
+                w.push(";\n")
+            }
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Glsl)
+            let ty = local_ty(f, local)
+            w.indent(ind)
+            w.push(glsl_decl(m, ty, name))
+            if init is .Some(e) {
+                let ety = m.exprs[e.index.to_u64()].ty
+                let ek = m.exprs[e.index.to_u64()].kind
+                let is_ctor = match ek {
+                    .Construct { kind: .Array, args: _ } => true
+                    .Zero => true
+                    _ => false,
+                }
+                if type_is_array(m, ty) && type_is_array(m, ety) && !is_ctor {
+                    w.push(";\n")
+                    glsl_array_copy(m, f, name, ty, e, mut w, ind)
+                } else {
+                    w.push(" = ")
+                    glsl_expr(m, f, e, mut w)
+                    w.push(";\n")
+                }
+            } else {
+                w.push(" = ")
+                w.push(glsl_zero(m, ty))
+                w.push(";\n")
+            }
+        }
+        .Assign { target, op, value } => {
+            w.indent(ind)
+            glsl_assign(m, f, target, op, value, mut w)
+            w.push(";\n")
+        }
+        .Expr(e) => {
+            let ex = m.exprs[e.index.to_u64()]
+            w.indent(ind)
+            match ex.kind {
+                .Intrinsic { which: .WorkgroupBarrier, args: _ } => {
+                    w.push("memoryBarrierShared(); barrier();\n")
+                }
+                .Intrinsic { which: .StorageBarrier, args: _ } => {
+                    w.push("memoryBarrierBuffer(); barrier();\n")
+                }
+                _ => {
+                    glsl_expr(m, f, e, mut w)
+                    w.push(";\n")
+                }
+            }
+        }
+        .If { cond, then_, else_ } => {
+            w.indent(ind)
+            w.push("if (")
+            glsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            glsl_block(m, f, then_, mut w, ind + 1u32)
+            w.indent(ind)
+            if else_ is .Some(eb) {
+                w.push("} else {\n")
+                glsl_block(m, f, eb, mut w, ind + 1u32)
+                w.indent(ind)
+            }
+            w.push("}\n")
+        }
+        .For { init, cond, update, body } => {
+            w.indent(ind)
+            w.push("for (")
+            if init is .Some(is) { glsl_partial(m, f, is, mut w) }
+            w.push("; ")
+            if cond is .Some(ce) { glsl_expr(m, f, ce, mut w) }
+            w.push("; ")
+            if update is .Some(us) { glsl_partial(m, f, us, mut w) }
+            w.push(") {\n")
+            glsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .While { cond, body } => {
+            w.indent(ind)
+            w.push("while (")
+            glsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            glsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Switch { scrutinee, cases } => {
+            let sty = m.exprs[scrutinee.index.to_u64()].ty
+            let sw_u = type_lane(m, sty) == .U32
+            w.indent(ind)
+            w.push("switch (")
+            glsl_expr(m, f, scrutinee, mut w)
+            w.push(") {\n")
+            for c in cases {
+                w.indent(ind + 1u32)
+                if c.is_default {
+                    w.push("default: {\n")
+                } else {
+                    for sel in c.selectors {
+                        if sw_u { w.push("case ${fmt_u32(sel.to_u32())}u: ") } else { w.push("case ${fmt_i32(sel)}: ") }
+                    }
+                    w.push("{\n")
+                }
+                glsl_block(m, f, c.body, mut w, ind + 2u32)
+                w.indent(ind + 2u32)
+                w.push("break;\n")
+                w.indent(ind + 1u32)
+                w.push("}\n")
+            }
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Break => { w.indent(ind); w.push("break;\n") }
+        .Continue => { w.indent(ind); w.push("continue;\n") }
+        .Return { value } => {
+            w.indent(ind)
+            if value is .Some(e) {
+                w.push("return ")
+                glsl_expr(m, f, e, mut w)
+                w.push(";\n")
+            } else {
+                w.push("return;\n")
+            }
+        }
+        .Discard => { w.indent(ind); w.push("discard;\n") }
+    }
+}
+
+fn glsl_array_copy(m: shader_ir.Module, f: shader_ir.Function, name: str, ty: shader_ir.TypeId, src: shader_ir.ExprId, mut w: Writer, ind: u32) {
+    let n = match m.types[ty.index.to_u64()].kind {
+        .Array { elem: _, len } => match len { .Some(n) => n, .None => 0u32 }
+        _ => 0u32,
+    }
+    let k = w.fresh()
+    let idx = "_sh_c${fmt_u32(k)}"
+    w.indent(ind)
+    w.push("for (int ${idx} = 0; ${idx} < ${fmt_u32(n)}; ++${idx}) { ${name}[${idx}] = ")
+    glsl_expr(m, f, src, mut w)
+    w.push("[${idx}]; }\n")
+}
+
+fn glsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        glsl_stmt(m, f, s, mut w, ind)
+    }
+}
+
+// ── Structure / Global Emission ──────────────────────────────────────────────
+
+fn glsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.structs.len() {
+        if !needs.structs[i] { continue }
+        let sd = m.structs[i]
+        w.push("struct ${mangle(sd.name, .Glsl)} {\n")
+        for f in sd.fields {
+            w.push("    ")
+            w.push(glsl_decl(m, f.ty, mangle(f.name, .Glsl)))
+            w.push(";\n")
+        }
+        w.push("};\n\n")
+    }
+}
+
+fn glsl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.consts.len() {
+        if !needs.consts[i] { continue }
+        let c = m.consts[i]
+        w.push("const ")
+        w.push(glsl_decl(m, c.ty, mangle(c.name, .Glsl)))
+        w.push(" = ")
+        w.push(glsl_const_value(m, c.ty, c.value))
+        w.push(";\n")
+    }
+    w.push("\n")
+}
+
+fn glsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, stage: shader_ir.Stage, suffix: str, mut w: Writer) {
+    // Uniform blocks
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Uniform { continue }
+        // GLSL ES 3.00 uniform blocks have no layout(binding=) qualifier; Vein binds
+        // `door_{vs,fs}` and `numbers_{vs,fs}` by block name (slots 0 and 3).
+        let name = mangle(g.name, .Glsl)
+        let block_name = if w.abi.glsl_stage_suffix_ubos { "${name}_${suffix}" } else { "${name}_ubo" }
+        w.push("layout(std140) uniform ${block_name} {\n")
+        w.push("    ")
+        w.push(glsl_decl(m, g.ty, name))
+        w.push(";\n};\n")
+    }
+    // Storage buffers (compute)
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Storage { continue }
+        let binding = match g.binding { .Some(b) => b.binding, .None => 0u32 }
+        let name = mangle(g.name, .Glsl)
+        let qual = match g.access { .Read => "readonly ", .ReadWrite => "" }
+        w.push("layout(std430, binding = ${fmt_u32(binding)}) ${qual}buffer ${name}_buf {\n")
+        w.push("    ")
+        w.push(glsl_decl(m, g.ty, name))
+        w.push(";\n};\n")
+    }
+    // Private module globals
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Private { continue }
+        let name = mangle(g.name, .Glsl)
+        w.push(glsl_decl(m, g.ty, name))
+        if g.init is .Some(init) {
+            // Global initialisers must be constant expressions; literal/const/zero nodes are.
+            w.push(" = ")
+            glsl_expr_lit(m, init, mut w)
+        } else {
+            w.push(" = ")
+            w.push(glsl_zero(m, g.ty))
+        }
+        w.push(";\n")
+    }
+    // Workgroup shared variables (compute)
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Workgroup { continue }
+        let name = mangle(g.name, .Glsl)
+        w.push("shared ")
+        w.push(glsl_decl(m, g.ty, name))
+        w.push(";\n")
+    }
+    // Texture uniforms (samplers are combined into the sampler2D in GLSL ES)
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Handle { continue }
+        let k = m.types[g.ty.index.to_u64()].kind
+        match k {
+            .Sampler { .. } => {}
+            .Texture { .. } => {
+                w.push("uniform highp ${glsl_tex_type(m, g.ty)} ${glsl_global_name(m, shader_ir.GlobalId { index: i.to_u32() }, suffix, w.abi)};\n")
+            }
+            _ => {}
+        }
+    }
+    let _ = stage
+    w.push("\n")
+}
+
+fn glsl_expr_lit(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Glsl)),
+        .Zero => w.push(glsl_zero(m, ex.ty)),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            glsl_expr_lit(m, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => {
+            let sep = match op {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " * "
+                .Div => " / "
+                _ => " + "
+            }
+            w.push("(")
+            glsl_expr_lit(m, lhs, mut w)
+            w.push(sep)
+            glsl_expr_lit(m, rhs, mut w)
+            w.push(")")
+        }
+        _ => w.push("0"),
+    }
+}
+
+fn glsl_smoothstep_helpers(mut w: Writer) {
+    w.push("float sh_smoothstep(float e0, float e1, float x) {\n")
+    w.push("    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);\n")
+    w.push("    return t * t * (3.0 - 2.0 * t);\n}\n")
+    let i = 2u32
+    while i <= 4u32 {
+        let t = glsl_vec_type(.F32, i)
+        w.push("${t} sh_smoothstep(${t} e0, ${t} e1, ${t} x) {\n")
+        w.push("    ${t} t = clamp((x - e0) / (e1 - e0), ${t}(0.0), ${t}(1.0));\n")
+        w.push("    return t * t * (${t}(3.0) - ${t}(2.0) * t);\n}\n")
+        i += 1u32
+    }
+    w.push("uint sh_f2u32(float x) {\n")
+    w.push("    if (!(x > 0.0)) { return 0u; }\n")
+    w.push("    if (x >= 4294967296.0) { return 4294967295u; }\n")
+    w.push("    return uint(x);\n}\n\n")
+}
+
+fn glsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
+    let f = m.funcs[fi.to_u64()]
+    w.push(glsl_type_name(m, f.result))
+    w.push(" ")
+    w.push(mangle(f.name, .Glsl))
+    w.push("(")
+    let first = true
+    for p in f.params {
+        if type_is_sampler(m, p.ty) { continue }
+        if !first { w.push(", ") }
+        first = false
+        if p.by_ref { w.push("inout ") }
+        w.push(glsl_decl(m, p.ty, mangle(p.name, .Glsl)))
+    }
+    w.push(") {\n")
+    glsl_block(m, f, f.body, mut w, 1u32)
+    w.push("}\n\n")
+}
+
+// ── Entry Point Resolution ───────────────────────────────────────────────────
+
+fn find_param_slot(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
+    for i in 0..e.io.inputs.len() {
+        match e.io.inputs[i].source {
+            .Param(k) => if k == pi { return .Some(i.to_u32()) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn find_global_by_name(m: shader_ir.Module, name: str) -> Option<u32> {
+    for i in 0..m.globals.len() {
+        if m.globals[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn entry_struct_by_flag(m: shader_ir.Module, f: shader_ir.Function, record: bool) -> Option<shader_ir.StructId> {
+    for p in f.params {
+        match type_struct_sid(m, p.ty) {
+            .Some(sid) => {
+                let fl = m.structs[sid.index.to_u64()].flags
+                if (record && fl.record) || (!record && fl.shape) { return .Some(sid) }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..m.globals.len() {
+        match type_struct_sid(m, m.globals[i].ty) {
+            .Some(sid) => {
+                let fl = m.structs[sid.index.to_u64()].flags
+                if (record && fl.record) || (!record && fl.shape) { return .Some(sid) }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn entry_varying_sid(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Option<shader_ir.StructId> {
+    if e.io.varyings is .Some(sid) { return .Some(sid) }
+    match type_struct_sid(m, f.result) {
+        .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
+        .None => {}
+    }
+    for p in f.params {
+        match type_struct_sid(m, p.ty) {
+            .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn glsl_attr_decl_for_field(m: shader_ir.Module, field: shader_ir.FieldDef, loc: u32, mut w: Writer) {
+    let kind = glsl_attr_kind(field, field.ty, m)
+    let width = type_vec_width(m, field.ty)
+    w.push("layout(location = ${fmt_u32(loc)}) in ${glsl_attr_type(kind, width)} _p2vs_location${fmt_u32(loc)};\n")
+}
+
+fn glsl_attr_decode(m: shader_ir.Module, ty: shader_ir.TypeId, kind: u8, loc: u32) -> str {
+    let raw = "_p2vs_location${fmt_u32(loc)}"
+    if glsl_scalar_family(type_lane(m, ty)) == kind { return raw }
+    "${glsl_type_name(m, ty)}(${raw})"
+}
+
+fn collect_attr_locs(m: shader_ir.Module, sid: shader_ir.StructId, mut locs: Vec<u32>) {
+    let sd = m.structs[sid.index.to_u64()]
+    for f in sd.fields {
+        if f.location is .Some(loc) {
+            if !locs.contains(loc) { locs.push(loc) }
+        }
+    }
+}
+
+fn glsl_emit_vertex_inputs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function, mut w: Writer) {
+    let locs: Vec<u32> = []
+    let rec = match e.io.record {
+        .Some(sid) => Option.Some(sid)
+        .None => entry_struct_by_flag(m, f, true)
+    }
+    let sha = match e.io.shape {
+        .Some(sid) => Option.Some(sid)
+        .None => entry_struct_by_flag(m, f, false)
+    }
+    if rec is .Some(sid) { collect_attr_locs(m, sid, mut locs) }
+    if sha is .Some(sid) { collect_attr_locs(m, sid, mut locs) }
+    if rec is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { glsl_attr_decl_for_field(m, fld, loc, mut w) }
+        }
+    }
+    if sha is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { glsl_attr_decl_for_field(m, fld, loc, mut w) }
+        }
+    }
+    for slot in e.io.inputs {
+        if slot.builtin is .None {
+            if slot.location is .Some(loc) {
+                if !locs.contains(loc) {
+                    locs.push(loc)
+                    w.push("layout(location = ${fmt_u32(loc)}) in ${glsl_type_name(m, slot.ty)} _p2vs_location${fmt_u32(loc)};\n")
+                }
+            }
+        }
+    }
+}
+
+fn glsl_record_expr(m: shader_ir.Module, sid: shader_ir.StructId, mut w: Writer) {
+    let sd = m.structs[sid.index.to_u64()]
+    w.push(mangle(sd.name, .Glsl))
+    w.push("(")
+    let i = 0u64
+    while i < sd.fields.len() {
+        if i > 0u64 { w.push(", ") }
+        let fld = sd.fields[i]
+        if fld.location is .Some(loc) {
+            let kind = glsl_attr_kind(fld, fld.ty, m)
+            w.push(glsl_attr_decode(m, fld.ty, kind, loc))
+        } else {
+            w.push(glsl_zero(m, fld.ty))
+        }
+        i += 1u64
+    }
+    w.push(")")
+}
+
+fn glsl_varying_decls(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function, stage: shader_ir.Stage, mut w: Writer) {
+    let vsid = entry_varying_sid(m, e, f)
+    match vsid {
+        .Some(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let dir = if stage == .Vertex { "out" } else { "in" }
+            for fld in sd.fields {
+                if fld.builtin is .Some(_) { continue }
+                if fld.location is .Some(loc) {
+                    let q = if fld.interp is .Some(.Flat) { "flat " } else { "smooth " }
+                    let d = glsl_decl(m, fld.ty, "_vs2fs_location${fmt_u32(loc)}")
+                    w.push("${q}${dir} ${d};\n")
+                }
+            }
+        }
+        .None => {
+            if stage == .Fragment {
+                for slot in e.io.inputs {
+                    if slot.builtin is .None {
+                        if slot.location is .Some(loc) {
+                            // Integer varyings must be flat-qualified in GLSL ES.
+                            let lane = type_lane(m, slot.ty)
+                            let is_flat = match slot.interp {
+                                .Some(.Flat) => true,
+                                _ => lane == .I32 || lane == .U32,
+                            }
+                            let q = if is_flat { "flat " } else { "" }
+                            let d = glsl_decl(m, slot.ty, "_vs2fs_location${fmt_u32(loc)}")
+                            w.push("${q}in ${d};\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glsl_frag_out_decls(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function, mut w: Writer) {
+    match type_struct_sid(m, f.result) {
+        .Some(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            for fld in sd.fields {
+                if fld.is_discard { continue }
+                if fld.builtin is .Some(_) { continue }
+                if fld.location is .Some(loc) {
+                    let d = glsl_decl(m, fld.ty, "_fs2p_location${fmt_u32(loc)}")
+                    w.push("layout(location = ${fmt_u32(loc)}) out ${d};\n")
+                }
+            }
+        }
+        .None => {
+            for slot in e.io.outputs {
+                if slot.builtin is .None {
+                    let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                    let d = glsl_decl(m, slot.ty, "_fs2p_location${fmt_u32(loc)}")
+                    w.push("layout(location = ${fmt_u32(loc)}) out ${d};\n")
+                }
+            }
+        }
+    }
+}
+
+fn builtin_scalar_family(b: shader_ir.Builtin) -> u8 {
+    match b {
+        .Position | .FragCoord => 0u8
+        .FrontFacing => 3u8
+        .VertexIndex | .InstanceIndex => 2u8
+        .LocalInvocationId | .WorkgroupId | .NumWorkgroups | .GlobalInvocationId => 1u8
+        .FragDepth => 0u8
+        .LocalInvocationIndex => 1u8
+    }
+}
+
+fn builtin_width(b: shader_ir.Builtin) -> u32 {
+    match b {
+        .LocalInvocationId | .WorkgroupId | .NumWorkgroups | .GlobalInvocationId => 3u32,
+        .Position | .FragCoord => 4u32,
+        _ => 1u32,
+    }
+}
+
+fn glsl_builtin_text(b: shader_ir.Builtin, stage: shader_ir.Stage, mut w: Writer) {
+    match b {
+        .Position => {
+            if stage == .Fragment { w.push("gl_FragCoord") } else { w.push("gl_Position") }
+        }
+        .VertexIndex => w.push("gl_VertexID"),
+        .InstanceIndex => w.push("gl_InstanceID"),
+        .FrontFacing => w.push("gl_FrontFacing"),
+        .FragDepth => {
+            w.push("gl_FragCoord.z")
+        }
+        .LocalInvocationId => w.push("gl_LocalInvocationID"),
+        .LocalInvocationIndex => w.push("gl_LocalInvocationIndex"),
+        .WorkgroupId => w.push("gl_WorkGroupID"),
+        .NumWorkgroups => w.push("gl_NumWorkGroups"),
+        .GlobalInvocationId => w.push("gl_GlobalInvocationID"),
+        .FragCoord => w.push("gl_FragCoord"),
+    }
+}
+
+fn glsl_builtin_to(m: shader_ir.Module, b: shader_ir.Builtin, stage: shader_ir.Stage, to_ty: shader_ir.TypeId, mut w: Writer) {
+    if type_is_array(m, to_ty) && builtin_width(b) == 3u32 {
+        w.push("uint[3](")
+        glsl_builtin_text(b, stage, mut w)
+        w.push(".x, ")
+        glsl_builtin_text(b, stage, mut w)
+        w.push(".y, ")
+        glsl_builtin_text(b, stage, mut w)
+        w.push(".z)")
+        return
+    }
+    let bf = builtin_scalar_family(b)
+    let tl = type_lane(m, to_ty)
+    let tw = type_vec_width(m, to_ty)
+    let tf = glsl_scalar_family(tl)
+    let bw = if b == .Position { 4u32 } else { builtin_width(b) }
+    let same = bf == tf && bw == tw
+    if same {
+        glsl_builtin_text(b, stage, mut w)
+        return
+    }
+    w.push(glsl_type_name(m, to_ty))
+    w.push("(")
+    glsl_builtin_text(b, stage, mut w)
+    w.push(")")
+}
+
+fn glsl_entry_arg(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function, pi: u32, stage: shader_ir.Stage, mut w: Writer) {
+    let p = f.params[pi.to_u64()]
+    let slot_idx = find_param_slot(e, pi)
+    if slot_idx is .Some(si) {
+        let slot = e.io.inputs[si.to_u64()]
+        if slot.builtin is .Some(b) {
+            glsl_builtin_to(m, b, stage, p.ty, mut w)
+            return
+        }
+        if slot.location is .Some(loc) {
+            if stage == .Vertex {
+                w.push("_p2vs_location${fmt_u32(loc)}")
+                return
+            }
+            if stage == .Fragment {
+                w.push("_vs2fs_location${fmt_u32(loc)}")
+                return
+            }
+        }
+    }
+    // Struct-typed parameters.
+    match type_struct_sid(m, p.ty) {
+        .Some(sid) => {
+            if stage == .Vertex {
+                let rec = match e.io.record { .Some(r) => Option.Some(r), .None => entry_struct_by_flag(m, f, true) }
+                let sha = match e.io.shape { .Some(s) => Option.Some(s), .None => entry_struct_by_flag(m, f, false) }
+                let is_buf = (rec is .Some(r) && r == sid) || (sha is .Some(s) && s == sid)
+                if is_buf {
+                    glsl_record_expr(m, sid, mut w)
+                    return
+                }
+            }
+            if stage == .Fragment {
+                let vsid = entry_varying_sid(m, e, f)
+                let is_var = match vsid { .Some(v) => v == sid, .None => false }
+                if is_var {
+                    glsl_varying_expr(m, sid, mut w)
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+    // Fall back to a global with the same name (uniform/handle/resource param).
+    match find_global_by_name(m, p.name) {
+        .Some(gi) => {
+            let g = m.globals[gi.to_u64()]
+            if g.space == .Uniform || g.space == .Handle || g.space == .Storage {
+                w.push(glsl_global_name(m, shader_ir.GlobalId { index: gi }, stage_suffix(stage), w.abi))
+                return
+            }
+        }
+        .None => {}
+    }
+    w.push(glsl_zero(m, p.ty))
+}
+
+fn glsl_varying_expr(m: shader_ir.Module, sid: shader_ir.StructId, mut w: Writer) {
+    let sd = m.structs[sid.index.to_u64()]
+    w.push(mangle(sd.name, .Glsl))
+    w.push("(")
+    let i = 0u64
+    while i < sd.fields.len() {
+        if i > 0u64 { w.push(", ") }
+        let fld = sd.fields[i]
+        if fld.builtin is .Some(b) {
+            match b {
+                .Position | .FragCoord => w.push("gl_FragCoord"),
+                .FrontFacing => w.push("gl_FrontFacing"),
+                .FragDepth => w.push("gl_FragCoord.z"),
+                _ => w.push(glsl_zero(m, fld.ty)),
+            }
+        } else if fld.location is .Some(loc) {
+            w.push("_vs2fs_location${fmt_u32(loc)}")
+        } else {
+            w.push(glsl_zero(m, fld.ty))
+        }
+        i += 1u64
+    }
+    w.push(")")
+}
+
+fn glsl_main(m: shader_ir.Module, ei: u32, stage: shader_ir.Stage, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let entry_name = mangle(f.name, .Glsl)
+    let result_ty = f.result
+    let has_result = match m.types[result_ty.index.to_u64()].kind {
+        .Void => false
+        _ => true,
+    }
+    w.push("void main() {\n")
+    if has_result {
+        w.push("    ${glsl_type_name(m, result_ty)} _sh_r = ${entry_name}(")
+    } else {
+        w.push("    ${entry_name}(")
+    }
+    let i = 0u32
+    while i < f.params.len() {
+        if i > 0u32 { w.push(", ") }
+        let p = f.params[i.to_u64()]
+        if type_is_sampler(m, p.ty) {
+            // GLSL drops standalone sampler parameters.
+        } else {
+            glsl_entry_arg(m, e, f, i, stage, mut w)
+        }
+        i += 1u32
+    }
+    w.push(");\n")
+    match stage {
+        .Vertex => {
+            if has_result {
+                match type_struct_sid(m, result_ty) {
+                    .Some(sid) => {
+                        let sd = m.structs[sid.index.to_u64()]
+                        for k in 0..sd.fields.len() {
+                            let fld = sd.fields[k]
+                            if fld.builtin is .Some(.Position) {
+                                w.push("    gl_Position = _sh_r.${mangle(fld.name, .Glsl)};\n")
+                            } else if fld.builtin is .Some(.FragDepth) {
+                                w.push("    gl_FragDepth = _sh_r.${mangle(fld.name, .Glsl)};\n")
+                            } else if fld.location is .Some(loc) {
+                                if fld.builtin is .None {
+                                    w.push("    _vs2fs_location${fmt_u32(loc)} = _sh_r.${mangle(fld.name, .Glsl)};\n")
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        // Non-struct result: match against declared output slots.
+                        let placed = false
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                placed = true
+                                if slot.builtin is .Some(.Position) {
+                                    w.push("    gl_Position = _sh_r;\n")
+                                } else if slot.location is .Some(loc) {
+                                    w.push("    _vs2fs_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                        if !placed {
+                            if type_vec_width(m, result_ty) == 4u32 {
+                                w.push("    gl_Position = _sh_r;\n")
+                            }
+                        }
+                    }
+                }
+            }
+            // Clip-space depth remap (source [0,1] depth, GLSL [-1,1]).
+            if w.abi.depth_range == .NegOneToOne {
+                w.push("    gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n")
+            }
+        }
+        .Fragment => {
+            if has_result {
+                match type_struct_sid(m, result_ty) {
+                    .Some(sid) => {
+                        let sd = m.structs[sid.index.to_u64()]
+                        for k in 0..sd.fields.len() {
+                            let fld = sd.fields[k]
+                            if fld.is_discard {
+                                w.push("    if (_sh_r.${mangle(fld.name, .Glsl)}) { discard; }\n")
+                            } else if fld.builtin is .Some(.FragDepth) {
+                                w.push("    gl_FragDepth = _sh_r.${mangle(fld.name, .Glsl)};\n")
+                            } else if fld.location is .Some(loc) {
+                                if fld.builtin is .None {
+                                    w.push("    _fs2p_location${fmt_u32(loc)} = _sh_r.${mangle(fld.name, .Glsl)};\n")
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        let placed = false
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                placed = true
+                                let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                                if slot.builtin is .Some(.FragDepth) {
+                                    w.push("    gl_FragDepth = _sh_r;\n")
+                                } else {
+                                    w.push("    _fs2p_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                        if !placed {
+                            w.push("    _fs2p_location0 = _sh_r;\n")
+                        }
+                    }
+                }
+            }
+        }
+        .Compute => {}
+    }
+    w.push("}\n")
+}
+
+// ── Driver ───────────────────────────────────────────────────────────────────
+
+/// Emit a standalone GLSL ES 3.00 (vertex/fragment) or GLSL ES 3.10 (compute) program for
+/// the first entry point matching `stage`. Returns the source plus any diagnostics.
+pub fn emit_glsl(m: shader_ir.Module, stage: shader_ir.Stage) -> (str, Vec<shader_ir.Diagnostic>) {
+    emit_glsl_with(m, stage, shader_ir.HostAbi.vein_door())
+}
+
+/// Emit GLSL ES 3.00 / 3.10 using an explicit [[shader_ir.HostAbi]] profile.
+pub fn emit_glsl_with(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
+    let diags: Vec<shader_ir.Diagnostic> = []
+    let ei = match find_entry(m, stage) {
+        .Some(i) => i,
+        .None => {
+            diags.push(shader_ir.diag_err("no entry point for the requested stage", shader_ir.Span {}))
+            return ("", diags)
+        }
+    }
+    let e = m.entries[ei.to_u64()]
+    let needs = compute_reachable(m, e.func)
+    // GLSL ES version: compute auto-upgrades to at least 310 es (SSBOs / barriers
+    // need ES 3.10); vertex/fragment honour the ABI version verbatim.
+    let glsl_version = if stage == .Compute && abi.glsl_es_version < 310u32 { 310u32 } else { abi.glsl_es_version }
+    // Storage buffers are ES 3.10-only: fail closed in vertex/fragment below 310 es.
+    if stage != .Compute && glsl_version < 310u32 {
+        for i in 0..m.globals.len() {
+            if needs.globals[i] && m.globals[i].space == .Storage {
+                diags.push(shader_ir.diag_err("Storage buffer `${m.globals[i].name}` requires GLSL ES 3.10 (#version 310 es) in vertex/fragment stages; raise glsl_es_version to 310 or move the buffer to compute", m.globals[i].span))
+                return ("", diags)
+            }
+        }
+    }
+    let suffix = stage_suffix(stage)
+    let w = Writer.with_abi(abi)
+    w.suffix = suffix.clone()
+    match stage {
+        .Vertex | .Fragment => {
+            w.push("#version ${fmt_u32(glsl_version)} es\n")
+            w.push("precision highp float;\n")
+            w.push("precision highp int;\n\n")
+        }
+        .Compute => {
+            w.push("#version ${fmt_u32(glsl_version)} es\n")
+            w.push("precision highp float;\n")
+            w.push("precision highp int;\n\n")
+            let wg = match e.workgroup { .Some(x) => x, .None => [64u32, 1u32, 1u32] }
+            w.push("layout(local_size_x = ${fmt_u32(wg[0u64])}, local_size_y = ${fmt_u32(wg[1u64])}, local_size_z = ${fmt_u32(wg[2u64])}) in;\n\n")
+        }
+    }
+    glsl_struct_defs(m, needs, mut w)
+    glsl_const_defs(m, needs, mut w)
+    glsl_globals(m, needs, stage, suffix, mut w)
+    // Stage IO declarations.
+    let f = m.funcs[e.func.index.to_u64()]
+    if stage == .Vertex {
+        glsl_emit_vertex_inputs(m, e, f, mut w)
+        glsl_varying_decls(m, e, f, stage, mut w)
+        w.push("\n")
+    } else if stage == .Fragment {
+        glsl_varying_decls(m, e, f, stage, mut w)
+        glsl_frag_out_decls(m, e, f, mut w)
+        w.push("\n")
+    }
+    glsl_smoothstep_helpers(mut w)
+    let order = func_order(m, needs)
+    for fi in order {
+        glsl_emit_function(m, fi, mut w)
+    }
+    glsl_main(m, ei, stage, mut w)
+    (w.finish(), diags)
+}

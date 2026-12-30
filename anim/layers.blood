@@ -1,0 +1,121 @@
+namespace anim
+
+/// Bitmask selecting bones for masked blends: bit `i` (`0..8`) selects bone `i`
+/// of a `BonePose`, and bit 8 (`BONE_MASK_ROOT`) additionally selects the root.
+/// Values are refined to the 9 defined bits.
+///
+/// Typical masks:
+/// * `BONE_MASK_LOWER` (`0x0F`) — legs only.
+/// * `BONE_MASK_UPPER` (`0xF0`) — spine / arms / head.
+/// * `BONE_MASK_ALL` (`0xFF`) — every bone, root pinned to the base layer.
+/// * `BONE_MASK_ALL | BONE_MASK_ROOT` (`0x1FF`) — every bone and the root.
+pub type BoneMask = u32 where self <= 0x1FFu32
+
+// ---------------------------------------------------------------------------
+// PoseStack — 3-layer character pose composer (all `Copy`, zero heap).
+// ---------------------------------------------------------------------------
+
+/// Three-layer character pose composer:
+///
+/// 1. **Base** (`base`) — full-body locomotion pose.
+/// 2. **Upper-body overlay** (`upper`), blended over the base through
+///    `upper_mask` by `upper_weight` (e.g. swing a sword while running).
+///    The root always comes from `base` unless `BONE_MASK_ROOT` is set.
+/// 3. **Additive** (`additive`) — scaled by `additive_weight` and added on
+///    top (breathing, hit-flinch, recoil). No allocation, no temporaries.
+@derive(Copy)
+pub struct PoseStack {
+    pub base: BonePose,
+    pub upper: BonePose,
+    pub upper_mask: BoneMask,
+    pub upper_weight: f32,
+    pub additive: BonePose,
+    pub additive_weight: f32,
+}
+
+/// A pose stack over `base` with no upper-body or additive contribution yet.
+pub fn PoseStack.new(base: BonePose) -> PoseStack {
+    PoseStack {
+        base,
+        upper: BonePose.identity(),
+        upper_mask: BONE_MASK_UPPER,
+        upper_weight: 0.0,
+        additive: BonePose.zero(),
+        additive_weight: 0.0,
+    }
+}
+
+/// Sets the masked upper-body layer and returns the updated stack.
+pub fn PoseStack.with_upper(s: PoseStack, upper: BonePose, mask: BoneMask, weight: f32) -> PoseStack {
+    PoseStack { upper, upper_mask: mask, upper_weight: weight, ..s }
+}
+
+/// Sets the additive layer and returns the updated stack.
+pub fn PoseStack.with_additive(s: PoseStack, additive: BonePose, weight: f32) -> PoseStack {
+    PoseStack { additive, additive_weight: weight, ..s }
+}
+
+/// Composes the three layers into the final `BonePose`:
+/// `add_delta(blend_masked(base, upper, w_upper, mask), additive, w_add)`.
+pub fn PoseStack.compose(s: PoseStack) -> BonePose {
+    let body = BonePose.blend_masked(s.base, s.upper, s.upper_weight, s.upper_mask)
+    BonePose.add_delta(body, s.additive, s.additive_weight)
+}
+
+/// Stateless form of `PoseStack.compose`: layers passed directly, zero heap.
+pub fn PoseStack.compose_layers(
+    base: BonePose,
+    upper: BonePose,
+    upper_mask: BoneMask,
+    upper_weight: f32,
+    additive: BonePose,
+    additive_weight: f32,
+) -> BonePose {
+    let body = BonePose.blend_masked(base, upper, upper_weight, upper_mask)
+    BonePose.add_delta(body, additive, additive_weight)
+}
+
+// ---------------------------------------------------------------------------
+// FxStack — base `SurfaceFx` + weighted / timed status overlay.
+// ---------------------------------------------------------------------------
+
+/// Blends a base `SurfaceFx` with a status overlay (hit flash, burn, curse,
+/// wetness, ...) by `weight` in `[0, 1]`. `Copy`, zero heap.
+@derive(Copy)
+pub struct FxStack {
+    pub base: SurfaceFx,
+    pub overlay: SurfaceFx,
+    pub weight: f32,
+}
+
+/// An FX stack over `base` with a zero-weight overlay.
+pub fn FxStack.new(base: SurfaceFx) -> FxStack {
+    FxStack { base, overlay: base, weight: 0.0 }
+}
+
+/// Sets the overlay and its weight, returning the updated stack.
+pub fn FxStack.with_overlay(s: FxStack, overlay: SurfaceFx, weight: f32) -> FxStack {
+    FxStack { overlay, weight, ..s }
+}
+
+/// Applies the overlay to the base surface (`weight` clamped to `[0, 1]`).
+/// A non-positive weight returns `base` untouched.
+pub fn FxStack.compose(s: FxStack) -> SurfaceFx {
+    if !(s.weight > 0.0) { return s.base }
+    Blend.blend<SurfaceFx>(s.base, s.overlay, clamp01(s.weight))
+}
+
+/// Fades an overlay out over `duration_s`: weight is `1` at `elapsed = 0`,
+/// decreases linearly and reaches `0` at `elapsed >= duration_s` (or when
+/// `duration_s <= 0`), returning `base` untouched once expired.
+pub fn FxStack.compose_timed(
+    base: SurfaceFx,
+    overlay: SurfaceFx,
+    elapsed_s: f32,
+    duration_s: f32,
+) -> SurfaceFx {
+    if !(duration_s > 0.0) { return base }
+    if !(elapsed_s < duration_s) { return base }
+    if !(elapsed_s > 0.0) { return overlay }
+    Blend.blend<SurfaceFx>(base, overlay, clamp01(1.0 - elapsed_s / duration_s))
+}

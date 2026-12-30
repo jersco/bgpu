@@ -1,0 +1,86 @@
+/// GGX metallic-roughness PBR shader for static meshes
+/// (`namespace bgpu_shaders.pbr_lit`, PLAN.md §5.9).
+///
+/// Frozen bindings (group 0 everywhere): frame `FrameUbo` @0, albedo tex
+/// @1, sampler @2, metallic-roughness tex @3 (G = roughness, B = metallic,
+/// glTF convention), shadow depth tex @4, shadow compare sampler @5,
+/// `SurfaceFxUniform` @6. Shade core: shared `common.pbr_direct_sun` GGX,
+/// 3x3 PCF shadow compare, `SurfaceFx` blood tint / wetness / heat glow /
+/// dissolve cut / fresnel rim, exponential fog. All textures are sampled
+/// unconditionally at the top of `fs` (uniform control flow) before any
+/// branchy work; the dissolve cut is returned via `FragOut.cut`. Written in
+/// the comma style the shader front-end parser accepts (host Blood accepts
+/// it too).
+namespace bgpu_shaders.pbr_lit
+
+/// Static vertex stream (matches `mesh.VertexStatic`, pad dropped):
+/// position @0, normal @1, tangent @2, uv @3. `@repr(C)` (natural rule)
+/// because the packed layout would put the `float2` uv at offset 36, which
+/// MSL's natural layout cannot represent (`reconcile_msl` fails closed);
+/// every backend binds attributes by `@location`, so the host 48-byte
+/// vertex buffer (`mesh.pack_static`) is unaffected.
+@repr(C) @derive(Copy)
+pub struct Vertex {
+    @gpu.location(0) pub position: gpu.Vec3,
+    @gpu.location(1) pub normal: gpu.Vec3,
+    @gpu.location(2) pub tangent: gpu.Vec3,
+    @gpu.location(3) pub uv: simd<f32, 2>,
+}
+
+/// Vertex-to-fragment varyings: clip position builtin, world position @0,
+/// world normal @1, world tangent @2, uv @3.
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>,
+    @gpu.location(0) pub world_pos: gpu.Vec3,
+    @gpu.location(1) pub normal: gpu.Vec3,
+    @gpu.location(2) pub tangent: gpu.Vec3,
+    @gpu.location(3) pub uv: simd<f32, 2>,
+}
+
+/// Fragment output: lit colour @0 plus the dissolve discard flag.
+@derive(Copy)
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>,
+    @gpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(v: Vertex, @gpu.group(0) @gpu.binding(0) frame: bgpu_shaders.common.FrameUbo) -> Varying {
+    let clip = frame.view_proj.mul_vec4(gpu.v4(v.position.x, v.position.y, v.position.z, 1.0))
+    Varying { position: clip, world_pos: v.position, normal: v.normal, tangent: v.tangent, uv: v.uv }
+}
+
+/// @fragment
+pub fn fs(@gpu.group(0) @gpu.binding(0) frame: bgpu_shaders.common.FrameUbo, @gpu.group(0) @gpu.binding(1) albedo: gpu.Tex2D, @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler, @gpu.group(0) @gpu.binding(3) metallic_rough: gpu.Tex2D, @gpu.group(0) @gpu.binding(4) shadow: gpu.DepthTex2D, @gpu.group(0) @gpu.binding(5) shadow_samp: gpu.DepthSampler, @gpu.group(0) @gpu.binding(6) fx: bgpu_shaders.common.SurfaceFxUniform, v: Varying) -> FragOut {
+    // Sample EVERYTHING unconditionally first (uniform control flow), so no
+    // texture fetch ever sits under a non-uniform branch.
+    let alb_tex = gpu.sample(albedo, samp, v.uv)
+    let mr_tex = gpu.sample(metallic_rough, samp, v.uv)
+    let lp = frame.light_view_proj.mul_vec4(gpu.v4(v.world_pos.x, v.world_pos.y, v.world_pos.z, 1.0))
+    let invw = 1.0 / gpu.w(lp)
+    let suv = gpu.v2(gpu.x(lp) * invw * 0.5 + 0.5, 0.5 - gpu.y(lp) * invw * 0.5)
+    let ref_depth = gpu.z(lp) * invw * 0.5 + 0.5 - 0.0005
+    let tx = frame.shadow_texel
+    let sh = (gpu.sample_depth_compare(shadow, shadow_samp, suv, ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv + gpu.v2(tx, 0.0), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv - gpu.v2(tx, 0.0), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv + gpu.v2(0.0, tx), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv - gpu.v2(0.0, tx), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv + gpu.v2(tx, tx), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv - gpu.v2(tx, tx), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv + gpu.v2(tx, -tx), ref_depth) + gpu.sample_depth_compare(shadow, shadow_samp, suv + gpu.v2(-tx, tx), ref_depth)) * 0.11111111
+    let n = v.normal.normalize()
+    let view_dir = frame.cam_pos.sub(v.world_pos).normalize()
+    let rough0 = gpu.y(mr_tex)
+    let metal0 = gpu.z(mr_tex)
+    let wet = gpu.x(fx.fx)
+    let rough_shift = gpu.y(fx.fx)
+    let heat = gpu.z(fx.fx)
+    let dissolve = gpu.w(fx.fx)
+    let rough = std.f32.min(std.f32.max(rough0 + rough_shift - wet * 0.35, 0.05), 1.0)
+    let alb_rgb = gpu.rgb(alb_tex).mix(gpu.rgb(fx.tint), gpu.w(fx.tint))
+    let direct = bgpu_shaders.common.pbr_direct_sun(alb_rgb, n, view_dir, frame.sun_dir, gpu.rgb(frame.sun_color), metal0, rough, sh)
+    let amb = alb_rgb.scale(0.22)
+    let fres = bgpu_shaders.common.schlick_fresnel(std.f32.max(n.dot(view_dir), 0.0), 0.0)
+    let rim_col = gpu.rgb(fx.rim).scale(fres * gpu.w(fx.rim))
+    let heat_col = gpu.v3(1.0, 0.35, 0.05).scale(heat * 0.6)
+    let lit = direct.add(amb).add(rim_col).add(heat_col)
+    let dist = frame.cam_pos.sub(v.world_pos).length()
+    let ff = bgpu_shaders.common.fog_factor(dist, frame.fog_density)
+    let fogged = bgpu_shaders.common.apply_fog(gpu.v4(lit.x, lit.y, lit.z, gpu.w(alb_tex)), frame.fog_color, ff)
+    FragOut { colour: fogged, cut: dissolve > 0.95 }
+}

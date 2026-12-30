@@ -1,0 +1,928 @@
+/// Pure-Blood shader authoring prelude (`namespace gpu`).
+///
+/// Every item here is an inert stub for `blood check` / `blood test` and a CPU-executable
+/// counterpart of the GPU operation that `pkg/shader` lowers it to. Shader source is written as
+/// ordinary `.blood`; entry points use the Door naming convention (`vs` / `fs` / `cs`) plus the
+/// `/// @vertex`, `/// @fragment` and `/// @compute @gpu.workgroup_size(x, y, z)` doc pragmas.
+namespace gpu
+
+// ── Attribute stubs ──────────────────────────────────────────────────────────
+// Blood does not typecheck attribute arguments; these symbols only have to resolve so that
+// `@gpu.location(0)`, `@gpu.builtin(position)`, `@gpu.interpolate(flat)`, `@gpu.packed(unorm8)`,
+// `@gpu.storage(read_write)`, `@gpu.workgroup` and `@gpu.discard` parse and typecheck.
+// `pkg/shader` validates the arguments strictly and lowers each attribute.
+
+pub fn location(i: u64) -> u64 { i }
+pub fn builtin(i: u64) -> u64 { i }
+pub fn interpolate(i: u64) -> u64 { i }
+pub fn packed(i: u64) -> u64 { i }
+pub fn group(i: u64) -> u64 { i }
+pub fn binding(i: u64) -> u64 { i }
+pub fn storage(i: u64) -> u64 { i }
+pub fn workgroup(i: u64) -> u64 { i }
+pub fn workgroup_size(x: u64, y: u64, z: u64) -> u64 { x }
+pub fn discard() -> u64 { 0u64 }
+
+// ── Vec3 ─────────────────────────────────────────────────────────────────────
+// 3-vectors are a plain Copy struct with method chaining; hot 4-wide math can use the native
+// `simd<f32, 4>` operators directly.
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Whether two `Vec3`s agree component-wise within `tol` (CPU test helper; not a shader op).
+pub fn Vec3.near(a: Vec3, b: Vec3, tol: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= tol && std.f32.abs(a.y - b.y) <= tol && std.f32.abs(a.z - b.z) <= tol
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.length(a: Vec3) -> f32 {
+    std.f32.sqrt(a.dot(a))
+}
+
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f32 {
+    a.sub(b).length()
+}
+
+/// Unit vector in the direction of `a`; the zero vector stays zero rather than turning into NaN.
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let l = a.length()
+    if l > 0.0 { a.scale(1.0 / l) } else { a }
+}
+
+/// Mirror of `a` about the plane with normal `n` (WGSL `reflect`: `a - 2 * dot(n, a) * n`).
+pub fn Vec3.reflect(a: Vec3, n: Vec3) -> Vec3 {
+    a.sub(n.scale(2.0 * n.dot(a)))
+}
+
+pub fn Vec3.mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a.add(b.sub(a).scale(t))
+}
+
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y), z: std.f32.min(a.z, b.z) }
+}
+
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y), z: std.f32.max(a.z, b.z) }
+}
+
+/// Component-wise clamp to `[lo, hi]`; written with min/max so a reversed range never traps.
+pub fn Vec3.clamp(a: Vec3, lo: f32, hi: f32) -> Vec3 {
+    Vec3 {
+        x: std.f32.min(std.f32.max(a.x, lo), hi)
+        y: std.f32.min(std.f32.max(a.y, lo), hi)
+        z: std.f32.min(std.f32.max(a.z, lo), hi)
+    }
+}
+
+pub fn Vec3.abs(a: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.abs(a.x), y: std.f32.abs(a.y), z: std.f32.abs(a.z) }
+}
+
+pub fn Vec3.to4(a: Vec3, w: f32) -> simd<f32, 4> {
+    v4(a.x, a.y, a.z, w)
+}
+
+pub fn Vec3.to2(a: Vec3) -> simd<f32, 2> {
+    v2(a.x, a.y)
+}
+
+// ── Mat2 (column-major, WGSL mat2x2 layout) ──────────────────────────────────
+
+@derive(Copy)
+pub struct Mat2 {
+    pub c0: simd<f32, 2>
+    pub c1: simd<f32, 2>
+}
+
+/// Two columns.
+pub fn Mat2.new(c0: simd<f32, 2>, c1: simd<f32, 2>) -> Mat2 {
+    Mat2 { c0, c1 }
+}
+
+/// `mat2x2<f32>(a, b, c, d)`: first column `(a, b)`, second column `(c, d)`, as in
+/// `earth.part.wgsl`'s `R1` / `R2` / `R3`.
+pub fn Mat2.cols(a: f32, b: f32, c: f32, d: f32) -> Mat2 {
+    Mat2 { c0: v2(a, b), c1: v2(c, d) }
+}
+
+/// `m * v` (columns scaled by the vector's lanes and summed).
+pub fn Mat2.mul_vec2(m: Mat2, v: simd<f32, 2>) -> simd<f32, 2> {
+    let px = std.simd.f32x2.lane(v, 0u64)
+    let py = std.simd.f32x2.lane(v, 1u64)
+    let a = std.simd.f32x2.mul(m.c0, std.simd.f32x2.splat(px))
+    let b = std.simd.f32x2.mul(m.c1, std.simd.f32x2.splat(py))
+    std.simd.f32x2.add(a, b)
+}
+
+pub fn mul_vec2(m: Mat2, v: simd<f32, 2>) -> simd<f32, 2> {
+    m.mul_vec2(v)
+}
+
+/// `m * n` (apply `n`, then `m`).
+pub fn Mat2.mul(m: Mat2, n: Mat2) -> Mat2 {
+    Mat2 { c0: m.mul_vec2(n.c0), c1: m.mul_vec2(n.c1) }
+}
+
+// ── Mat3 / Mat4 (column-major) ───────────────────────────────────────────────
+// Columns are the images of the basis vectors: `M * e0 == c0`, `M * e1 == c1`, …
+// `mul` applies its right operand first (`m.mul(n)` is `m ∘ n`).
+
+@derive(Copy)
+pub struct Mat3 {
+    pub c0: Vec3
+    pub c1: Vec3
+    pub c2: Vec3
+}
+
+/// Three columns.
+pub fn Mat3.new(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3 {
+    Mat3 { c0, c1, c2 }
+}
+
+/// Column-major `mat3x3(a, …, i)`: `c0 = (a, b, c)`, `c1 = (d, e, f)`, `c2 = (g, h, i)`.
+pub fn Mat3.cols(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32) -> Mat3 {
+    Mat3 { c0: Vec3 { x: a, y: b, z: c }, c1: Vec3 { x: d, y: e, z: f }, c2: Vec3 { x: g, y: h, z: i } }
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3.cols(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+/// `m * v` (columns scaled by the vector's components and summed).
+pub fn Mat3.mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z
+        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z
+        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z
+    }
+}
+
+/// `m * v` for a 4-vector: `xyz` via `mul_vec3`, `w` copied through unchanged.
+pub fn Mat3.mul_vec4(m: Mat3, v: simd<f32, 4>) -> simd<f32, 4> {
+    let r = m.mul_vec3(Vec3 { x: x(v), y: y(v), z: z(v) })
+    v4(r.x, r.y, r.z, w(v))
+}
+
+/// `m * n` (apply `n`, then `m`).
+pub fn Mat3.mul(m: Mat3, n: Mat3) -> Mat3 {
+    Mat3 { c0: m.mul_vec3(n.c0), c1: m.mul_vec3(n.c1), c2: m.mul_vec3(n.c2) }
+}
+
+/// Transpose: the columns of the result are the rows of `m`.
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        c0: Vec3 { x: m.c0.x, y: m.c1.x, z: m.c2.x }
+        c1: Vec3 { x: m.c0.y, y: m.c1.y, z: m.c2.y }
+        c2: Vec3 { x: m.c0.z, y: m.c1.z, z: m.c2.z }
+    }
+}
+
+/// Free alias of `Mat3.mul_vec3`, mirroring the `Mat2` / `mul_vec2` style.
+pub fn mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    m.mul_vec3(v)
+}
+
+@derive(Copy)
+pub struct Mat4 {
+    pub c0: simd<f32, 4>
+    pub c1: simd<f32, 4>
+    pub c2: simd<f32, 4>
+    pub c3: simd<f32, 4>
+}
+
+/// Four columns.
+pub fn Mat4.new(c0: simd<f32, 4>, c1: simd<f32, 4>, c2: simd<f32, 4>, c3: simd<f32, 4>) -> Mat4 {
+    Mat4 { c0, c1, c2, c3 }
+}
+
+/// Column-major `mat4x4(a, …, p)`: `c0 = (a, b, c, d)`, `c1 = (e, f, g, h)`,
+/// `c2 = (i, j, k, l)`, `c3 = (m, n, o, p)`.
+pub fn Mat4.cols(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32,
+        i: f32, j: f32, k: f32, l: f32, m: f32, n: f32, o: f32, p: f32) -> Mat4 {
+    Mat4 { c0: v4(a, b, c, d), c1: v4(e, f, g, h), c2: v4(i, j, k, l), c3: v4(m, n, o, p) }
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4.cols(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    )
+}
+
+/// `m * v` (columns scaled by the vector's lanes and summed).
+pub fn Mat4.mul_vec4(m: Mat4, v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.mul(m.c0, std.simd.f32x4.splat(x(v)))
+    let b = std.simd.f32x4.mul(m.c1, std.simd.f32x4.splat(y(v)))
+    let c = std.simd.f32x4.mul(m.c2, std.simd.f32x4.splat(z(v)))
+    let d = std.simd.f32x4.mul(m.c3, std.simd.f32x4.splat(w(v)))
+    std.simd.f32x4.add(std.simd.f32x4.add(a, b), std.simd.f32x4.add(c, d))
+}
+
+/// `m * (v, 1)` as a `Vec3`, with **no** perspective divide (affine points).
+pub fn Mat4.mul_vec3(m: Mat4, v: Vec3) -> Vec3 {
+    let r = m.mul_vec4(v.to4(1.0))
+    Vec3 { x: x(r), y: y(r), z: z(r) }
+}
+
+/// `m * (v, 1)` as a `Vec3`, divided by the resulting `w`. When `w == 0.0` the
+/// undivided `xyz` is returned (a point at infinity has no finite projection).
+pub fn Mat4.mul_vec3_projective(m: Mat4, v: Vec3) -> Vec3 {
+    let r = m.mul_vec4(v.to4(1.0))
+    let rw = w(r)
+    if rw == 0.0 {
+        Vec3 { x: x(r), y: y(r), z: z(r) }
+    } else {
+        Vec3 { x: x(r) / rw, y: y(r) / rw, z: z(r) / rw }
+    }
+}
+
+/// `m * n` (apply `n`, then `m`).
+pub fn Mat4.mul(m: Mat4, n: Mat4) -> Mat4 {
+    Mat4 { c0: m.mul_vec4(n.c0), c1: m.mul_vec4(n.c1), c2: m.mul_vec4(n.c2), c3: m.mul_vec4(n.c3) }
+}
+
+/// Transpose: the columns of the result are the rows of `m`.
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4 {
+        c0: v4(x(m.c0), x(m.c1), x(m.c2), x(m.c3))
+        c1: v4(y(m.c0), y(m.c1), y(m.c2), y(m.c3))
+        c2: v4(z(m.c0), z(m.c1), z(m.c2), z(m.c3))
+        c3: v4(w(m.c0), w(m.c1), w(m.c2), w(m.c3))
+    }
+}
+
+// ── Constructors, lanes and swizzles ─────────────────────────────────────────
+
+pub fn v2(x: f32, y: f32) -> simd<f32, 2> {
+    std.simd.f32x2.from_array([x, y])
+}
+
+pub fn v2s(x: f32) -> simd<f32, 2> {
+    std.simd.f32x2.splat(x)
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn v3s(x: f32) -> Vec3 {
+    Vec3 { x, y: x, z: x }
+}
+
+pub fn v4(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([x, y, z, w])
+}
+
+pub fn v4s(x: f32) -> simd<f32, 4> {
+    std.simd.f32x4.splat(x)
+}
+
+/// First lane (`v.x`) of a 4-vector.
+pub fn x(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 0u64) }
+/// Second lane (`v.y`) of a 4-vector.
+pub fn y(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 1u64) }
+/// Third lane (`v.z`) of a 4-vector.
+pub fn z(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 2u64) }
+/// Fourth lane (`v.w`) of a 4-vector.
+pub fn w(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 3u64) }
+
+/// `.xy`: first pair of lanes.
+pub fn xy(v: simd<f32, 4>) -> simd<f32, 2> { v2(x(v), y(v)) }
+/// `.xz`
+pub fn xz(v: simd<f32, 4>) -> simd<f32, 2> { v2(x(v), z(v)) }
+/// `.zw`: last pair of lanes.
+pub fn zw(v: simd<f32, 4>) -> simd<f32, 2> { v2(z(v), w(v)) }
+/// `.yx`
+pub fn yx(v: simd<f32, 4>) -> simd<f32, 2> { v2(y(v), x(v)) }
+/// Alias of `xy` (the `.xy` swizzle): the first 2-vector packed in a 4-vector.
+///
+/// NB: `x2`/`y2` are **swizzles on `simd<f32, 4>`** returning `simd<f32, 2>` — they are
+/// *not* scalar lane extractors on `simd<f32, 2>` (those are `x`/`y`/`z`/`w` on a 4-vector
+/// and `std.simd.f32x2.lane(v, 0u64)` / `lane(v, 1u64)` on a 2-vector). The shader front-end
+/// must lower `gpu.x2(v)` to the `.xy` swizzle and `gpu.y2(v)` to `.zw`, exactly as here.
+pub fn x2(v: simd<f32, 4>) -> simd<f32, 2> { xy(v) }
+/// Alias of `zw` (the `.zw` swizzle): the second 2-vector packed in a 4-vector.
+/// See `x2` for the swizzle-vs-scalar-lane distinction.
+pub fn y2(v: simd<f32, 4>) -> simd<f32, 2> { zw(v) }
+
+/// `.xyz` as a `Vec3`.
+pub fn xyz(v: simd<f32, 4>) -> Vec3 { Vec3 { x: x(v), y: y(v), z: z(v) } }
+/// Alias of `xyz` for colour vectors.
+pub fn rgb(v: simd<f32, 4>) -> Vec3 { xyz(v) }
+
+/// `v` with its fourth lane replaced by `w`.
+pub fn with_w(v: simd<f32, 4>, w: f32) -> simd<f32, 4> {
+    v4(x(v), y(v), z(v), w)
+}
+
+// ── Vector / scalar intrinsics ───────────────────────────────────────────────
+
+pub fn dot2(a: simd<f32, 2>, b: simd<f32, 2>) -> f32 {
+    std.simd.f32x2.lane(a, 0u64) * std.simd.f32x2.lane(b, 0u64)
+        + std.simd.f32x2.lane(a, 1u64) * std.simd.f32x2.lane(b, 1u64)
+}
+
+pub fn dot4(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    std.simd.f32x4.lane(a, 0u64) * std.simd.f32x4.lane(b, 0u64)
+        + std.simd.f32x4.lane(a, 1u64) * std.simd.f32x4.lane(b, 1u64)
+        + std.simd.f32x4.lane(a, 2u64) * std.simd.f32x4.lane(b, 2u64)
+        + std.simd.f32x4.lane(a, 3u64) * std.simd.f32x4.lane(b, 3u64)
+}
+
+pub fn len2(v: simd<f32, 2>) -> f32 {
+    std.f32.sqrt(dot2(v, v))
+}
+
+pub fn floor2(v: simd<f32, 2>) -> simd<f32, 2> {
+    v2(std.f32.floor(std.simd.f32x2.lane(v, 0u64)), std.f32.floor(std.simd.f32x2.lane(v, 1u64)))
+}
+
+/// WGSL `fract(x) = x - floor(x)`: negative values stay in `[0, 1)`.
+///
+/// Blood's `std.f32.fract` is truncation-based (`x - trunc(x)`, Rust-style), so a shader that
+/// writes `std.f32.fract(-0.25)` gets `-0.25` on the CPU where WGSL gives `0.75`. Always use
+/// `gpu.fract` / `gpu.fract2` in shader code.
+pub fn fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+/// WGSL `fract` for 2-vectors: `v - floor(v)`.
+pub fn fract2(v: simd<f32, 2>) -> simd<f32, 2> {
+    std.simd.f32x2.sub(v, floor2(v))
+}
+
+pub fn min2(a: simd<f32, 2>, b: simd<f32, 2>) -> simd<f32, 2> {
+    std.simd.f32x2.min(a, b)
+}
+
+pub fn max2(a: simd<f32, 2>, b: simd<f32, 2>) -> simd<f32, 2> {
+    std.simd.f32x2.max(a, b)
+}
+
+pub fn min4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.min(a, b)
+}
+
+pub fn max4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.max(a, b)
+}
+
+/// WGSL `inversesqrt(x)`: `1 / sqrt(x)` for `x > 0`; the CPU stub returns `0.0` for
+/// `x <= 0.0` instead of the GPU's undefined/NaN result, so CPU tests never see NaN.
+pub fn inversesqrt(x: f32) -> f32 {
+    if x > 0.0 { 1.0 / std.f32.sqrt(x) } else { 0.0 }
+}
+
+/// Component-wise `inversesqrt` for a `Vec3` (same non-positive rule per lane).
+pub fn inversesqrt3(v: Vec3) -> Vec3 {
+    Vec3 { x: inversesqrt(v.x), y: inversesqrt(v.y), z: inversesqrt(v.z) }
+}
+
+/// WGSL `all(v)`: true iff every lane of the 4-vector is non-zero (`!= 0.0`; NaN lanes
+/// count as non-zero, matching a direct `!= 0.0` lane test).
+pub fn all(v: simd<f32, 4>) -> bool {
+    x(v) != 0.0 && y(v) != 0.0 && z(v) != 0.0 && w(v) != 0.0
+}
+
+/// WGSL `any(v)`: true iff at least one lane of the 4-vector is non-zero (`!= 0.0`).
+pub fn any(v: simd<f32, 4>) -> bool {
+    x(v) != 0.0 || y(v) != 0.0 || z(v) != 0.0 || w(v) != 0.0
+}
+
+/// `all` for 2-vectors: true iff both lanes are non-zero.
+pub fn all2(v: simd<f32, 2>) -> bool {
+    std.simd.f32x2.lane(v, 0u64) != 0.0 && std.simd.f32x2.lane(v, 1u64) != 0.0
+}
+
+/// `any` for 2-vectors: true iff at least one lane is non-zero.
+pub fn any2(v: simd<f32, 2>) -> bool {
+    std.simd.f32x2.lane(v, 0u64) != 0.0 || std.simd.f32x2.lane(v, 1u64) != 0.0
+}
+
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// `mix(a, b, t)` for 2-vectors with a scalar `t`.
+pub fn mix2(a: simd<f32, 2>, b: simd<f32, 2>, t: f32) -> simd<f32, 2> {
+    std.simd.f32x2.add(a, std.simd.f32x2.mul(std.simd.f32x2.sub(b, a), std.simd.f32x2.splat(t)))
+}
+
+/// `mix(a, b, t)` for 4-vectors with a scalar `t`.
+pub fn mix4(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    std.simd.f32x4.add(a, std.simd.f32x4.mul(std.simd.f32x4.sub(b, a), std.simd.f32x4.splat(t)))
+}
+
+/// WGSL `step(edge, x)`: `0` where `x < edge`, `1` elsewhere.
+pub fn step(edge: f32, x: f32) -> f32 {
+    if x < edge { 0.0 } else { 1.0 }
+}
+
+/// Reversed-edge-safe `smoothstep(e0, e1, x)`.
+///
+/// GLSL and WGSL leave `e0 >= e1` undefined, yet the corpus relies on 46 inverted ramps such as
+/// `smoothstep(0.85, 0.50, px)`. The Hermite ramp is evaluated on the normalized coordinate
+/// `(x - e0) / (e1 - e0)`, which descends cleanly through `[0, 1]` when `e0 > e1` and never
+/// produces NaN there. Equal edges degrade to a hard `step(e0, x)` instead of dividing by zero.
+pub fn smoothstep_safe(e0: f32, e1: f32, x: f32) -> f32 {
+    if e0 == e1 {
+        return if x < e0 { 0.0 } else { 1.0 }
+    }
+    let raw = (x - e0) / (e1 - e0)
+    let t = std.f32.min(std.f32.max(raw, 0.0), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `select(false_val, true_val, cond)` matching WGSL argument order.
+pub fn select_f32(f: f32, t: f32, cond: bool) -> f32 {
+    if cond { t } else { f }
+}
+
+pub fn select_u32(f: u32, t: u32, cond: bool) -> u32 {
+    if cond { t } else { f }
+}
+
+pub fn select2(f: simd<f32, 2>, t: simd<f32, 2>, cond: bool) -> simd<f32, 2> {
+    if cond { t } else { f }
+}
+
+pub fn select3(f: Vec3, t: Vec3, cond: bool) -> Vec3 {
+    if cond { t } else { f }
+}
+
+pub fn select4(f: simd<f32, 4>, t: simd<f32, 4>, cond: bool) -> simd<f32, 4> {
+    if cond { t } else { f }
+}
+
+/// WGSL `unpack2x16snorm`: low half is `x`, high half is `y`; each signed 16-bit lane maps to
+/// `[-1, 1]` as `max(lane / 32767, -1)` (so `0x8000` is exactly `-1`).
+pub fn unpack2x16snorm(e: u32) -> simd<f32, 2> {
+    let lo = e & 0xFFFFu32
+    let hi = (e >> 16u32) & 0xFFFFu32
+    // Sign-extend each 16-bit lane without relying on overflowing shifts.
+    let slo = if (lo & 0x8000u32) != 0u32 { lo.to_i32() - 65536i32 } else { lo.to_i32() }
+    let shi = if (hi & 0x8000u32) != 0u32 { hi.to_i32() - 65536i32 } else { hi.to_i32() }
+    v2(
+        std.f32.max(slo.to_f32() / 32767.0, -1.0),
+        std.f32.max(shi.to_f32() / 32767.0, -1.0)
+    )
+}
+
+/// WGSL `pack2x16snorm`: clamp each lane to `[-1, 1]`, scale by 32767, round to nearest even,
+/// then pack the low 16 bits of `x` into bits `0..16` and of `y` into bits `16..32`.
+pub fn pack2x16snorm(v: simd<f32, 2>) -> u32 {
+    let cx = std.f32.min(std.f32.max(std.simd.f32x2.lane(v, 0u64), -1.0), 1.0)
+    let cy = std.f32.min(std.f32.max(std.simd.f32x2.lane(v, 1u64), -1.0), 1.0)
+    let ix = std.f32.round_ties_even(cx * 32767.0).to_i32()
+    let iy = std.f32.round_ties_even(cy * 32767.0).to_i32()
+    (ix.to_u32() & 0xFFFFu32) | ((iy.to_u32() & 0xFFFFu32) << 16u32)
+}
+
+// Screen-space derivatives: real ones are fragment-stage GPU ops; on the CPU (where a shader is
+// evaluated at a single point) the derivative of a local value is zero.
+pub fn fwidth(v: f32) -> f32 { 0.0 }
+pub fn fwidth2(v: simd<f32, 2>) -> simd<f32, 2> { v2s(0.0) }
+pub fn fwidth3(v: Vec3) -> Vec3 { v3s(0.0) }
+pub fn dpdx(v: simd<f32, 2>) -> simd<f32, 2> { v2s(0.0) }
+pub fn dpdy(v: simd<f32, 2>) -> simd<f32, 2> { v2s(0.0) }
+pub fn dpdx_f32(v: f32) -> f32 { 0.0 }
+pub fn dpdy_f32(v: f32) -> f32 { 0.0 }
+pub fn dpdx3(v: Vec3) -> Vec3 { v3s(0.0) }
+pub fn dpdy3(v: Vec3) -> Vec3 { v3s(0.0) }
+
+// ── Resource handles & CPU test stubs ────────────────────────────────────────
+// On the GPU these map to sampler / texture bindings; on the CPU they are small Copy values.
+// `sample*` returns the texture's `fill` colour, `tex_dims` its size, and `sample_depth` its
+// depth, so a shader test can exercise every texture path deterministically with `caps: []`.
+
+/// Sampler state. `edge` clamps at the border (Door's `door_edge`), `round` repeats (Door's
+/// `door_round`).
+@derive(Copy)
+pub struct Sampler {
+    pub repeat: bool = false
+}
+
+pub fn Sampler.edge() -> Sampler { Sampler { repeat: false } }
+pub fn Sampler.round() -> Sampler { Sampler { repeat: true } }
+
+/// A 2D sampled texture. `fill` is the constant CPU sample value, `[r, g, b, a]`.
+@derive(Copy)
+pub struct Tex2D {
+    pub wide: u32 = 256u32
+    pub high: u32 = 256u32
+    pub fill: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+}
+
+pub fn Tex2D.new(wide: u32, high: u32, fill: [f32; 4]) -> Tex2D {
+    Tex2D { wide, high, fill }
+}
+
+pub fn Tex2D.white() -> Tex2D {
+    Tex2D {}
+}
+
+pub fn Tex2D.filled(wide: u32, high: u32, colour: simd<f32, 4>) -> Tex2D {
+    Tex2D { wide, high, fill: [x(colour), y(colour), z(colour), w(colour)] }
+}
+
+/// A 2D array texture: `layers` squares of `wide` by `high`.
+@derive(Copy)
+pub struct Tex2DArray {
+    pub wide: u32 = 256u32
+    pub high: u32 = 256u32
+    pub layers: u32 = 1u32
+    pub fill: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+}
+
+pub fn Tex2DArray.new(wide: u32, high: u32, layers: u32, fill: [f32; 4]) -> Tex2DArray {
+    Tex2DArray { wide, high, layers, fill }
+}
+
+pub fn Tex2DArray.white(layers: u32) -> Tex2DArray {
+    Tex2DArray { layers, ..Tex2DArray {} }
+}
+
+/// A depth texture (shadow-map / depth-compare door target).
+@derive(Copy)
+pub struct DepthTex2D {
+    pub wide: u32 = 1024u32
+    pub high: u32 = 1024u32
+    pub depth: f32 = 1.0
+}
+
+pub fn DepthTex2D.new(wide: u32, high: u32, depth: f32) -> DepthTex2D {
+    DepthTex2D { wide, high, depth }
+}
+
+/// Depth (comparison) sampler state, for `sample_depth_compare*` against a `DepthTex2D`.
+/// `comparison` is true for a shadow/depth-compare sampler (the only kind this stub models).
+@derive(Copy)
+pub struct DepthSampler {
+    pub comparison: bool = true
+}
+
+pub fn DepthSampler.depth() -> DepthSampler {
+    DepthSampler { comparison: true }
+}
+
+/// A cube texture. `fill` is the constant CPU sample value, `[r, g, b, a]`, for every face
+/// and direction — the same constant-fill convention as `Tex2D`.
+@derive(Copy)
+pub struct TexCube {
+    pub wide: u32 = 256u32
+    pub high: u32 = 256u32
+    pub fill: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+}
+
+pub fn TexCube.new(wide: u32, high: u32, fill: [f32; 4]) -> TexCube {
+    TexCube { wide, high, fill }
+}
+
+pub fn TexCube.white() -> TexCube {
+    TexCube {}
+}
+
+fn fill4(fill: [f32; 4]) -> simd<f32, 4> {
+    v4(fill[0u64], fill[1u64], fill[2u64], fill[3u64])
+}
+
+fn layer_colour(t: Tex2DArray, layer: i32) -> simd<f32, 4> {
+    // An empty array has no layers to sample; otherwise every layer holds `fill` (layer index is
+    // clamped to the array on the GPU, and the constant CPU value is the same for all of them).
+    let _ = layer
+    if t.layers == 0u32 { return v4s(0.0) }
+    fill4(t.fill)
+}
+
+/// `textureSample(t, s, uv)`.
+pub fn sample(t: Tex2D, s: Sampler, uv: simd<f32, 2>) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    fill4(t.fill)
+}
+
+/// `textureSampleLevel(t, s, uv, level)`.
+pub fn sample_level(t: Tex2D, s: Sampler, uv: simd<f32, 2>, level: f32) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = level
+    fill4(t.fill)
+}
+
+/// `textureSampleBias(t, s, uv, bias)`.
+pub fn sample_bias(t: Tex2D, s: Sampler, uv: simd<f32, 2>, bias: f32) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = bias
+    fill4(t.fill)
+}
+
+/// `textureSampleGrad(t, s, uv, ddx, ddy)`.
+pub fn sample_grad(t: Tex2D, s: Sampler, uv: simd<f32, 2>, ddx: simd<f32, 2>, ddy: simd<f32, 2>) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = ddx
+    let _ = ddy
+    fill4(t.fill)
+}
+
+/// `textureSample(t, s, uv, layer)` for a 2D array texture (`layer` is clamped to the array).
+pub fn sample_layer(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    layer_colour(t, layer)
+}
+
+/// `textureSampleLevel(t, s, uv, layer, level)` for a 2D array texture.
+pub fn sample_level_layer(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, level: f32) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = level
+    layer_colour(t, layer)
+}
+
+/// `textureSampleBias(t, s, uv, layer, bias)` for a 2D array texture.
+pub fn sample_bias_layer(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, bias: f32) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = bias
+    layer_colour(t, layer)
+}
+
+/// `textureSampleGrad(t, s, uv, layer, ddx, ddy)` for a 2D array texture.
+pub fn sample_grad_layer(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, ddx: simd<f32, 2>, ddy: simd<f32, 2>) -> simd<f32, 4> {
+    let _ = s
+    let _ = uv
+    let _ = ddx
+    let _ = ddy
+    layer_colour(t, layer)
+}
+
+/// Alias of `sample_layer` (array-texture spelling).
+pub fn sample_array(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32) -> simd<f32, 4> { sample_layer(t, s, uv, layer) }
+pub fn sample_level_array(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, level: f32) -> simd<f32, 4> { sample_level_layer(t, s, uv, layer, level) }
+pub fn sample_bias_array(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, bias: f32) -> simd<f32, 4> { sample_bias_layer(t, s, uv, layer, bias) }
+pub fn sample_grad_array(t: Tex2DArray, s: Sampler, uv: simd<f32, 2>, layer: i32, ddx: simd<f32, 2>, ddy: simd<f32, 2>) -> simd<f32, 4> { sample_grad_layer(t, s, uv, layer, ddx, ddy) }
+
+/// `textureDimensions(t)` for a 2D texture: `[width, height]`.
+///
+/// Blood 0.0.25 has no 2-lane integer SIMD type (`std.simd` starts at `u32x4`), so the CPU
+/// stub hands the two dimensions back as a `[u32; 2]`; shader code indexes `dims[0]`/`dims[1]`.
+pub fn tex_dims(t: Tex2D) -> [u32; 2] {
+    [t.wide, t.high]
+}
+
+pub fn tex_dims_array(t: Tex2DArray) -> [u32; 2] {
+    [t.wide, t.high]
+}
+
+pub fn tex_dims_depth(t: DepthTex2D) -> [u32; 2] {
+    [t.wide, t.high]
+}
+
+/// Depth sample (CPU stub returns the texture's constant depth).
+pub fn sample_depth(t: DepthTex2D, uv: simd<f32, 2>) -> f32 {
+    let _ = uv
+    t.depth
+}
+
+pub fn sample_depth_level(t: DepthTex2D, uv: simd<f32, 2>, level: f32) -> f32 {
+    let _ = uv
+    let _ = level
+    t.depth
+}
+
+/// Depth-compare sample (`textureSampleCompare`): CPU truth is `1.0` when
+/// `ref_depth <= t.depth` (the fragment is not occluded by the sampled depth),
+/// else `0.0` — matching a `*Shadow` sampler's compare result. `s` and `uv` do not
+/// affect the constant-depth CPU stub.
+pub fn sample_depth_compare(t: DepthTex2D, s: DepthSampler, uv: simd<f32, 2>, ref_depth: f32) -> f32 {
+    let _ = s
+    let _ = uv
+    if ref_depth <= t.depth { 1.0 } else { 0.0 }
+}
+
+/// `textureSampleCompareLevel`: same compare as `sample_depth_compare`; `level` does not
+/// affect the constant-depth CPU stub.
+pub fn sample_depth_compare_level(t: DepthTex2D, s: DepthSampler, uv: simd<f32, 2>, ref_depth: f32, level: f32) -> f32 {
+    let _ = s
+    let _ = uv
+    let _ = level
+    if ref_depth <= t.depth { 1.0 } else { 0.0 }
+}
+
+/// Cube sample (`textureSample` on a cube texture): the constant `fill` colour for every
+/// direction, per the CPU stub convention. `s` and `dir` do not affect the stub.
+pub fn sample_cube(t: TexCube, s: Sampler, dir: Vec3) -> simd<f32, 4> {
+    let _ = s
+    let _ = dir
+    fill4(t.fill)
+}
+
+/// `textureSampleLevel` on a cube texture: same constant `fill`; `level` is ignored.
+pub fn sample_cube_level(t: TexCube, s: Sampler, dir: Vec3, level: f32) -> simd<f32, 4> {
+    let _ = s
+    let _ = dir
+    let _ = level
+    fill4(t.fill)
+}
+
+// ── Phase 2 compute primitives ───────────────────────────────────────────────
+// Atomics return the value held *before* the operation (WGSL / MSL / GLSL convention). On the
+// GPU these lower to 32-bit atomic instructions on storage or workgroup memory; on the CPU
+// they are plain mutable handles, so a compute helper can be unit-tested with `blood test`.
+
+/// 32-bit unsigned atomic handle. `new` seeds the CPU value; a shader receives it in storage.
+@derive(Copy)
+pub struct AtomicU32 {
+    pub value: u32 = 0u32
+}
+
+pub fn AtomicU32.new(value: u32) -> AtomicU32 {
+    AtomicU32 { value }
+}
+
+pub fn AtomicU32.load(a: AtomicU32) -> u32 {
+    a.value
+}
+
+pub fn AtomicU32.store(mut a: AtomicU32, v: u32) {
+    a.value = v
+}
+
+@overflow(wrap)
+pub fn AtomicU32.add(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = old + v
+    old
+}
+
+@overflow(wrap)
+pub fn AtomicU32.sub(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = old - v
+    old
+}
+
+pub fn AtomicU32.min(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    if v < old { a.value = v }
+    old
+}
+
+pub fn AtomicU32.max(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    if v > old { a.value = v }
+    old
+}
+
+pub fn AtomicU32.and(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = old & v
+    old
+}
+
+pub fn AtomicU32.or(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = old | v
+    old
+}
+
+pub fn AtomicU32.xor(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = old ^ v
+    old
+}
+
+pub fn AtomicU32.exchange(mut a: AtomicU32, v: u32) -> u32 {
+    let old = a.value
+    a.value = v
+    old
+}
+
+/// Compare-and-swap: stores `v` only when the current value equals `compare`; returns the old value.
+pub fn AtomicU32.cas(mut a: AtomicU32, compare: u32, v: u32) -> u32 {
+    let old = a.value
+    if old == compare { a.value = v }
+    old
+}
+
+/// 32-bit signed atomic handle.
+@derive(Copy)
+pub struct AtomicI32 {
+    pub value: i32 = 0i32
+}
+
+pub fn AtomicI32.new(value: i32) -> AtomicI32 {
+    AtomicI32 { value }
+}
+
+pub fn AtomicI32.load(a: AtomicI32) -> i32 {
+    a.value
+}
+
+pub fn AtomicI32.store(mut a: AtomicI32, v: i32) {
+    a.value = v
+}
+
+@overflow(wrap)
+pub fn AtomicI32.add(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = old + v
+    old
+}
+
+@overflow(wrap)
+pub fn AtomicI32.sub(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = old - v
+    old
+}
+
+pub fn AtomicI32.min(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    if v < old { a.value = v }
+    old
+}
+
+pub fn AtomicI32.max(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    if v > old { a.value = v }
+    old
+}
+
+pub fn AtomicI32.and(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = old & v
+    old
+}
+
+pub fn AtomicI32.or(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = old | v
+    old
+}
+
+pub fn AtomicI32.xor(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = old ^ v
+    old
+}
+
+pub fn AtomicI32.exchange(mut a: AtomicI32, v: i32) -> i32 {
+    let old = a.value
+    a.value = v
+    old
+}
+
+/// Compare-and-swap for signed atomics; returns the old value.
+pub fn AtomicI32.cas(mut a: AtomicI32, compare: i32, v: i32) -> i32 {
+    let old = a.value
+    if old == compare { a.value = v }
+    old
+}
+
+/// `workgroupBarrier()` — syncs invocations and makes workgroup memory visible.
+pub fn workgroup_barrier() {}
+
+/// `storageBarrier()` — syncs invocations and makes storage-buffer writes visible.
+pub fn storage_barrier() {}

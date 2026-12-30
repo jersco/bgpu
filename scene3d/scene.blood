@@ -1,0 +1,89 @@
+/// Minimal parented scene graph over `Transform3D` nodes, with world
+/// matrices / bounds, frustum visibility listing and Aabb raycasts.
+namespace scene3d
+
+/// Parent sentinel for root nodes (`u32::MAX`).
+pub const PARENT_ROOT: u32 = 4294967295u32
+
+/// One scene node: a local transform, a local-space Aabb (empty = no
+/// bounds), and a parent index (`PARENT_ROOT` for roots).
+pub struct SceneNode {
+    pub name: str
+    pub xform: Transform3D
+    pub local_aabb: Aabb
+    pub parent: u32
+}
+
+/// Flat node list; node indices are positions in `nodes`.
+pub struct Scene {
+    pub nodes: Vec<SceneNode>
+}
+
+pub fn Scene.new() -> Scene {
+    Scene { nodes: [] }
+}
+
+/// Append a node and return its index.
+pub fn Scene.add(mut s: Scene, name: str, xform: Transform3D, local_aabb: Aabb, parent: u32) -> u32 {
+    let idx = s.nodes.len().to_u32()
+    s.nodes.push(SceneNode { name: name.clone(), xform, local_aabb, parent })
+    idx
+}
+
+/// World matrix: the chain of local matrices from the root down to `index`
+/// (`world = root_local * … * node_local`). Parent walks stop at
+/// `PARENT_ROOT`, at an out-of-range index, or after 64 hops (cycle-safe).
+/// An out-of-range `index` yields the identity.
+pub fn Scene.world_transform(s: Scene, index: u32) -> Mat4 {
+    let result = Mat4.identity()
+    let cur: u32 = index
+    for _step in 0..64u64 {
+        if cur == PARENT_ROOT { break }
+        if cur >= s.nodes.len().to_u32() { break }
+        let local = s.nodes[cur.to_u64()].xform.local_matrix()
+        result = local.mul(result)
+        cur = s.nodes[cur.to_u64()].parent
+    }
+    result
+}
+
+/// `local_aabb` transformed by the world matrix (empty local bounds stay
+/// empty; an out-of-range `index` yields the empty box).
+pub fn Scene.world_aabb(s: Scene, index: u32) -> Aabb {
+    if index >= s.nodes.len().to_u32() { return Aabb.empty() }
+    s.nodes[index.to_u64()].local_aabb.transform(s.world_transform(index))
+}
+
+/// Indices of nodes whose world Aabb intersects the frustum, in index
+/// order. Nodes with empty local bounds are never listed.
+pub fn Scene.visible(s: Scene, f: Frustum) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.nodes.len() {
+        let idx = i.to_u32()
+        if f.intersects_aabb(s.world_aabb(idx)) { out.push(idx) }
+    }
+    out
+}
+
+/// Nearest `(node, t)` hit of the ray against the nodes' world Aabbs
+/// (coarse picking: no mesh-triangle tests). `.None` when nothing is hit;
+/// ties keep the lower node index.
+pub fn Scene.raycast(s: Scene, r: Ray) -> Option<(u32, f32)> {
+    let found: bool = false
+    let best_idx: u32 = 0u32
+    let best_t: f32 = 0.0
+    for i in 0..s.nodes.len() {
+        let idx = i.to_u32()
+        match r.intersect_aabb(s.world_aabb(idx)) {
+            .Some(t) => {
+                if !found || t < best_t {
+                    found = true
+                    best_idx = idx
+                    best_t = t
+                }
+            }
+            .None => {}
+        }
+    }
+    if found { .Some((best_idx, best_t)) } else { .None }
+}

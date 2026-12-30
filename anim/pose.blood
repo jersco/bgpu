@@ -1,0 +1,40 @@
+namespace anim
+
+/// Complete per-character animation state in one `Copy` value: skeletal pose,
+/// surface FX payload and morph weights, blended together by the `Blend`
+/// impl (bone quats via quaternion nlerp, everything else component-wise).
+@derive(Copy)
+pub struct AnimPose {
+    pub bone: BonePose,
+    pub fx: SurfaceFx,
+    pub morph: MorphWeights,
+}
+
+impl Blend for AnimPose {
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        AnimPose {
+            bone: Blend.blend<BonePose>(a.bone, b.bone, t),
+            fx: Blend.blend<SurfaceFx>(a.fx, b.fx, t),
+            morph: Blend.blend<MorphWeights>(a.morph, b.morph, t),
+        }
+    }
+}
+
+/// Bundles a bone pose, FX payload and morph weights.
+pub fn AnimPose.new(bone: BonePose, fx: SurfaceFx, morph: MorphWeights) -> AnimPose {
+    AnimPose { bone, fx, morph }
+}
+
+/// Rest pose: identity bones, clean surface FX, intact morphs.
+pub fn AnimPose.rest() -> AnimPose {
+    AnimPose { bone: BonePose.identity(), fx: SurfaceFx.clean(), morph: MorphWeights.intact() }
+}
+
+/// Pure root-motion extraction from `a` to `b`: identity bone quats with
+/// `root = b.root - a.root` component-wise, so the result can be layered
+/// (e.g. via `BonePose.add_delta`) onto a differently-rooted base clip.
+pub fn root_delta_pose(a: BonePose, b: BonePose) -> BonePose {
+    let p = BonePose.identity()
+    p.root = b.root - a.root
+    p
+}

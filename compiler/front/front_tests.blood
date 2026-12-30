@@ -1,0 +1,3671 @@
+namespace shader_front
+
+fn t_one(name: str, text: str) -> Vec<SourceFile> {
+    let v = Vec.new<SourceFile>()
+    v.push(SourceFile { name: name.clone(), text: text.clone() })
+    v
+}
+
+fn t_struct_idx(m: shader_ir.Module, name: str) -> Option<u64> {
+    for i in 0..m.structs.len() {
+        if m.structs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn t_func_idx(m: shader_ir.Module, name: str) -> Option<u64> {
+    for i in 0..m.funcs.len() {
+        if m.funcs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn t_entry_idx(m: shader_ir.Module, name: str) -> Option<u64> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn t_has_diag_containing(diags: Vec<shader_ir.Diagnostic>, needle: str) -> bool {
+    for i in 0..diags.len() {
+        if diags[i].message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+const T_MINIMAP: str = """
+namespace realm.scene.minimap
+
+@derive(Copy)
+pub struct Cell {
+    @gpu.location(0) @gpu.packed(unorm8) pub colour: simd<f32, 4>
+    @gpu.location(1) pub x: i32
+    @gpu.location(2) pub y: i32
+    @gpu.location(3) @gpu.packed(unorm8) pub known: f32
+}
+
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.location(1) pub at: simd<f32, 2>
+    @gpu.location(2) @gpu.interpolate(flat) pub known: f32
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+/// @vertex
+pub fn vs(c: Cell, door: gpu.Door, @gpu.builtin(vertex_index) i: u32) -> Varying {
+    let u = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { 0.0 }
+    let v = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { 0.0 }
+    let at = door.origin + gpu.v2(96.0 + (c.x.to_f32() + u - c.y.to_f32() - v) * 1.5,
+                                  (c.x.to_f32() + u + c.y.to_f32() + v) * 0.75) * door.zoom
+    Varying { position: gpu.door_place(door, at), colour: c.colour, at, known: c.known.to_f32() / 255.0 }
+}
+
+/// @fragment
+pub fn fs(door: gpu.Door, v: Varying) -> FragOut {
+    let k = gpu.door_cover(door, v.at)
+    FragOut { colour: v.colour * k, cut: false }
+}
+
+test "minimap vertex & fragment run on CPU" {
+    let v = vs(Cell.sample(), gpu.Door.test_default(), 0u32)
+    let out = fs(gpu.Door.test_default(), v)
+    assert !out.cut && gpu.w(out.colour) > 0.0
+}
+"""
+
+test "minimap-style vertex + fragment shader lowers end to end" {
+    let files = t_one("minimap.shader.blood", T_MINIMAP)
+    let res = parse_and_lower(files)
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Structs: Cell is the record, Varying the varyings, FragOut the fragment output.
+    let cell_opt = t_struct_idx(m, "Cell")
+    assert cell_opt.is_some()
+    let cell_i = match cell_opt {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let cell = m.structs[cell_i]
+    assert cell.flags.record
+    assert !cell.flags.shape
+    assert cell.rule == shader_ir.LayoutRule.Packed
+    assert cell.fields.len() == 4u64
+    assert cell.fields[0u64].name == "colour"
+    assert cell.fields[0u64].location == .Some(0u32)
+    assert cell.fields[0u64].packed == .Some(shader_ir.PackedKind.Unorm8)
+    assert cell.fields[0u64].offset == 0u32
+    assert cell.fields[0u64].size == 4u32
+    assert cell.fields[1u64].location == .Some(1u32)
+    assert cell.fields[1u64].packed == .None
+    assert cell.fields[1u64].offset == 4u32
+    assert cell.fields[2u64].offset == 8u32
+    assert cell.fields[3u64].name == "known"
+    assert cell.fields[3u64].packed == .Some(shader_ir.PackedKind.Unorm8)
+    assert cell.fields[3u64].offset == 12u32
+    assert cell.fields[3u64].size == 1u32
+
+    let varying_i = match t_struct_idx(m, "Varying") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let varying = m.structs[varying_i]
+    assert varying.flags.varying
+    assert varying.fields.len() == 4u64
+    assert varying.fields[0u64].builtin == .Some(shader_ir.Builtin.Position)
+    assert varying.fields[1u64].location == .Some(0u32)
+    assert varying.fields[2u64].location == .Some(1u32)
+    assert varying.fields[3u64].location == .Some(2u32)
+    assert varying.fields[3u64].interp == .Some(shader_ir.Interp.Flat)
+
+    let fragout_i = match t_struct_idx(m, "FragOut") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let fragout = m.structs[fragout_i]
+    assert fragout.flags.frag_out
+    assert fragout.fields.len() == 2u64
+    assert fragout.fields[0u64].location == .Some(0u32)
+    assert !fragout.fields[0u64].is_discard
+    assert fragout.fields[1u64].name == "cut"
+    assert fragout.fields[1u64].is_discard
+    assert fragout.fields[1u64].location == .None
+
+    // Builtin gpu.Door struct: 11 fields, std140, 112 bytes matching vein's door.wgsl.
+    let door_i = match t_struct_idx(m, "Door") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let door = m.structs[door_i]
+    assert door.fields.len() == 11u64
+    assert door.rule == shader_ir.LayoutRule.Std140
+    assert door.fields[0u64].name == "view"
+    assert door.fields[0u64].offset == 0u32
+    assert door.fields[3u64].name == "origin"
+    assert door.fields[3u64].offset == 16u32
+    assert door.fields[4u64].name == "zoom"
+    assert door.fields[4u64].offset == 24u32
+    assert door.fields[6u64].name == "box_rect"
+    assert door.fields[6u64].offset == 32u32
+    assert door.fields[10u64].name == "orbit"
+    assert door.fields[10u64].offset == 96u32
+    assert door.fields[10u64].size == 16u32
+
+    // Entry points
+    assert m.entries.len() == 2u64
+    let vs_i = match t_entry_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let vs_e = m.entries[vs_i]
+    assert vs_e.stage == shader_ir.Stage.Vertex
+    assert vs_e.io.record == .Some(shader_ir.StructId { index: cell_i.to_u32() })
+    assert vs_e.io.shape == .None
+    assert vs_e.io.varyings == .Some(shader_ir.StructId { index: varying_i.to_u32() })
+    // inputs: 4 record fields + builtin vertex_index
+    assert vs_e.io.inputs.len() == 5u64
+    assert vs_e.io.inputs[0u64].location == .Some(0u32)
+    assert vs_e.io.inputs[4u64].builtin == .Some(shader_ir.Builtin.VertexIndex)
+    assert vs_e.io.inputs[4u64].source == shader_ir.IoSource.Param(1u32)
+    // outputs: position (builtin) + colour + at + known (flat)
+    assert vs_e.io.outputs.len() == 4u64
+    assert vs_e.io.outputs[0u64].builtin == .Some(shader_ir.Builtin.Position)
+    assert vs_e.io.outputs[3u64].interp == .Some(shader_ir.Interp.Flat)
+    assert vs_e.workgroup == .None
+
+    let fs_i = match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let fs_e = m.entries[fs_i]
+    assert fs_e.stage == shader_ir.Stage.Fragment
+    assert fs_e.io.record == .None
+    assert fs_e.io.varyings == .Some(shader_ir.StructId { index: varying_i.to_u32() })
+    assert fs_e.io.inputs.len() == 4u64
+    assert fs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.Position)
+    assert fs_e.io.outputs.len() == 1u64
+    assert fs_e.io.outputs[0u64].location == .Some(0u32)
+
+    // Uniform global `door` at group 0 binding 0, shared by vs and fs.
+    let door_globals = 0u64
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].name == "door" {
+            door_globals += 1u64
+            assert m.globals[gi].space == shader_ir.Space.Uniform
+            assert m.globals[gi].binding == .Some(shader_ir.Binding { group: 0u32, binding: 0u32 })
+            assert m.globals[gi].ty == shader_ir.TypeId { index: t_struct_type_index(m, "Door") }
+        }
+    }
+    assert door_globals == 1u64
+
+    // vs body: if-expressions lowered to `If` statements + temp `Var`, then a `Return`.
+    let vs_fi = match t_func_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let vs_fn = m.funcs[vs_fi]
+    assert vs_fn.stage == .Some(shader_ir.Stage.Vertex)
+    // `door` became a Global; the entry keeps only its IO params: (c: Cell, i: u32).
+    assert vs_fn.params.len() == 2u64
+    assert vs_fn.params[0u64].name == "c"
+    assert vs_fn.params[1u64].name == "i"
+    assert vs_fn.locals.len() >= 7u64
+    assert vs_fn.locals[0u64].name == "c"
+    assert vs_fn.locals[1u64].name == "i"
+    let vs_body = m.blocks[vs_fn.body.index.to_u64()]
+    let var_stmts = 0u64
+    let if_stmts = 0u64
+    let seen_return = false
+    for si in 0..vs_body.stmts.len() {
+        match m.stmts[vs_body.stmts[si].index.to_u64()].kind {
+            .Var { local: _, init: _ } => var_stmts += 1u64
+            .If { cond: _, then_: _, else_: _ } => if_stmts += 1u64
+            .Return { value: _ } => seen_return = true
+            _ => {}
+        }
+    }
+    assert var_stmts == 2u64
+    assert if_stmts == 2u64
+    assert seen_return
+
+    // fs body: `if (out.cut) discard;` before returning FragOut.
+    let fs_fi = match t_func_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let fs_fn = m.funcs[fs_fi]
+    assert fs_fn.stage == .Some(shader_ir.Stage.Fragment)
+    let discard_count = 0u64
+    let if_discard_count = 0u64
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .Discard => discard_count += 1u64
+                .If { cond: _, then_: tb, else_: _ } => {
+                    let tblk = m.blocks[tb.index.to_u64()]
+                    for ti in 0..tblk.stmts.len() {
+                        match m.stmts[tblk.stmts[ti].index.to_u64()].kind {
+                            .Discard => if_discard_count += 1u64
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert discard_count == 1u64
+    assert if_discard_count == 1u64
+
+    // Synthesized door helpers: door_place and door_cover were both used.
+    let dp = t_func_idx(m, "door_place")
+    assert dp.is_some()
+    let dc = t_func_idx(m, "door_cover")
+    assert dc.is_some()
+    let dos = t_func_idx(m, "door_on_screen")
+    assert dos.is_none()
+    let dp_fn = m.funcs[match dp {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert dp_fn.params.len() == 2u64
+    assert dp_fn.locals.len() >= 4u64
+    // The test block was skipped by the lexer: `Cell.sample` never becomes a call.
+    assert t_func_idx(m, "sample").is_none()
+    // Every expression carries a valid type id.
+    for ei in 0..m.exprs.len() {
+        assert m.exprs[ei].ty.index.to_u64() < m.types.len()
+    }
+}
+
+fn t_struct_type_index(m: shader_ir.Module, name: str) -> u32 {
+    let si = match t_struct_idx(m, name) {
+        .Some(i) => i
+        .None => 0u64
+    }
+    for ti in 0..m.types.len() {
+        match m.types[ti].kind {
+            .Struct(sid) => {
+                if sid.index.to_u64() == si {
+                    return ti.to_u32()
+                }
+            }
+            _ => {}
+        }
+    }
+    0u32
+}
+
+// ── Figures-style shader: mut param, arrays, match, for, fwidth, front_facing, discard ──
+
+const T_FIGURES: str = """
+namespace realm.scene.figures
+
+pub struct Person {
+    @gpu.location(0) pub at: simd<f32, 2>
+    @gpu.location(1) pub mood: u32
+}
+
+pub struct Bender {
+    pub turn: [simd<f32, 4>; 20]
+    pub root: simd<f32, 4>
+    pub alive: bool
+}
+
+pub struct Figure {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.location(1) @gpu.interpolate(flat) pub known: f32
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+/// @vertex
+pub fn vs(c: Person, door: gpu.Door, @gpu.builtin(vertex_index) i: u32) -> Figure {
+    let b = Bender { turn: [gpu.v4(0.0, 0.0, 0.0, 1.0); 20], root: gpu.v4s(0.0), alive: true }
+    stand(mut b, i, 3u32)
+    let p = b.root
+    let at = door.origin + gpu.xy(p) * door.zoom + gpu.v2(c.at.x, c.at.y)
+    Figure { position: gpu.door_place(door, at), colour: gpu.v4(0.2, 0.4, 0.6, 1.0), known: b.turn[3u32 % 20u32].x }
+}
+
+fn stand(mut b: Bender, i: u32, lane: u32) {
+    let seg = i % 20u32
+    let which = match lane {
+        0 => 0u32,
+        1 | 2 => 1u32,
+        _ => 2u32,
+    }
+    for k in 0..4u32 {
+        b.turn[seg] = gpu.v4(k.to_f32(), which.to_f32(), 0.5, 1.0)
+    }
+    b.root = gpu.v4(0.0, 0.0, 0.0, 1.0)
+    b.alive = which > 0u32
+}
+
+/// @fragment
+pub fn fs(door: gpu.Door, v: Figure, @gpu.builtin(front_facing) facing: bool) -> FragOut {
+    let edge = gpu.fwidth(v.known)
+    let shade = if facing { 1.0 } else { 0.35 }
+    FragOut { colour: v.colour * shade * std.f32.clamp(edge, 0.0, 1.0), cut: v.known > 0.98 }
+}
+"""
+
+test "figures-style shader: by_ref params, fixed arrays, match/for, fwidth, front_facing, discard" {
+    let res = parse_and_lower(t_one("figures.shader.blood", T_FIGURES))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    let person_i = match t_struct_idx(m, "Person") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let person = m.structs[person_i]
+    assert person.flags.record
+    assert person.rule == shader_ir.LayoutRule.Packed
+    assert person.fields[0u64].location == .Some(0u32)
+    assert person.fields[0u64].offset == 0u32
+    assert person.fields[0u64].size == 8u32
+    assert person.fields[1u64].offset == 8u32
+    assert person.fields[1u64].size == 4u32
+
+    let bender_i = match t_struct_idx(m, "Bender") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let bender = m.structs[bender_i]
+    assert bender.rule == shader_ir.LayoutRule.Natural
+    assert bender.fields.len() == 3u64
+    match m.types[bender.fields[0u64].ty.index.to_u64()].kind {
+        .Array { elem, len } => {
+            assert len == .Some(20u32)
+            assert elem == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+        }
+        _ => assert false
+    }
+    assert bender.fields[0u64].offset == 0u32
+    assert bender.fields[0u64].size == 320u32
+    assert bender.fields[1u64].offset == 320u32
+    assert bender.fields[1u64].size == 16u32
+    assert bender.fields[2u64].offset == 336u32
+    assert bender.fields[2u64].size == 4u32
+
+    let fig_i = match t_struct_idx(m, "Figure") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let figure = m.structs[fig_i]
+    assert figure.flags.varying
+    assert figure.fields[0u64].builtin == .Some(shader_ir.Builtin.Position)
+    assert figure.fields[2u64].interp == .Some(shader_ir.Interp.Flat)
+
+    // Entry points: Figure is the VS output and the FS input varying struct.
+    assert m.entries.len() == 2u64
+    let vs_e = m.entries[match t_entry_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert vs_e.io.record == .Some(shader_ir.StructId { index: person_i.to_u32() })
+    assert vs_e.io.shape == .None
+    assert vs_e.io.varyings == .Some(shader_ir.StructId { index: fig_i.to_u32() })
+    assert vs_e.io.inputs.len() == 3u64
+    assert vs_e.io.inputs[2u64].builtin == .Some(shader_ir.Builtin.VertexIndex)
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.io.inputs.len() == 4u64
+    assert fs_e.io.inputs[3u64].builtin == .Some(shader_ir.Builtin.FrontFacing)
+    // `door` is a global and `v` is the varying struct (param 0), so `facing` is param 1.
+    assert fs_e.io.inputs[3u64].source == shader_ir.IoSource.Param(1u32)
+    assert fs_e.io.outputs.len() == 1u64
+
+    // `stand(mut b, i, lane)` keeps its first parameter by reference; `mut` call-site marker parsed.
+    let stand_fi = match t_func_idx(m, "stand") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let stand_fn = m.funcs[stand_fi]
+    assert stand_fn.params.len() == 3u64
+    assert stand_fn.params[0u64].by_ref
+    assert stand_fn.params[0u64].name == "b"
+    assert !stand_fn.params[1u64].by_ref
+    assert stand_fn.result == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Void) }
+
+    // stand body: match -> Switch with 3 cases (0 | 1|2 | default) and a structured For loop.
+    let stand_body = m.blocks[stand_fn.body.index.to_u64()]
+    let switches = 0u64
+    let fors = 0u64
+    let assigns = 0u64
+    let match_cases = 0u64
+    let default_cases = 0u64
+    let sel_1_2 = 0u64
+    for si in 0..stand_body.stmts.len() {
+        match m.stmts[stand_body.stmts[si].index.to_u64()].kind {
+            .Switch { scrutinee: _, cases } => {
+                switches += 1u64
+                match_cases = cases.len()
+                for ci in 0..cases.len() {
+                    if cases[ci].is_default {
+                        default_cases += 1u64
+                        assert cases[ci].selectors.len() == 0u64
+                    }
+                    if cases[ci].selectors.len() == 2u64 {
+                        assert cases[ci].selectors[0u64] == 1i32
+                        assert cases[ci].selectors[1u64] == 2i32
+                        sel_1_2 += 1u64
+                    }
+                }
+            }
+            .For { init, cond, update, body: _ } => {
+                fors += 1u64
+                assert init.is_some()
+                assert cond.is_some()
+                assert update.is_some()
+            }
+            .Assign { target: _, op, value: _ } => {
+                assigns += 1u64
+                let _op = op
+            }
+            _ => {}
+        }
+    }
+    assert switches == 1u64
+    assert match_cases == 3u64
+    assert default_cases == 1u64
+    assert sel_1_2 == 1u64
+    assert fors == 1u64
+    assert assigns == 2u64
+
+    // vs body: array repeat construct, helper call to `stand`.
+    let vs_fi = match t_func_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let vs_fn = m.funcs[vs_fi]
+    let array_repeat_constrs = 0u64
+    let call_to_stand = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Construct { kind, args } => match kind {
+                .Array => {
+                    if args.len() == 20u64 {
+                        array_repeat_constrs += 1u64
+                    }
+                }
+                _ => {}
+            },
+            .Call { func, args: _ } => {
+                if func.index.to_u64() == stand_fi {
+                    call_to_stand += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert array_repeat_constrs == 1u64
+    assert call_to_stand == 1u64
+
+    // Fragment body has Fwidth, a Clamp, an If + Discard for `cut`.
+    let fwidth_count = 0u64
+    let clamp_count = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args: _ } => {
+                if which == shader_ir.Intrinsic.Fwidth { fwidth_count += 1u64 }
+                if which == shader_ir.Intrinsic.Clamp { clamp_count += 1u64 }
+            }
+            _ => {}
+        }
+    }
+    assert fwidth_count == 1u64
+    assert clamp_count == 1u64
+    let discards = 0u64
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .Discard => discards += 1u64
+                _ => {}
+            }
+        }
+    }
+    assert discards == 1u64
+
+    // Only door_place (not door_cover) was referenced by this shader.
+    assert t_func_idx(m, "door_place").is_some()
+    assert t_func_idx(m, "door_cover").is_none()
+    assert t_func_idx(m, "door_on_screen").is_none()
+}
+
+// ── Phase 2 compute shader: storage slices, workgroup memory, barriers, atomics ──
+
+const T_COMPUTE: str = """
+namespace realm.compute.cluster_lights
+
+pub struct Lamp {
+    pub pos: simd<f32, 4>
+    pub colour: simd<f32, 4>
+    pub radius: f32
+}
+
+pub struct ClusterCount {
+    pub count: gpu.AtomicU32
+    pub first: u32
+}
+
+/// @compute @gpu.workgroup_size(64, 1, 1)
+pub fn cs(@gpu.builtin(global_invocation_id) gid: simd<u32, 3>,
+          @gpu.storage(read) @gpu.binding(0) lamps: [Lamp],
+          @gpu.storage(read_write) @gpu.binding(1) clusters: [ClusterCount],
+          @gpu.workgroup mut tile: [f32; 64],
+          @gpu.workgroup mut counter: gpu.AtomicU32) {
+    let idx = gid.x
+    tile[idx] = lamps[idx].radius
+    gpu.workgroup_barrier()
+    let slot = clusters[idx].count.add(1u32)
+    clusters[idx].first = slot
+    gpu.storage_barrier()
+    counter.store(0u32)
+}
+"""
+
+test "phase 2 compute shader: storage slices, workgroup globals, barriers and AtomicU32.add" {
+    let res = parse_and_lower(t_one("cluster_lights.shader.blood", T_COMPUTE))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Storage structs use std430 layout.
+    let lamp_i = match t_struct_idx(m, "Lamp") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let lamp = m.structs[lamp_i]
+    assert lamp.rule == shader_ir.LayoutRule.Std430
+    assert lamp.fields[0u64].offset == 0u32
+    assert lamp.fields[1u64].offset == 16u32
+    assert lamp.fields[2u64].offset == 32u32
+    // size rounds up to the 16-byte alignment: 36 -> 48
+    let cc_i = match t_struct_idx(m, "ClusterCount") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let cc = m.structs[cc_i]
+    assert cc.rule == shader_ir.LayoutRule.Std430
+    assert cc.fields[0u64].offset == 0u32
+    assert cc.fields[0u64].size == 4u32
+    assert cc.fields[1u64].offset == 4u32
+    match m.types[cc.fields[0u64].ty.index.to_u64()].kind {
+        .Atomic(sc) => assert sc == shader_ir.Scalar.U32
+        _ => assert false
+    }
+
+    // Compute entry point
+    assert m.entries.len() == 1u64
+    let e = m.entries[0u64]
+    assert e.stage == shader_ir.Stage.Compute
+    assert e.name == "cs"
+    assert e.workgroup == .Some([64u32, 1u32, 1u32])
+    assert e.io.record == .None
+    assert e.io.shape == .None
+    assert e.io.varyings == .None
+    assert e.io.inputs.len() == 1u64
+    assert e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.GlobalInvocationId)
+    assert e.io.inputs[0u64].source == shader_ir.IoSource.Param(0u32)
+    assert e.io.outputs.len() == 0u64
+
+    // Globals: 2 storage slices + 2 workgroup variables
+    assert m.globals.len() == 4u64
+    let g_lamps = 0u64
+    let g_clusters = 0u64
+    let g_tile = 0u64
+    let g_counter = 0u64
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        if g.name == "lamps" {
+            g_lamps += 1u64
+            assert g.space == shader_ir.Space.Storage
+            assert g.access == shader_ir.Access.Read
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 0u32 })
+            match m.types[g.ty.index.to_u64()].kind {
+                .Array { elem, len } => {
+                    assert len == .None
+                    assert elem == shader_ir.TypeId { index: t_struct_type_index(m, "Lamp") }
+                }
+                _ => assert false
+            }
+        } else if g.name == "clusters" {
+            g_clusters += 1u64
+            assert g.space == shader_ir.Space.Storage
+            assert g.access == shader_ir.Access.ReadWrite
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 1u32 })
+        } else if g.name == "tile" {
+            g_tile += 1u64
+            assert g.space == shader_ir.Space.Workgroup
+            assert g.access == shader_ir.Access.ReadWrite
+            assert g.binding == .None
+            match m.types[g.ty.index.to_u64()].kind {
+                .Array { elem, len } => {
+                    assert len == .Some(64u32)
+                    assert elem == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.F32)) }
+                }
+                _ => assert false
+            }
+        } else if g.name == "counter" {
+            g_counter += 1u64
+            assert g.space == shader_ir.Space.Workgroup
+            assert g.access == shader_ir.Access.ReadWrite
+            assert g.binding == .None
+            match m.types[g.ty.index.to_u64()].kind {
+                .Atomic(sc) => assert sc == shader_ir.Scalar.U32
+                _ => assert false
+            }
+        }
+    }
+    assert g_lamps == 1u64
+    assert g_clusters == 1u64
+    assert g_tile == 1u64
+    assert g_counter == 1u64
+
+    // Function signature: 5 params, locals include params + idx + slot.
+    let cs_fi = match t_func_idx(m, "cs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let cs_fn = m.funcs[cs_fi]
+    assert cs_fn.stage == .Some(shader_ir.Stage.Compute)
+    // Storage/workgroup params became globals; the entry keeps only `gid` as an IO param.
+    assert cs_fn.params.len() == 1u64
+    assert cs_fn.params[0u64].name == "gid"
+    assert cs_fn.result == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Void) }
+    assert cs_fn.locals.len() == 3u64
+    assert cs_fn.locals[0u64].name == "gid"
+    assert cs_fn.locals[1u64].name == "idx"
+    assert cs_fn.locals[2u64].name == "slot"
+
+    // Body: lets, assignment, barrier expr stmts, atomic add.
+    let body = m.blocks[cs_fn.body.index.to_u64()]
+    assert body.stmts.len() == 8u64
+    let workgroup_barriers = 0u64
+    let storage_barriers = 0u64
+    let atomic_adds = 0u64
+    let atomic_stores = 0u64
+    let add_arg0_is_field = false
+    let add_arg1_is_one = false
+    let store_arg0_is_global = false
+    let swizzle_gid_x = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args } => {
+                if which == shader_ir.Intrinsic.WorkgroupBarrier { workgroup_barriers += 1u64 }
+                if which == shader_ir.Intrinsic.StorageBarrier { storage_barriers += 1u64 }
+                if which == shader_ir.Intrinsic.AtomicAdd {
+                    atomic_adds += 1u64
+                    match m.exprs[args[0u64].index.to_u64()].kind {
+                        .Field { base: _, field: _ } => add_arg0_is_field = true
+                        _ => {}
+                    }
+                    match m.exprs[args[1u64].index.to_u64()].kind {
+                        .Literal(shader_ir.Literal.U32(v)) => {
+                            if v == 1u32 { add_arg1_is_one = true }
+                        }
+                        _ => {}
+                    }
+                }
+                if which == shader_ir.Intrinsic.AtomicStore {
+                    atomic_stores += 1u64
+                    match m.exprs[args[0u64].index.to_u64()].kind {
+                        .Global(gid) => {
+                            if m.globals[gid.index.to_u64()].name == "counter" {
+                                store_arg0_is_global = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Swizzle { base: _, parts } => {
+                if parts.len() == 1u64 && parts[0u64] == 0u8 {
+                    match m.types[m.exprs[ei].ty.index.to_u64()].kind {
+                        .Scalar(shader_ir.Scalar.U32) => swizzle_gid_x = true
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert workgroup_barriers == 1u64
+    assert storage_barriers == 1u64
+    assert atomic_adds == 1u64
+    assert atomic_stores == 1u64
+    assert add_arg0_is_field
+    assert add_arg1_is_one
+    assert store_arg0_is_global
+    assert swizzle_gid_x
+}
+
+fn t_const_f32(v: shader_ir.ConstValue) -> f32 {
+    match v {
+        .F32(x) => x
+        _ => -999999.0
+    }
+}
+
+fn t_const_i32(v: shader_ir.ConstValue) -> i32 {
+    match v {
+        .I32(x) => x
+        _ => -999999i32
+    }
+}
+
+fn t_const_u32(v: shader_ir.ConstValue) -> u32 {
+    match v {
+        .U32(x) => x
+        _ => 999999u32
+    }
+}
+
+fn t_type_idx(m: shader_ir.Module, kind: shader_ir.TypeKind) -> u32 {
+    for i in 0..m.types.len() {
+        if m.types[i].kind == kind {
+            return i.to_u32()
+        }
+    }
+    0u32
+}
+
+// ── Source map, diagnostic rendering & error cases ───────────────────────────
+
+test "source map: locations, line text and diagnostic rendering" {
+    let files = t_one("maps.blood", "line one\nline two\n  third here\n")
+    let sm = SourceMap.new(files)
+    let start = 20u32
+    let span = shader_ir.Span { file: 0u32, start, end: start + 5u32 }
+    let loc = sm.location(span)
+    assert loc.0 == "maps.blood"
+    assert loc.1 == 3u32
+    assert loc.2 == 3u32
+    assert sm.line_text(0u32, 1u32) == "line one"
+    assert sm.line_text(0u32, 3u32) == "  third here"
+    assert sm.line_text(0u32, 9u32) == ""
+
+    let d = shader_ir.Diagnostic { severity: .Error, message: "bad third", span, notes: [] }
+    assert render_diagnostic(sm, d) == "maps.blood:3:3: error: bad third\n  3 |   third here\n"
+    let d2 = shader_ir.diag_warn("careful", shader_ir.Span { file: 0u32, start: 0u32, end: 4u32 })
+    assert render_diagnostic(sm, d2) == "maps.blood:1:1: warning: careful\n  1 | line one\n"
+    let notes = Vec.new<shader_ir.Note>()
+    notes.push(shader_ir.Note { message: "see here", span: .None })
+    let d3 = shader_ir.Diagnostic { severity: .Error, message: "outer", span: shader_ir.Span { file: 0u32, start: 9u32, end: 13u32 }, notes }
+    assert render_diagnostic(sm, d3) == "maps.blood:2:1: error: outer\n  2 | line two\n  note: see here\n"
+
+    // A CRLF line's text excludes both \r and \n, and locations still count columns in bytes.
+    let sm2 = SourceMap.new(t_one("crlf.blood", "abc\r\ndef\r\n"))
+    assert sm2.line_text(0u32, 1u32) == "abc"
+    let loc2 = sm2.location(shader_ir.Span { file: 0u32, start: 5u32, end: 8u32 })
+    assert loc2.1 == 2u32
+    assert loc2.2 == 1u32
+}
+
+const T_ERR_VEC: str = """
+namespace bad
+pub struct Holder {
+    pub items: Vec<u64>
+}
+"""
+
+test "error: banned heap type Vec reports exact file:line:col and renders source line" {
+    let files = t_one("bad.shader.blood", T_ERR_VEC)
+    let res = parse_and_lower(files.clone())
+    let diags = res.1
+    assert diags.len() == 1u64
+    assert diags[0u64].severity == shader_ir.Severity.Error
+    assert diags[0u64].message.contains("heap type `Vec`")
+    let sm = SourceMap.new(files)
+    let loc = sm.location(diags[0u64].span)
+    assert loc.0 == "bad.shader.blood"
+    assert loc.1 == 3u32
+    assert loc.2 == 16u32
+    let want = "bad.shader.blood:3:16: error: GPU shaders cannot use heap type `Vec`; use fixed-size scalars, vectors, arrays or structs\n  3 |     pub items: Vec<u64>\n"
+    assert render_diagnostic(sm, diags[0u64]) == want
+}
+
+const T_ERR_UNKNOWN: str = """
+namespace bad
+struct S {
+    pub a: Widget
+}
+"""
+
+test "error: unknown type renders exact file:line:col" {
+    let files = t_one("bad.shader.blood", T_ERR_UNKNOWN)
+    let res = parse_and_lower(files.clone())
+    let diags = res.1
+    assert diags.len() == 1u64
+    let sm = SourceMap.new(files)
+    let want = "bad.shader.blood:3:12: error: unknown type `Widget`\n  3 |     pub a: Widget\n"
+    assert render_diagnostic(sm, diags[0u64]) == want
+}
+
+const T_ERR_SYNTAX: str = """
+namespace bad
+pub fn f() -> u32 {
+    1u32
+"""
+
+test "error: syntax error renders exact file:line:col at end of file" {
+    let files = t_one("bad.shader.blood", T_ERR_SYNTAX)
+    let res = parse_and_lower(files.clone())
+    let diags = res.1
+    assert diags.len() >= 1u64
+    let sm = SourceMap.new(files)
+    let want = "bad.shader.blood:3:9: error: expected `}`, found `end of file`\n  3 |     1u32\n"
+    assert render_diagnostic(sm, diags[0u64]) == want
+}
+
+const T_ERR_HEAP: str = """
+namespace bad
+pub fn bad() -> u32 {
+    let s = "nope"
+    let v = Vec.new()
+    1u32
+}
+"""
+
+test "error: string values and Vec.new() are banned with spanned diagnostics" {
+    let files = t_one("bad.shader.blood", T_ERR_HEAP)
+    let res = parse_and_lower(files)
+    let diags = res.1
+    assert diags.len() == 2u64
+    assert t_has_diag_containing(diags, "string literals (`str`) are not allowed in GPU shaders")
+    assert t_has_diag_containing(diags, "heap type `Vec`")
+    // First diagnostic: the string literal at line 3 col 13.
+    assert diags[0u64].span.start == 48u32
+    let sm = SourceMap.new(t_one("bad.shader.blood", T_ERR_HEAP))
+    let loc0 = sm.location(diags[0u64].span)
+    assert loc0.1 == 3u32
+    assert loc0.2 == 13u32
+    let loc1 = sm.location(diags[1u64].span)
+    assert loc1.1 == 4u32
+    assert loc1.2 == 13u32
+}
+
+const T_ERR_MAP: str = """
+namespace bad
+pub fn f(m: Map<str, u32>) -> u32 {
+    0u32
+}
+"""
+
+test "error: heap type Map in a signature is rejected" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_MAP))
+    let diags = res.1
+    assert diags.len() == 1u64
+    assert diags[0u64].message.contains("heap type `Map`")
+    let sm = SourceMap.new(t_one("bad.shader.blood", T_ERR_MAP))
+    let loc = sm.location(diags[0u64].span)
+    assert loc.1 == 2u32
+    assert loc.2 == 13u32
+}
+
+const T_ERR_ATTRS: str = """
+namespace bad
+pub struct S {
+    @gpu.location(19) pub a: f32
+    @gpu.packed(unorm8) pub b: i32
+    @gpu.discard pub cut: f32
+    @gpu.bogus pub c: u32
+}
+"""
+
+test "error: gpu field attributes are validated strictly" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_ATTRS))
+    let diags = res.1
+    assert diags.len() == 4u64
+    assert t_has_diag_containing(diags, "out of range")
+    assert t_has_diag_containing(diags, "packed kind `unorm8` is not valid for this field type")
+    assert t_has_diag_containing(diags, "`@gpu.discard` field `cut` must have type `bool`")
+    assert t_has_diag_containing(diags, "unknown field attribute `@gpu.bogus`")
+}
+
+const T_ERR_DUP: str = """
+namespace bad
+pub struct V {
+    @gpu.location(0) pub a: f32
+    @gpu.location(0) pub b: f32
+    @gpu.builtin(banana) pub c: f32
+}
+"""
+
+test "error: duplicate locations and unknown builtins are rejected" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_DUP))
+    let diags = res.1
+    assert diags.len() == 2u64
+    assert t_has_diag_containing(diags, "duplicate `@gpu.location(0)` in struct `V`")
+    assert t_has_diag_containing(diags, "unknown builtin `banana`")
+}
+
+const T_ERR_PRAGMA: str = """
+namespace bad
+/// @compute
+pub fn cs() {
+}
+"""
+
+test "error: compute entry requires workgroup_size pragma" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_PRAGMA))
+    let diags = res.1
+    assert diags.len() == 1u64
+    assert diags[0u64].message.contains("requires `/// @compute @gpu.workgroup_size(x, y, z)`")
+}
+
+const T_ERR_UNDEF: str = """
+namespace bad
+pub fn f() -> f32 {
+    let a = missing + 1.0
+    a
+}
+"""
+
+test "error: unknown identifier with exact location" {
+    let files = t_one("bad.shader.blood", T_ERR_UNDEF)
+    let res = parse_and_lower(files.clone())
+    let diags = res.1
+    assert diags.len() == 1u64
+    let sm = SourceMap.new(files)
+    let want = "bad.shader.blood:3:13: error: unknown identifier `missing`\n  3 |     let a = missing + 1.0\n"
+    assert render_diagnostic(sm, diags[0u64]) == want
+}
+
+const T_ERR_FIELDS: str = """
+namespace bad
+pub struct P { pub x: f32, pub y: f32 }
+pub fn f() -> P {
+    P { x: 1.0, z: 2.0 }
+}
+"""
+
+test "error: struct literal unknown and missing fields" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_FIELDS))
+    let diags = res.1
+    assert diags.len() == 2u64
+    assert t_has_diag_containing(diags, "struct `P` has no field `z`")
+    assert t_has_diag_containing(diags, "missing field `y` in `P` literal")
+}
+
+const T_ERR_MISMATCH: str = """
+namespace bad
+pub fn f() -> f32 {
+    let x: u32 = 1.5
+    1.0
+}
+"""
+
+test "error: type mismatch is diagnosed" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_MISMATCH))
+    let diags = res.1
+    assert diags.len() == 1u64
+    assert diags[0u64].message.contains("type mismatch: expected `u32`, found `f32`")
+}
+
+// ── Constants, vector methods, selects, textures, multi-file modules ─────────
+
+const T_MATH: str = """
+namespace realm.scene.extra
+
+const PI2: f32 = 3.14159265 * 2.0
+const CELL_COUNT: u32 = 20u32
+const MASK: u32 = 0x27d4eb2du32
+const SMALL: f32 = 1e-5
+const COLUMNS: [simd<f32, 2>; 2] = [gpu.v2(1.0, 0.0), gpu.v2(0.0, 1.0)]
+
+pub struct Shape {
+    @gpu.location(0) pub pos: simd<f32, 2>
+}
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+    @gpu.location(1) @gpu.interpolate(flat) pub flags: u32
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+/// @vertex
+pub fn vs(s: Shape, @gpu.builtin(vertex_index) vi: u32) -> Varying {
+    let big = [0.0; CELL_COUNT]
+    let k = later_scaled(PI2, MASK)
+    let p = gpu.v3(s.pos.x, s.pos.y, 0.0)
+    let q = p.add(gpu.v3s(1.0)).sub(p).scale(0.5).neg().normalize()
+    let n = q.cross(gpu.v3(0.0, 0.0, 1.0)).dot(q).clamp(0.0, 1.0)
+    let w = q.to4().mul(n).mix(gpu.v4s(1.0), 0.5)
+    let uv = gpu.xy(w) * k + gpu.xz(gpu.v4s(s.pos.x)) + COLUMNS[vi % 2u32]
+    Varying { position: gpu.v4(uv.x, uv.y, 0.0, 1.0), uv, flags: (vi + MASK) & 3u32 }
+}
+
+fn later_scaled(a: f32, m: u32) -> f32 {
+    a * (m & 7u32).to_f32() * SMALL
+}
+
+/// @fragment
+pub fn fs(v: Varying, @gpu.binding(2) tex: gpu.Tex2D, @gpu.binding(3) samp: gpu.Sampler) -> FragOut {
+    let a = gpu.sample(tex, samp, v.uv)
+    let b = tex.sample_level(samp, v.uv, 0.0)
+    let c = gpu.sample_bias(tex, samp, v.uv, 0.5)
+    let d = gpu.sample_grad(tex, samp, v.uv, gpu.v2(0.01, 0.0), gpu.v2(0.0, 0.01))
+    let dims = gpu.tex_dims(tex)
+    let unpacked = gpu.unpack2x16snorm(v.flags)
+    let sel = gpu.select4(gpu.v4s(0.0), a + b + c + d, v.flags > 0u32)
+    let tone = gpu.mix(sel, gpu.v4s(unpacked.x), gpu.step(0.25, dims.x.to_f32() * 0.0))
+    FragOut { colour: tone * std.f32.smoothstep(0.0, 1.0, v.uv.x) + gpu.v4(0.0, 0.0, 0.0, 1.0) * gpu.select_f32(0.0, 1.0, v.flags == 0u32), cut: gpu.fwidth(v.uv.x) > 4.0 }
+}
+"""
+
+fn t_const_idx(m: shader_ir.Module, name: str) -> Option<u64> {
+    for i in 0..m.consts.len() {
+        if m.consts[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "constants fold, vector methods chain, selects and texture ops lower to intrinsics" {
+    let res = parse_and_lower(t_one("extra.shader.blood", T_MATH))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Module constants
+    let pi2 = match m.consts[match t_const_idx(m, "PI2") {
+        .Some(i) => i
+        .None => 0u64
+    }].value {
+        .F32(v) => v
+        _ => 0.0
+    }
+    assert std.f32.abs(pi2 - 6.2831855) < 0.001
+    match m.consts[match t_const_idx(m, "CELL_COUNT") {
+        .Some(i) => i
+        .None => 0u64
+    }].value {
+        .U32(v) => assert v == 20u32
+        _ => assert false
+    }
+    match m.consts[match t_const_idx(m, "MASK") {
+        .Some(i) => i
+        .None => 0u64
+    }].value {
+        .U32(v) => assert v == 0x27d4eb2du32
+        _ => assert false
+    }
+    match m.consts[match t_const_idx(m, "SMALL") {
+        .Some(i) => i
+        .None => 0u64
+    }].value {
+        .F32(v) => assert std.f32.abs(v - 0.00001) < 0.000000001
+        _ => assert false
+    }
+    match m.consts[match t_const_idx(m, "COLUMNS") {
+        .Some(i) => i
+        .None => 0u64
+    }].value {
+        .Array(xs) => {
+            assert xs.len() == 2u64
+            match xs[0u64] {
+                .Vec(v) => {
+                    assert v.len() == 2u64
+                    match v[0u64] {
+                        .F32(f) => assert f == 1.0
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Only user functions exist: no door helpers are synthesized unless used.
+    assert m.funcs.len() == 3u64
+    let vs_fi = match t_func_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let vs_fn = m.funcs[vs_fi]
+    // `big` has the folded array type [f32; 20]
+    let big_ok = false
+    for li in 0..vs_fn.locals.len() {
+        if vs_fn.locals[li].name == "big" {
+            let lty = vs_fn.locals[li].ty
+            match m.types[lty.index.to_u64()].kind {
+                .Array { elem, len } => {
+                    assert len == .Some(20u32)
+                    assert elem == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.F32)) }
+                    big_ok = true
+                }
+                _ => {}
+            }
+        }
+    }
+    assert big_ok
+    // `k` is initialized by a Call to later_scaled
+    let later_fi = match t_func_idx(m, "later_scaled") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let call_to_later = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Call { func, args: _ } => {
+                if func.index.to_u64() == later_fi {
+                    call_to_later += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert call_to_later == 1u64
+
+    // Intrinsic counts across the module.
+    let n_cross = 0u64
+    let n_dot = 0u64
+    let n_norm = 0u64
+    let n_clamp = 0u64
+    let n_mix = 0u64
+    let n_select = 0u64
+    let n_step = 0u64
+    let n_smoothstep = 0u64
+    let n_fwidth = 0u64
+    let n_tsample = 0u64
+    let n_tlevel = 0u64
+    let n_tbias = 0u64
+    let n_tgrad = 0u64
+    let n_tdims = 0u64
+    let n_unpack = 0u64
+    let sel_f32_ok = false
+    let sel_vec4_ok = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args: _ } => {
+                if which == shader_ir.Intrinsic.Cross { n_cross += 1u64 }
+                if which == shader_ir.Intrinsic.Dot { n_dot += 1u64 }
+                if which == shader_ir.Intrinsic.Normalize { n_norm += 1u64 }
+                if which == shader_ir.Intrinsic.Clamp { n_clamp += 1u64 }
+                if which == shader_ir.Intrinsic.Mix { n_mix += 1u64 }
+                if which == shader_ir.Intrinsic.Step { n_step += 1u64 }
+                if which == shader_ir.Intrinsic.Smoothstep { n_smoothstep += 1u64 }
+                if which == shader_ir.Intrinsic.Fwidth { n_fwidth += 1u64 }
+                if which == shader_ir.Intrinsic.TextureSample { n_tsample += 1u64 }
+                if which == shader_ir.Intrinsic.TextureSampleLevel { n_tlevel += 1u64 }
+                if which == shader_ir.Intrinsic.TextureSampleBias { n_tbias += 1u64 }
+                if which == shader_ir.Intrinsic.TextureSampleGrad { n_tgrad += 1u64 }
+                if which == shader_ir.Intrinsic.TextureDimensions { n_tdims += 1u64 }
+                if which == shader_ir.Intrinsic.Unpack2x16snorm { n_unpack += 1u64 }
+            }
+            .Select { cond: _, accept, reject } => {
+                n_select += 1u64
+                let ety = m.exprs[ei].ty
+                match m.types[ety.index.to_u64()].kind {
+                    .Scalar(shader_ir.Scalar.F32) => {
+                        // select_f32(0.0, 1.0, cond): accept = 1.0, reject = 0.0
+                        let acc_lit = match m.exprs[accept.index.to_u64()].kind {
+                            .Literal(shader_ir.Literal.F32(v)) => v
+                            _ => -1.0
+                        }
+                        let rej_lit = match m.exprs[reject.index.to_u64()].kind {
+                            .Literal(shader_ir.Literal.F32(v)) => v
+                            _ => -1.0
+                        }
+                        if acc_lit == 1.0 && rej_lit == 0.0 {
+                            sel_f32_ok = true
+                        }
+                    }
+                    .Vec { lane: _, width } => {
+                        if width == 4u8 {
+                            // select4(gpu.v4s(0.0), a + b + c + d, cond): reject is the splat construct
+                            match m.exprs[reject.index.to_u64()].kind {
+                                .Construct { kind: ck, args } => {
+                                    let is_vec_construct = false
+                                    match ck {
+                                        .Vector => is_vec_construct = true
+                                        _ => {}
+                                    }
+                                    if is_vec_construct && args.len() == 4u64 {
+                                        sel_vec4_ok = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert n_cross == 1u64
+    assert n_dot == 1u64
+    assert n_norm == 1u64
+    assert n_clamp == 1u64
+    assert n_mix == 2u64
+    assert n_select == 2u64
+    assert n_step == 1u64
+    assert n_smoothstep == 1u64
+    assert n_fwidth == 1u64
+    assert n_tsample == 1u64
+    assert n_tlevel == 1u64
+    assert n_tbias == 1u64
+    assert n_tgrad == 1u64
+    assert n_tdims == 1u64
+    assert n_unpack == 1u64
+    assert sel_f32_ok
+    assert sel_vec4_ok
+
+    // Texture and sampler parameters become Handle globals at the requested bindings.
+    assert m.globals.len() == 2u64
+    let tex_ok = false
+    let samp_ok = false
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        assert g.space == shader_ir.Space.Handle
+        assert g.access == shader_ir.Access.Read
+        if g.name == "tex" {
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 2u32 })
+            match m.types[g.ty.index.to_u64()].kind {
+                .Texture { dim, arrayed, depth, sampled } => {
+                    assert dim == shader_ir.TexDim.D2
+                    assert !arrayed
+                    assert !depth
+                    assert sampled
+                    tex_ok = true
+                }
+                _ => {}
+            }
+        } else if g.name == "samp" {
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 3u32 })
+            match m.types[g.ty.index.to_u64()].kind {
+                .Sampler { comparison } => {
+                    assert !comparison
+                    samp_ok = true
+                }
+                _ => {}
+            }
+        }
+    }
+    assert tex_ok
+    assert samp_ok
+    // The fragment entry takes Varying as its varyings and outputs only the colour location.
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.io.varyings.is_some()
+    assert fs_e.io.outputs.len() == 1u64
+    assert fs_e.io.inputs.len() == 3u64
+}
+
+const T_MULTI_A: str = """
+namespace shared.records
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub shade: f32
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+"""
+
+const T_MULTI_B: str = """
+namespace shared.main
+
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    Varying { position: gpu.v4(i.to_f32(), 0.0, 0.0, 1.0), shade: tone(i) }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: gpu.v4s(v.shade * 2.0), cut: v.shade < 0.1 }
+}
+
+fn tone(i: u32) -> f32 {
+    if i == 0u32 { 0.25 } else { 0.75 }
+}
+"""
+
+test "multi-file modules share structs and forward-referenced helpers" {
+    let files = Vec.new<SourceFile>()
+    files.push(SourceFile { name: "records.blood", text: T_MULTI_A })
+    files.push(SourceFile { name: "main.shader.blood", text: T_MULTI_B })
+    let res = parse_and_lower(files)
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    assert m.entries.len() == 2u64
+    let varying_i = match t_struct_idx(m, "Varying") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let vs_e = m.entries[match t_entry_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert vs_e.io.varyings == .Some(shader_ir.StructId { index: varying_i.to_u32() })
+    assert vs_e.io.inputs.len() == 1u64
+    assert vs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.VertexIndex)
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.io.varyings == .Some(shader_ir.StructId { index: varying_i.to_u32() })
+    // `tone` is declared after `vs` in file B and is still resolved.
+    assert t_func_idx(m, "tone").is_some()
+    let calls_tone = 0u64
+    let tone_fi = match t_func_idx(m, "tone") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Call { func, args: _ } => {
+                if func.index.to_u64() == tone_fi {
+                    calls_tone += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert calls_tone == 1u64
+    // The fragment output's discard field produces a Discard guarded by an If.
+    let discards = 0u64
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .Discard => discards += 1u64
+                _ => {}
+            }
+        }
+    }
+    assert discards == 1u64
+}
+
+// ── Math / vector / select / conversion lowering coverage ────────────────────
+
+const T_OPS: str = """
+namespace zoo.ops
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+const LATE: f32 = 0.25
+
+@overflow(wrap)
+@inline
+fn mathzoo(x: f32, y: f32) -> f32 {
+    let a = std.f32.sin(x) + std.f32.cos(x) + std.f32.tan(x) + std.f32.acos(x) + std.f32.atan2(x, y)
+    let b = std.f32.sqrt(x) + std.f32.pow(x, y) + std.f32.exp(x) + std.f32.log2(x)
+    let c = std.f32.abs(x) + std.f32.floor(x) + std.f32.ceil(x) + gpu.fract(x)
+    let d = std.f32.min(x, y) + std.f32.max(x, y) + std.f32.clamp(x, 0.0, 1.0)
+    let e = std.f32.smoothstep(0.0, 1.0, x) + std.f32.lerp(x, y, 0.5) + LATE
+    a + b + c + d + e
+}
+
+fn veczoo(p: gpu.Vec3, q: gpu.Vec3, t: f32) -> simd<f32, 4> {
+    let a = p.add(q).sub(q).mul(t).scale(2.0).neg()
+    let b = a.normalize().min(q).max(q).clamp(q, q).mix(q, t)
+    let c = b.cross(q).to4()
+    let d = gpu.v4(p.x.min(0.0), p.y.max(1.0), p.z.clamp(0.0, 1.0), gpu.x(p) + gpu.y(p) + gpu.z(p) * 0.0)
+    let e = gpu.select_f32(0.0, 1.0, t > 0.5) + gpu.select_u32(1u32, 2u32, t > 0.5).to_f32()
+    let f = gpu.select2(gpu.v2s(0.0), gpu.v2s(1.0), t > 0.5) + gpu.select3(gpu.v3s(0.0), gpu.v3s(1.0), t > 0.5).to4().xy
+    c + d * e + gpu.v4(f.x, f.y, 0.0, 0.0) + gpu.v4s(b.dot(q)) * gpu.v4s(b.length())
+}
+
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    let big = i.to_u64().to_u32().to_i32().to_f32()
+    let k = mathzoo(big, 2.0)
+    let v = veczoo(gpu.v3s(0.5), gpu.v3s(1.0), k)
+    Varying { position: gpu.v4(v.x, v.y, 0.0, 1.0), uv: gpu.xy(v) * k }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: gpu.v4(v.uv.x, v.uv.y, 0.0, 1.0), cut: v.uv.x < 0.0 }
+}
+"""
+
+test "all std.f32 math, vector methods, selects and conversions lower to the expected IR nodes" {
+    let res = parse_and_lower(t_one("ops.shader.blood", T_OPS))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    let n = Vec.filled<u32>(56u64, 0u32)
+    // Index into `n` by the Intrinsic ordinal via a small mapping helper below.
+    let converts = 0u64
+    let swizzles = 0u64
+    let negs = 0u64
+    let adds = 0u64
+    let muls = 0u64
+    let selects_vec2 = 0u64
+    let selects_vec3 = 0u64
+    let selects_f32 = 0u64
+    let selects_u32 = 0u64
+    let mat_constructs = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args: _ } => {
+                let idx = t_intrinsic_slot(which)
+                n[idx] += 1u32
+            }
+            .Convert { value: _, from: _, kind: _ } => converts += 1u64
+            .Swizzle { base: _, parts: _ } => swizzles += 1u64
+            .Unary { op, value: _ } => {
+                if op == shader_ir.UnaryOp.Neg { negs += 1u64 }
+            }
+            .Binary { op, lhs: _, rhs: _ } => {
+                if op == shader_ir.BinOp.Add { adds += 1u64 }
+                if op == shader_ir.BinOp.Mul { muls += 1u64 }
+            }
+            .Select { cond: _, accept: _, reject: _ } => {
+                match m.types[m.exprs[ei].ty.index.to_u64()].kind {
+                    .Scalar(shader_ir.Scalar.F32) => selects_f32 += 1u64
+                    .Scalar(shader_ir.Scalar.U32) => selects_u32 += 1u64
+                    .Vec { lane: _, width } => {
+                        if width == 2u8 { selects_vec2 += 1u64 }
+                        if width == 3u8 { selects_vec3 += 1u64 }
+                    }
+                    _ => {}
+                }
+            }
+            .Construct { kind, args: _ } => match kind {
+                .Matrix => mat_constructs += 1u64
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // std.f32.* → Intrinsic (lerp → Mix)
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Sin)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Cos)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Tan)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Acos)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Atan2)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Sqrt)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Pow)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Exp)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Log2)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Abs)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Floor)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Ceil)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Fract)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Min)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Max)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Clamp)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Smoothstep)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Mix)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Cross)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Dot)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Length)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Normalize)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Fwidth)] == 0u32
+    // Vec3 methods: neg, add, mul; conversions: to_u64, to_u32, to_i32, to_f32, select_u32.to_f32
+    assert negs == 1u64
+    assert adds >= 2u64
+    assert muls >= 2u64
+    assert converts == 5u64
+    assert swizzles >= 8u64
+    // select_f32, select_u32, select2, select3
+    assert selects_f32 == 1u64
+    assert selects_u32 == 1u64
+    assert selects_vec2 == 1u64
+    assert selects_vec3 == 1u64
+    assert mat_constructs == 0u64
+    // Only the four user functions exist; LATE resolved though declared before use in mathzoo.
+    assert m.funcs.len() == 4u64
+    assert m.consts.len() == 1u64
+    assert t_entry_idx(m, "vs").is_some()
+    assert t_entry_idx(m, "fs").is_some()
+}
+
+fn t_intrinsic_slot(which: shader_ir.Intrinsic) -> u64 {
+    match which {
+        .Abs => 0u64
+        .Sign => 1u64
+        .Floor => 2u64
+        .Ceil => 3u64
+        .Fract => 4u64
+        .Trunc => 5u64
+        .Round => 6u64
+        .Sqrt => 7u64
+        .InverseSqrt => 8u64
+        .Exp => 9u64
+        .Exp2 => 10u64
+        .Log => 11u64
+        .Log2 => 12u64
+        .Pow => 13u64
+        .Sin => 14u64
+        .Cos => 15u64
+        .Tan => 16u64
+        .Asin => 17u64
+        .Acos => 18u64
+        .Atan => 19u64
+        .Atan2 => 20u64
+        .Min => 21u64
+        .Max => 22u64
+        .Clamp => 23u64
+        .Mix => 24u64
+        .Step => 25u64
+        .Smoothstep => 26u64
+        .Fma => 27u64
+        .Distance => 28u64
+        .Length => 29u64
+        .Normalize => 30u64
+        .Dot => 31u64
+        .Cross => 32u64
+        .Reflect => 33u64
+        .All => 34u64
+        .Any => 35u64
+        .Dpdx => 36u64
+        .Dpdy => 37u64
+        .Fwidth => 38u64
+        .TextureSample => 39u64
+        .TextureSampleLevel => 40u64
+        .TextureSampleBias => 41u64
+        .TextureSampleGrad => 42u64
+        .TextureDimensions => 43u64
+        .TextureSampleCompare => 58u64
+        .TextureSampleCompareLevel => 59u64
+        .Unpack2x16snorm => 44u64
+        .Pack2x16snorm => 45u64
+        .WorkgroupBarrier => 46u64
+        .StorageBarrier => 47u64
+        .AtomicLoad => 48u64
+        .AtomicStore => 49u64
+        .AtomicAdd => 50u64
+        .AtomicSub => 51u64
+        .AtomicMin => 52u64
+        .AtomicMax => 53u64
+        .AtomicAnd => 54u64
+        .AtomicOr => 55u64
+        .AtomicXor => 56u64
+        .AtomicExchange => 57u64
+        .AtomicCas => 60u64
+    }
+}
+
+// ── Control flow, all atomics, type zoo, raw fragment inputs ─────────────────
+
+const T_FLOW: str = """
+namespace zoo.flow
+
+pub struct Counts {
+    pub a: gpu.AtomicU32
+    pub b: gpu.AtomicI32
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+fn typezoo(m: gpu.Mat2, t2: gpu.Tex2D, ta: gpu.Tex2DArray, s: gpu.Sampler, au: gpu.AtomicU32, ai: gpu.AtomicI32, v: gpu.Vec3, q: simd<f32, 4>, u: simd<u32, 4>, a: [f32; 4], sl: [u32], n: u64, b: bool) -> u64 {
+    n
+}
+
+fn mat() -> gpu.Mat2 {
+    gpu.mat2(1.0, 0.0, 0.0, 1.0)
+}
+
+/// @compute @gpu.workgroup_size(8, 8, 1)
+pub fn cs(@gpu.storage(read_write) @gpu.binding(0) buf: [Counts], @gpu.builtin(local_invocation_index) li: u32) {
+    let i = 0u32
+    let acc = 0.0
+    while i < li {
+        i += 1u32
+        if i == 3u32 {
+            continue
+        } else if i == 5u32 {
+            break
+        } else {
+            acc += i.to_f32()
+        }
+    }
+    for k in 0..=2u32 {
+        acc -= 0.5
+    }
+    let m = mat()
+    buf[0u32].a.store(0u32)
+    let x = buf[0u32].a.load()
+    let y0 = buf[0u32].a.add(x)
+    let y1 = buf[0u32].a.sub(1u32)
+    let y2 = buf[0u32].a.min(4u32)
+    let y3 = buf[0u32].a.max(1u32)
+    let y4 = buf[0u32].a.and(7u32)
+    let y5 = buf[0u32].a.or(8u32)
+    let y6 = buf[0u32].a.xor(3u32)
+    let y = y0 + y1 + y2 + y3 + y4 + y5 + y6
+    let e1 = buf[0u32].a.exchange(y)
+    let z = buf[0u32].a.cas(e1, 2u32)
+    let w0 = buf[0u32].b.add(1i32)
+    let w1 = buf[0u32].b.sub(1i32)
+    let w2 = buf[0u32].b.min(2i32)
+    let w3 = buf[0u32].b.max(0i32)
+    let w4 = buf[0u32].b.and(3i32)
+    let w5 = buf[0u32].b.or(4i32)
+    let w6 = buf[0u32].b.xor(1i32)
+    let w = w0 + w1 + w2 + w3 + w4 + w5 + w6
+    let e2 = buf[0u32].b.exchange(w)
+    let q = buf[0u32].b.cas(e2, 0i32)
+    buf[0u32].a.store(z + q.to_u32())
+}
+
+/// @fragment
+pub fn fs(@gpu.builtin(position) pos: simd<f32, 4>, @gpu.location(0) colour: simd<f32, 4>) -> FragOut {
+    FragOut { colour: colour, cut: pos.x < 0.0 }
+}
+"""
+
+test "control flow, every atomic method, storage atomics and raw fragment inputs" {
+    let res = parse_and_lower(t_one("flow.shader.blood", T_FLOW))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Counts storage struct: std430, two 4-byte atomics.
+    let counts_i = match t_struct_idx(m, "Counts") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let counts = m.structs[counts_i]
+    assert counts.rule == shader_ir.LayoutRule.Std430
+    assert counts.fields.len() == 2u64
+    assert counts.fields[0u64].offset == 0u32
+    assert counts.fields[1u64].offset == 4u32
+    match m.types[counts.fields[0u64].ty.index.to_u64()].kind {
+        .Atomic(sc) => assert sc == shader_ir.Scalar.U32
+        _ => assert false
+    }
+    match m.types[counts.fields[1u64].ty.index.to_u64()].kind {
+        .Atomic(sc) => assert sc == shader_ir.Scalar.I32
+        _ => assert false
+    }
+
+    // Compute entry uses csv-style pragma (8, 8, 1).
+    let entries = m.entries.len()
+    assert entries == 2u64
+    let cs_e = m.entries[match t_entry_idx(m, "cs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert cs_e.stage == shader_ir.Stage.Compute
+    assert cs_e.workgroup == .Some([8u32, 8u32, 1u32])
+    assert cs_e.io.inputs.len() == 1u64
+    assert cs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.LocalInvocationIndex)
+
+    // Raw fragment inputs without a varying struct.
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.stage == shader_ir.Stage.Fragment
+    assert fs_e.io.varyings == .None
+    assert fs_e.io.inputs.len() == 2u64
+    assert fs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.Position)
+    assert fs_e.io.inputs[0u64].source == shader_ir.IoSource.Param(0u32)
+    assert fs_e.io.inputs[1u64].location == .Some(0u32)
+    assert fs_e.io.outputs.len() == 1u64
+
+    assert m.globals.len() == 1u64
+    assert m.globals[0u64].name == "buf"
+    assert m.globals[0u64].space == shader_ir.Space.Storage
+    assert m.globals[0u64].access == shader_ir.Access.ReadWrite
+    assert m.globals[0u64].binding == .Some(shader_ir.Binding { group: 0u32, binding: 0u32 })
+
+    // typezoo resolved every GPU-legal type.
+    let zoo_fi = match t_func_idx(m, "typezoo") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let zoo = m.funcs[zoo_fi]
+    assert zoo.params.len() == 13u64
+    assert zoo.params[0u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Mat { cols: 2u8, rows: 2u8, lane: shader_ir.Scalar.F32 }) }
+    assert zoo.params[1u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.D2, arrayed: false, depth: false, sampled: true }) }
+    assert zoo.params[2u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.D2, arrayed: true, depth: false, sampled: true }) }
+    assert zoo.params[3u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Sampler { comparison: false }) }
+    assert zoo.params[4u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Atomic(shader_ir.Scalar.U32)) }
+    assert zoo.params[5u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Atomic(shader_ir.Scalar.I32)) }
+    assert zoo.params[6u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }
+    assert zoo.params[7u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+    assert zoo.params[8u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.U32, width: 4u8 }) }
+    // u64 maps to the canonical 32-bit GPU scalar.
+    assert zoo.params[11u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.U32)) }
+    assert zoo.params[12u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.Bool)) }
+    // both [T; 4] and [T] resolved
+    match m.types[zoo.params[9u64].ty.index.to_u64()].kind {
+        .Array { elem: _, len } => assert len == .Some(4u32)
+        _ => assert false
+    }
+    match m.types[zoo.params[10u64].ty.index.to_u64()].kind {
+        .Array { elem: _, len } => assert len == .None
+        _ => assert false
+    }
+
+    // Matrix constructor
+    let matrix_constructs = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Construct { kind, args } => match kind {
+                .Matrix => {
+                    assert args.len() == 4u64
+                    matrix_constructs += 1u64
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert matrix_constructs == 1u64
+
+    // Statement inventory in cs: While with nested If/Continue/Break, inclusive For, assignments.
+    let cs_fi = match t_func_idx(m, "cs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let cs_fn = m.funcs[cs_fi]
+    let while_count = 0u64
+    let for_count = 0u64
+    let cont_count = 0u64
+    let break_count = 0u64
+    let for_is_le = false
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .While { cond: _, body: _ } => while_count += 1u64
+                .For { init: _, cond, update: _, body: _ } => {
+                    for_count += 1u64
+                    match cond {
+                        .Some(ce) => match m.exprs[ce.index.to_u64()].kind {
+                            .Binary { op, lhs: _, rhs: _ } => {
+                                if op == shader_ir.BinOp.Le { for_is_le = true }
+                            }
+                            _ => {}
+                        },
+                        .None => {}
+                    }
+                }
+                .Continue => cont_count += 1u64
+                .Break => break_count += 1u64
+                _ => {}
+            }
+        }
+    }
+    assert while_count == 1u64
+    assert for_count == 1u64
+    assert cont_count == 1u64
+    assert break_count == 1u64
+    assert for_is_le
+    // else-if chain: outer If has else, inner If has else.
+    let cs_body = m.blocks[cs_fn.body.index.to_u64()]
+    let while_body_else = 0u64
+    for si in 0..cs_body.stmts.len() {
+        match m.stmts[cs_body.stmts[si].index.to_u64()].kind {
+            .While { cond: _, body } => {
+                let wb = m.blocks[body.index.to_u64()]
+                for wi in 0..wb.stmts.len() {
+                    match m.stmts[wb.stmts[wi].index.to_u64()].kind {
+                        .If { cond: _, then_: _, else_: eb } => {
+                            if eb.is_some() {
+                                while_body_else += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert while_body_else == 1u64
+
+    // Every atomic intrinsic appears the expected number of times.
+    let n = Vec.filled<u32>(64u64, 0u32)
+    let cas_u32 = false
+    let load_u32 = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args: _ } => {
+                let slot = t_intrinsic_slot(which)
+                n[slot] += 1u32
+                if which == shader_ir.Intrinsic.AtomicCas {
+                    match m.types[m.exprs[ei].ty.index.to_u64()].kind {
+                        .Scalar(shader_ir.Scalar.U32) => cas_u32 = true
+                        _ => {}
+                    }
+                }
+                if which == shader_ir.Intrinsic.AtomicLoad {
+                    match m.types[m.exprs[ei].ty.index.to_u64()].kind {
+                        .Scalar(shader_ir.Scalar.U32) => load_u32 = true
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicLoad)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicStore)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicAdd)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicSub)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicMin)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicMax)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicAnd)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicOr)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicXor)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicExchange)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.AtomicCas)] == 2u32
+    assert cas_u32
+    assert load_u32
+}
+
+// ── Door helper synthesis, cyclic constants, misc attribute errors ───────────
+
+const T_SCREEN: str = """
+namespace zoo.screen
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub world: simd<f32, 3>
+}
+
+/// @vertex
+pub fn vs(door: gpu.Door, @gpu.builtin(vertex_index) i: u32) -> Varying {
+    let p = gpu.v3(i.to_f32(), 0.0, 1.0)
+    let at = gpu.door_on_screen(door, p)
+    Varying { position: gpu.door_place(door, at), world: p }
+}
+"""
+
+test "gpu.door_on_screen and door_place synthesize helper functions with the right signatures" {
+    let res = parse_and_lower(t_one("screen.shader.blood", T_SCREEN))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let dp_i = match t_func_idx(m, "door_place") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let dos_i = match t_func_idx(m, "door_on_screen") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let dp = m.funcs[dp_i]
+    let dos = m.funcs[dos_i]
+    assert dp.params.len() == 2u64
+    assert dos.params.len() == 2u64
+    assert dp.result == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+    assert dos.result == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 2u8 }) }
+    // Each helper ends in a Return and both are reachable from vs via Call exprs.
+    let calls_place = 0u64
+    let calls_screen = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Call { func, args } => {
+                assert args.len() == 2u64
+                if func.index.to_u64() == dp_i { calls_place += 1u64 }
+                if func.index.to_u64() == dos_i { calls_screen += 1u64 }
+            }
+            _ => {}
+        }
+    }
+    assert calls_place == 1u64
+    assert calls_screen == 1u64
+    // door_place returns Construct(Vector) of 4 components; door_on_screen returns Binary Add.
+    let dp_body = m.blocks[dp.body.index.to_u64()]
+    let dp_rets = 0u64
+    for si in 0..dp_body.stmts.len() {
+        match m.stmts[dp_body.stmts[si].index.to_u64()].kind {
+            .Return { value } => match value {
+                .Some(v) => {
+                    dp_rets += 1u64
+                    match m.exprs[v.index.to_u64()].kind {
+                        .Construct { kind, args } => {
+                            assert args.len() == 4u64
+                            match kind {
+                                .Vector => {}
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                .None => assert false,
+            },
+            _ => {}
+        }
+    }
+    assert dp_rets == 1u64
+    let dos_body = m.blocks[dos.body.index.to_u64()]
+    let dos_rets = 0u64
+    for si in 0..dos_body.stmts.len() {
+        match m.stmts[dos_body.stmts[si].index.to_u64()].kind {
+            .Return { value } => match value {
+                .Some(v) => {
+                    dos_rets += 1u64
+                    match m.exprs[v.index.to_u64()].kind {
+                        .Binary { op, lhs: _, rhs: _ } => assert op == shader_ir.BinOp.Add
+                        _ => assert false
+                    }
+                }
+                .None => assert false,
+            },
+            _ => {}
+        }
+    }
+    assert dos_rets == 1u64
+    // Varying.world is a 3-lane float vector.
+    let varying_i = match t_struct_idx(m, "Varying") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[varying_i].fields[1u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }
+}
+
+const T_ERR_CYCLE: str = """
+namespace bad
+const A: f32 = B + 1.0
+const B: f32 = A + 1.0
+"""
+
+test "error: cyclic constants are diagnosed without looping" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_CYCLE))
+    let diags = res.1
+    assert diags.len() >= 1u64
+    assert t_has_diag_containing(diags, "cyclic constant definition")
+}
+
+const T_ERR_MISC2: str = """
+namespace bad
+pub fn f(s: str) -> f32 {
+    0.0
+}
+@bogus
+pub fn g() -> f32 {
+    1.0
+}
+"""
+
+test "error: banned str parameter and unknown function attribute" {
+    let res = parse_and_lower(t_one("bad.shader.blood", T_ERR_MISC2))
+    let diags = res.1
+    assert diags.len() == 2u64
+    assert t_has_diag_containing(diags, "heap type `str`")
+    assert t_has_diag_containing(diags, "unknown function attribute `@bogus`")
+}
+
+// ── Early returns, block expressions, array literals, struct forward refs ────
+
+const T_FLOW2: str = """
+namespace zoo.flow2
+
+@repr(C, nopad)
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+pub struct Outer {
+    pub inner: Inner
+    pub flag: bool
+}
+
+pub struct Inner {
+    pub x: f32
+}
+
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    let a: [f32; 2] = [1.0, 2.0]
+    let b = [a[0u32], a[1u32], 3.0, 4.0]
+    let o = Outer { inner: Inner { x: b[2u32] }, flag: true }
+    let k: f32 = pick(i)
+    let m = pick_let(i)
+    let q = { let t = k + m; t * 2.0 + o.inner.x }
+    let sw = if q > 1.0 { 1.0 } else if q > 0.5 { 0.5 } else { 0.0 }
+    Varying { position: gpu.v4(b[0u32] + sw, b[1u32], b[2u32], b[3u32]), uv: gpu.v2(sw, k) }
+}
+
+fn pick(x: u32) -> f32 {
+    if x == 0u32 {
+        return 1.0
+    } else if x == 1u32 {
+        return 0.5
+    } else {
+        return 0.25
+    }
+}
+
+fn pick_let(x: u32) -> f32 {
+    let v = if x == 0u32 { return 2.0 } else { 3.0 }
+    v
+}
+
+fn pick_match(x: u32) -> f32 {
+    match x {
+        0 => return 1.0,
+        1 | 2 => return 2.0,
+        _ => return 3.0,
+    }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: gpu.v4(v.uv.x, v.uv.y, pick_match(0u32), 1.0), cut: false }
+}
+"""
+
+test "early returns, block expressions, array literals and forward struct references" {
+    let res = parse_and_lower(t_one("flow2.shader.blood", T_FLOW2))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Forward-referenced struct `Inner` used by `Outer`; natural layout.
+    let outer_i = match t_struct_idx(m, "Outer") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let outer = m.structs[outer_i]
+    assert outer.fields.len() == 2u64
+    assert outer.fields[0u64].offset == 0u32
+    assert outer.fields[0u64].size == 4u32
+    assert outer.fields[1u64].offset == 4u32
+    assert outer.fields[1u64].size == 4u32
+    let inner_i = match t_struct_idx(m, "Inner") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert outer.fields[0u64].ty == shader_ir.TypeId { index: t_struct_type_index(m, "Inner") }
+    assert m.structs[inner_i].fields[0u64].offset == 0u32
+
+    // `@repr(C, nopad) @derive(Copy)` header parsed; Varying still inferred from entry use.
+    let varying_i = match t_struct_idx(m, "Varying") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[varying_i].flags.varying
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.io.inputs.len() == 2u64
+    assert fs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.Position)
+
+    // VS body has two array constructs: `[1.0, 2.0]` and the four-element literal.
+    let vs_fi = match t_func_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let arr_constrs = 0u64
+    let saw_len2 = false
+    let saw_len4 = false
+    let block_temp_vars = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Construct { kind, args } => match kind {
+                .Array => {
+                    arr_constrs += 1u64
+                    if args.len() == 2u64 { saw_len2 = true }
+                    if args.len() == 4u64 { saw_len4 = true }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert arr_constrs == 2u64
+    assert saw_len2
+    assert saw_len4
+    for li in 0..m.funcs[vs_fi].locals.len() {
+        if m.funcs[vs_fi].locals[li].name.starts_with("__block") {
+            block_temp_vars += 1u64
+        }
+    }
+    assert block_temp_vars == 1u64
+
+    // `pick` is lowered as an If statement with an else chain; its branches return.
+    let pick_fi = match t_func_idx(m, "pick") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let pick_fn = m.funcs[pick_fi]
+    let pick_body = m.blocks[pick_fn.body.index.to_u64()]
+    let top_if = false
+    for si in 0..pick_body.stmts.len() {
+        match m.stmts[pick_body.stmts[si].index.to_u64()].kind {
+            .If { cond: _, then_: _, else_: eb } => {
+                if eb.is_some() {
+                    top_if = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert top_if
+    let pick_returns = 0u64
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .Return { value } => match value {
+                    .Some(_) => pick_returns += 1u64,
+                    .None => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    assert pick_returns >= 3u64
+
+    // `pick_let`: if-expression branch that returns early + else branch assigning 3.0.
+    assert t_func_idx(m, "pick_let").is_some()
+    // `pick_match`: Switch whose arms all return; no spurious diagnostics.
+    let pm_fi = match t_func_idx(m, "pick_match") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let pm_body = m.blocks[m.funcs[pm_fi].body.index.to_u64()]
+    let pm_switch = false
+    for si in 0..pm_body.stmts.len() {
+        match m.stmts[pm_body.stmts[si].index.to_u64()].kind {
+            .Switch { scrutinee: _, cases } => {
+                assert cases.len() == 3u64
+                pm_switch = true
+            }
+            _ => {}
+        }
+    }
+    assert pm_switch
+}
+
+// ── Remaining gpu.* intrinsics, with_w, pack/unpack, raw fragment result ─────
+
+const T_GPU2: str = """
+namespace zoo.gpu2
+
+pub struct Ubo {
+    pub count: u32
+}
+
+/// @fragment
+pub fn fs(@gpu.binding(0) tex: gpu.Tex2D, @gpu.binding(1) samp: gpu.Sampler, @gpu.group(0) @gpu.binding(2) u: Ubo, @gpu.builtin(position) pos: simd<f32, 4>, @gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    let a = gpu.xy(pos)
+    let b = gpu.zw(pos)
+    let smooth = gpu.smoothstep_safe(0.0, 1.0, uv.x)
+    let d2 = gpu.dot2(a, b)
+    let d4 = gpu.dot4(pos, gpu.v4s(1.0))
+    let l2 = gpu.len2(uv)
+    let fw = gpu.fwidth(uv.x) + gpu.fwidth3(uv).x + gpu.dpdx(uv.y) + gpu.dpdy(uv.x)
+    let packed = gpu.pack2x16snorm(uv)
+    let unpacked = gpu.unpack2x16snorm(packed)
+    let dims = tex.tex_dims()
+    let s = gpu.sample(tex, samp, uv) * 0.0
+    gpu.with_w(gpu.v3(a.x, a.y, smooth), d2 + d4 + l2 + fw + unpacked.x + dims.x.to_f32() + u.count.to_f32()) + s
+}
+"""
+
+test "remaining gpu intrinsics: smoothstep_safe, dot2/dot4, len2, fwidth3, dpdx/dpdy, pack, with_w, raw vec4 result" {
+    let res = parse_and_lower(t_one("gpu2.shader.blood", T_GPU2))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Entry with a plain vector result (no FragOut struct): one output at location 0 from Result.
+    let e = m.entries[0u64]
+    assert e.stage == shader_ir.Stage.Fragment
+    assert e.io.varyings == .None
+    assert e.io.inputs.len() == 2u64
+    assert e.io.outputs.len() == 1u64
+    assert e.io.outputs[0u64].location == .Some(0u32)
+    assert e.io.outputs[0u64].source == shader_ir.IoSource.Result
+    assert e.io.outputs[0u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+
+    // Uniform struct Ubo uses std140 layout; handles are at bindings 0 and 1, Ubo at 2.
+    let ubo_i = match t_struct_idx(m, "Ubo") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[ubo_i].rule == shader_ir.LayoutRule.Std140
+    assert m.globals.len() == 3u64
+    let seen_tex = false
+    let seen_samp = false
+    let seen_ubo = false
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        if g.name == "tex" {
+            assert g.space == shader_ir.Space.Handle
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 0u32 })
+            seen_tex = true
+        } else if g.name == "samp" {
+            assert g.space == shader_ir.Space.Handle
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 1u32 })
+            seen_samp = true
+        } else if g.name == "u" {
+            assert g.space == shader_ir.Space.Uniform
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 2u32 })
+            assert g.ty == shader_ir.TypeId { index: t_struct_type_index(m, "Ubo") }
+            seen_ubo = true
+        }
+    }
+    assert seen_tex
+    assert seen_samp
+    assert seen_ubo
+
+    let n = Vec.filled<u32>(64u64, 0u32)
+    let with_w_constr = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args } => {
+                let slot = t_intrinsic_slot(which)
+                n[slot] += 1u32
+                if which == shader_ir.Intrinsic.TextureDimensions {
+                    assert args.len() == 1u64
+                    assert m.exprs[ei].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.U32, width: 2u8 }) }
+                }
+            }
+            .Construct { kind, args } => match kind {
+                .Vector => {
+                    // with_w builds a vec4 from 4 component args.
+                    if args.len() == 4u64 && m.exprs[ei].ty == (shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }) {
+                        let a0 = m.exprs[args[0u64].index.to_u64()].kind
+                        match a0 {
+                            .Swizzle { base: _, parts: _ } => with_w_constr = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Smoothstep)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Dot)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Length)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Fwidth)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Dpdx)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Dpdy)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Pack2x16snorm)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Unpack2x16snorm)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureDimensions)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureSample)] == 1u32
+    assert with_w_constr
+}
+
+// ── Alignment with the real pkg/gpu_dsl prelude signatures ───────────────────
+
+const T_DSL: str = """
+namespace zoo.dsl
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+}
+
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    let p = gpu.v3(1.0, 2.0, 3.0)
+    let q = p.clamp(0.0, 1.0).mix(p, 0.5).min(gpu.v3s(0.0)).max(gpu.v3s(1.0)).abs().reflect(gpu.v3s(0.0)).normalize()
+    let w = q.to4(0.5) + gpu.with_w(gpu.v4s(1.0), 0.25)
+    let d = q.distance(p) + q.to2().x * gpu.yx(gpu.v4s(1.0)).y + gpu.floor2(gpu.v2s(0.5)).y + gpu.fract(0.25) + gpu.fract2(gpu.v2s(0.5)).x
+    let e = gpu.min2(gpu.v2s(0.0), gpu.v2s(1.0)).x + gpu.max2(gpu.v2s(0.0), gpu.v2s(1.0)).y + gpu.min4(gpu.v4s(0.0), gpu.v4s(1.0)).x + gpu.max4(gpu.v4s(0.0), gpu.v4s(1.0)).y + gpu.mix2(gpu.v2s(0.0), gpu.v2s(1.0), 0.5).x + gpu.mix4(gpu.v4s(0.0), gpu.v4s(1.0), 0.5).x
+    let m = gpu.Mat2.cols(0.0, 1.0, -1.0, 0.0)
+    let m2 = gpu.Mat2.new(gpu.v2(1.0, 0.0), gpu.v2(0.0, 1.0))
+    let r = m.mul_vec2(gpu.v2(1.0, 2.0))
+    let n = m.mul(m2)
+    let r2 = gpu.mul_vec2(n, r)
+    Varying { position: gpu.v4(w.x + d + e + r.x + r2.y, w.y, r2.x, 1.0), uv: gpu.xy(w) }
+}
+
+/// @fragment
+pub fn fs(tex: gpu.Tex2D, arr: gpu.Tex2DArray, samp: gpu.Sampler, v: Varying) -> simd<f32, 4> {
+    let dims = gpu.tex_dims(tex)
+    let adims = gpu.tex_dims_array(arr)
+    let a = gpu.sample_layer(arr, samp, v.uv, 1i32)
+    let b = gpu.sample_level_layer(arr, samp, v.uv, 0i32, 0.0)
+    let c = gpu.sample_bias_layer(arr, samp, v.uv, 1i32, 0.5)
+    let d = gpu.sample_grad_layer(arr, samp, v.uv, 0i32, gpu.v2s(0.01), gpu.v2s(0.0))
+    let e = gpu.sample_array(arr, samp, v.uv, 2i32)
+    let u = gpu.sample_bias(tex, samp, v.uv, 0.25)
+    a + b + c + d + e + u * (dims[0u32].to_f32() + adims[1u32].to_f32() + gpu.dpdx_f32(v.uv.x) + gpu.fwidth2(v.uv).x) * 0.0
+}
+"""
+
+test "real gpu_dsl prelude signatures: scalar clamp/with_w/yx/floor2/fract, Mat2, layer sampling, tex_dims indexing" {
+    let res = parse_and_lower(t_one("dsl.shader.blood", T_DSL))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+
+    // Three handle globals auto-bound in parameter order.
+    assert m.globals.len() == 3u64
+    let tex_ok = false
+    let arr_ok = false
+    let samp_ok = false
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        assert g.space == shader_ir.Space.Handle
+        if g.name == "tex" {
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 0u32 })
+            match m.types[g.ty.index.to_u64()].kind {
+                .Texture { dim: _, arrayed, depth, sampled: _ } => {
+                    assert !arrayed
+                    assert !depth
+                    tex_ok = true
+                }
+                _ => {}
+            }
+        } else if g.name == "arr" {
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 1u32 })
+            match m.types[g.ty.index.to_u64()].kind {
+                .Texture { dim: _, arrayed, depth, sampled: _ } => {
+                    assert arrayed
+                    assert !depth
+                    arr_ok = true
+                }
+                _ => {}
+            }
+        } else if g.name == "samp" {
+            assert g.binding == .Some(shader_ir.Binding { group: 0u32, binding: 2u32 })
+            samp_ok = true
+        }
+    }
+    assert tex_ok
+    assert arr_ok
+    assert samp_ok
+
+    let n = Vec.filled<u32>(64u64, 0u32)
+    let mat_constrs = 0u64
+    let mat_mul_vec2 = 0u64
+    let mat_mul_mat = 0u64
+    let vec_mul_mat = 0u64
+    let clamp_splatted = false
+    let clamp_vec_arg_kinds_ok = false
+    let layer_sample_args = 0u64
+    let dims_index_vec2 = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args } => {
+                let slot = t_intrinsic_slot(which)
+                n[slot] += 1u32
+                if which == shader_ir.Intrinsic.Clamp {
+                    // gpu.Vec3.clamp takes scalar lo/hi: both are splatted to vec3 constructs.
+                    if args.len() == 3u64 {
+                        match m.exprs[args[1u64].index.to_u64()].kind {
+                            .Construct { kind: ck, args: ca } => {
+                                let is_vec = false
+                                match ck { .Vector => is_vec = true, _ => {} }
+                                if is_vec && ca.len() == 3u64 && m.exprs[args[1u64].index.to_u64()].ty == m.exprs[args[0u64].index.to_u64()].ty {
+                                    clamp_splatted = true
+                                    match m.exprs[args[2u64].index.to_u64()].kind {
+                                        .Construct { kind: ck2, args: cb } => {
+                                            let is_vec2 = false
+                                            match ck2 { .Vector => is_vec2 = true, _ => {} }
+                                            if is_vec2 && cb.len() == 3u64 {
+                                                clamp_vec_arg_kinds_ok = true
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if which == shader_ir.Intrinsic.TextureSample && args.len() == 4u64 {
+                    layer_sample_args += 1u64
+                }
+            }
+            .Construct { kind, args: _ } => match kind {
+                .Matrix => mat_constrs += 1u64,
+                _ => {}
+            },
+            .Binary { op, lhs, rhs: _ } => {
+                if op == shader_ir.BinOp.Mul {
+                    let lt = m.exprs[lhs.index.to_u64()].ty
+                    let rt2 = m.exprs[ei].ty
+                    let lk = m.types[lt.index.to_u64()].kind
+                    let rk2 = m.types[rt2.index.to_u64()].kind
+                    let l_is_mat = false
+                    let r_is_mat = false
+                    let l_is_vec = false
+                    match lk {
+                        .Mat { cols: _, rows: _, lane: _ } => l_is_mat = true,
+                        .Vec { lane: _, width: _ } => l_is_vec = true,
+                        _ => {}
+                    }
+                    match rk2 {
+                        .Mat { cols: _, rows: _, lane: _ } => r_is_mat = true,
+                        _ => {}
+                    }
+                    if l_is_mat && rk2 == (shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 2u8 }) {
+                        mat_mul_vec2 += 1u64
+                    }
+                    if l_is_mat && r_is_mat {
+                        mat_mul_mat += 1u64
+                    }
+                    if l_is_vec && r_is_mat {
+                        vec_mul_mat += 1u64
+                    }
+                }
+            }
+            .Index { base, index: _ } => {
+                let bt = m.exprs[base.index.to_u64()].ty
+                match m.types[bt.index.to_u64()].kind {
+                    .Vec { lane, width } => {
+                        if width == 2u8 && lane == shader_ir.Scalar.U32 {
+                            dims_index_vec2 = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Clamp)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Mix)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Min)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Max)] == 3u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Abs)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Reflect)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Normalize)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Distance)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Floor)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Fract)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Fwidth)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Dpdx)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureSample)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureSampleLevel)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureSampleBias)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureSampleGrad)] == 1u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.TextureDimensions)] == 2u32
+    assert clamp_splatted
+    assert clamp_vec_arg_kinds_ok
+    assert layer_sample_args == 2u64
+    assert dims_index_vec2
+    assert mat_constrs == 2u64
+    assert mat_mul_vec2 == 2u64
+    assert mat_mul_mat == 1u64
+    assert vec_mul_mat == 0u64
+    // The fragment entry returns a raw vec4 and takes Varying as its only varying struct.
+    let fs_e = m.entries[match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }]
+    assert fs_e.io.inputs.len() == 2u64
+    assert fs_e.io.outputs.len() == 1u64
+    assert fs_e.io.outputs[0u64].source == shader_ir.IoSource.Result
+}
+
+// ── `gpu.discard()` statement and builtin gpu.Door literal ───────────────────
+
+const T_DISCARD: str = """
+namespace zoo.discard
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub at: simd<f32, 2>
+}
+
+/// @fragment
+pub fn fs(@gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    if uv.x < 0.0 {
+        gpu.discard()
+    }
+    gpu.v4(uv.x, uv.y, 0.0, 1.0)
+}
+
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    let d = gpu.Door { view: gpu.v2(1280.0, 720.0), scale: 1.0, time: 0.0, origin: gpu.v2(640.0, 360.0), zoom: 1.0, opacity: 1.0, box_rect: gpu.v4s(0.0), clip: gpu.v4(0.0, 0.0, -1.0, 0.0), radii: gpu.v4s(0.0), turn: gpu.v4(1.0, 0.0, 0.0, 0.0), orbit: gpu.v4(1.0, 0.0, 0.0, 0.0) }
+    let at = gpu.door_on_screen(d, gpu.v3(i.to_f32(), 0.0, 0.0))
+    Varying { position: gpu.door_place(d, at), at }
+}
+"""
+
+test "gpu.discard() statement lowers to Discard and gpu.Door struct literals construct Door" {
+    let res = parse_and_lower(t_one("discard.shader.blood", T_DISCARD))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let discards = 0u64
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        for si in 0..b.stmts.len() {
+            match m.stmts[b.stmts[si].index.to_u64()].kind {
+                .Discard => discards += 1u64
+                _ => {}
+            }
+        }
+    }
+    assert discards == 1u64
+    // The Door literal is a Construct(Struct(Door)) with 11 field arguments.
+    let door_i = match t_struct_idx(m, "Door") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let door_constrs = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Construct { kind, args } => match kind {
+                .Struct(sid) => {
+                    if sid.index.to_u64() == door_i {
+                        assert args.len() == 11u64
+                        door_constrs += 1u64
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert door_constrs == 1u64
+    assert t_func_idx(m, "door_on_screen").is_some()
+    assert t_func_idx(m, "door_place").is_some()
+    assert t_func_idx(m, "door_cover").is_none()
+    // door_on_screen is a plain callable helper (not an entry point).
+    let ecount = m.entries.len()
+    assert ecount == 2u64
+}
+
+// ── Wave 2 §5.5: Module.sources, exact doc pragmas, `..base`, fract, x2/y2, conversions ──
+
+const T_SRC_GOOD: str = """
+namespace zoo.srcgood
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+}
+/// @vertex
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    Varying { position: gpu.v4(i.to_f32(), 0.0, 0.0, 1.0) }
+}
+"""
+
+const T_SRC_BADTYPE: str = """
+namespace zoo.srcbad
+pub fn broken(x: NoSuchType) -> f32 {
+    1.0
+}
+"""
+
+test "Module.sources fills file names in order even when files have diagnostics" {
+    let files = Vec.new<SourceFile>()
+    files.push(SourceFile { name: "good.shader.blood".clone(), text: T_SRC_GOOD.clone() })
+    files.push(SourceFile { name: "badtype.shader.blood".clone(), text: T_SRC_BADTYPE.clone() })
+    files.push(SourceFile { name: "lexbad.shader.blood".clone(), text: "pub fn oops() -> f32 { \"unterminated\n".clone() })
+    let sm = SourceMap.new(files.clone())
+    let res = parse_and_lower(files.clone())
+    let m = res.0
+    let diags = res.1
+    assert diags.len() >= 2u64
+    assert m.sources.len() == 3u64
+    assert m.sources[0u64] == "good.shader.blood"
+    assert m.sources[1u64] == "badtype.shader.blood"
+    assert m.sources[2u64] == "lexbad.shader.blood"
+    // `Span.file` indexes `sources` directly, and rendering uses the right file for file 1.
+    let bad_span = shader_ir.Span { file: 1u32, start: 40u32, end: 44u32 }
+    let loc = sm.location(bad_span)
+    assert loc.0 == m.sources[1u64]
+    assert loc.0 == "badtype.shader.blood"
+    // The good file still lowered its vertex entry.
+    assert t_entry_idx(m, "vs").is_some()
+}
+
+const T_PRAGMAS: str = """
+namespace zoo.pragmas
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+}
+
+/// @fragmentation is prose, not a stage pragma
+pub fn not_fs(uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(uv.x, uv.y, 0.0, 1.0)
+}
+
+/// @vertexation also must not trigger anything
+pub fn not_vs(i: u32) -> f32 {
+    i.to_f32()
+}
+
+/// @vertex(extra words after the token are fine)
+pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+    Varying { position: gpu.v4(i.to_f32(), 0.0, 0.0, 1.0) }
+}
+
+/// @fragment
+pub fn fs(@gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(uv.x, uv.y, 0.0, 1.0)
+}
+
+/// @compute @gpu.workgroup_sizeX(9, 9, 9) @gpu.workgroup_size(4, 2, 1)
+pub fn cs(@gpu.builtin(local_invocation_index) li: u32) {
+    let _x = li
+}
+"""
+
+test "doc pragmas match exact tokens: @fragmentation/@vertexation do not trigger, paren tokens do" {
+    let res = parse_and_lower(t_one("pragmas.shader.blood", T_PRAGMAS))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    assert t_entry_idx(m, "not_fs").is_none()
+    assert t_entry_idx(m, "not_vs").is_none()
+    assert t_func_idx(m, "not_fs").is_some()
+    let vs_i = match t_entry_idx(m, "vs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.entries[vs_i].stage == shader_ir.Stage.Vertex
+    let fs_i = match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.entries[fs_i].stage == shader_ir.Stage.Fragment
+    let cs_i = match t_entry_idx(m, "cs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.entries[cs_i].stage == shader_ir.Stage.Compute
+    // The exact-token `@gpu.workgroup_size` (4, 2, 1) wins; `@gpu.workgroup_sizeX(9,9,9)` is prose.
+    assert m.entries[cs_i].workgroup == .Some([4u32, 2u32, 1u32])
+    assert m.entries.len() == 3u64
+}
+
+const T_DOTDOT: str = """
+namespace zoo.dotdot
+pub struct Pnt {
+    pub x: f32
+    pub y: f32
+}
+fn mk(base: Pnt) -> Pnt {
+    Pnt { x: 1.0, ..base }
+}
+/// @fragment
+pub fn fs(b: Pnt) -> simd<f32, 4> {
+    let p = mk(b)
+    gpu.v4(p.x, p.y, 0.0, 1.0)
+}
+"""
+
+test "error: `..base` struct update is a loud spanned diagnostic, never silent" {
+    let files = t_one("dotdot.shader.blood", T_DOTDOT)
+    let sm = SourceMap.new(files.clone())
+    let res = parse_and_lower(files)
+    let diags = res.1
+    assert t_has_diag_containing(diags, "struct update syntax `..base`")
+    assert t_has_diag_containing(diags, "not supported in GPU shaders")
+    // The diagnostic is an error spanned inside the single source file.
+    let found = false
+    for i in 0..diags.len() {
+        if diags[i].message.contains("`..base`") {
+            found = true
+            assert diags[i].severity == shader_ir.Severity.Error
+            assert diags[i].span.file == 0u32
+            assert diags[i].span.start > 0u32
+            assert diags[i].span.end > diags[i].span.start
+            let rendered = render_diagnostic(sm, diags[i].clone())
+            assert rendered.contains("..base")
+        }
+    }
+    assert found
+}
+
+const T_FRACT_ERR: str = """
+namespace zoo.fracterr
+fn f(x: f32) -> f32 {
+    std.f32.fract(x)
+}
+/// @fragment
+pub fn fs(@gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(f(uv.x), uv.y, 0.0, 1.0)
+}
+fn g(x: f32) -> f32 {
+    gpu.fract(x)
+}
+"""
+
+test "error: std.f32.fract is rejected pointing at gpu.fract (trunc vs floor divergence)" {
+    let res = parse_and_lower(t_one("fract.shader.blood", T_FRACT_ERR))
+    let diags = res.1
+    assert t_has_diag_containing(diags, "std.f32.fract")
+    assert t_has_diag_containing(diags, "gpu.fract(x)")
+    assert t_has_diag_containing(diags, "truncation-based")
+    assert t_has_diag_containing(diags, "floor-based")
+    let ferrs = 0u64
+    for i in 0..diags.len() {
+        if diags[i].message.contains("std.f32.fract") {
+            ferrs += 1u64
+            assert diags[i].severity == shader_ir.Severity.Error
+        }
+    }
+    assert ferrs == 1u64
+}
+
+const T_X2Y2: str = """
+namespace zoo.x2y2
+fn swz(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = gpu.x2(v)
+    let b = gpu.y2(v)
+    gpu.v4(a.x, b.x, a.y, b.y)
+}
+/// @fragment
+pub fn fs(@gpu.location(0) c: simd<f32, 4>) -> simd<f32, 4> {
+    swz(c)
+}
+"""
+
+test "gpu.x2 lowers to .xy [0,1] and gpu.y2 to .zw [2,3] (matching dsl/gpu.blood)" {
+    let res = parse_and_lower(t_one("x2y2.shader.blood", T_X2Y2))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let saw01 = false
+    let saw23 = false
+    let saw00 = false
+    let saw11 = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Swizzle { base: _, parts } => {
+                if parts.len() == 2u64 && parts[0u64] == 0u8 && parts[1u64] == 1u8 {
+                    saw01 = true
+                    // Result of an `.xy` swizzle is a 2-vector.
+                    assert m.types[m.exprs[ei].ty.index.to_u64()].kind == shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 2u8 }
+                }
+                if parts.len() == 2u64 && parts[0u64] == 2u8 && parts[1u64] == 3u8 {
+                    saw23 = true
+                    assert m.types[m.exprs[ei].ty.index.to_u64()].kind == shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 2u8 }
+                }
+                if parts.len() == 2u64 && parts[0u64] == 0u8 && parts[1u64] == 0u8 {
+                    saw00 = true
+                }
+                if parts.len() == 2u64 && parts[0u64] == 1u8 && parts[1u64] == 1u8 {
+                    saw11 = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw01
+    assert saw23
+    assert !saw00
+    assert !saw11
+}
+
+test "whole-vector .to_f32()/.to_u32()/.to_i32() preserve width (no scalar collapse), consts fold per-lane" {
+    let src = """
+namespace zoo.convert2
+pub const CV: simd<f32, 2> = gpu.v2(1.5, 2.5)
+pub const CI: simd<i32, 2> = CV.to_i32()
+pub const CU: simd<u32, 2> = CV.to_u32()
+fn conv(u4: simd<u32, 4>, i2: simd<i32, 2>, f4: simd<f32, 4>, s: u32) -> simd<f32, 4> {
+    let a = u4.to_f32()
+    let b = f4.to_i32()
+    let c = f4.to_u32()
+    let d = i2.to_f32()
+    let e = s.to_f32()
+    gpu.v4(a.x + e + b.y.to_f32() + c.z.to_f32(), d.y, a.w, 1.0)
+}
+/// @fragment
+pub fn fs(u4: simd<u32, 4>, @gpu.location(0) c: simd<f32, 4>) -> simd<f32, 4> {
+    conv(u4, c.xy.to_i32(), c, 3u32)
+}
+"""
+    let res = parse_and_lower(t_one("convert.shader.blood", src))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    // Every Convert whose source is a vector targets a same-width vector; scalars stay scalar.
+    let saw_u4_f4 = false
+    let saw_f4_i4 = false
+    let saw_f4_u4 = false
+    let saw_i2_f2 = false
+    let saw_scalar = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Convert { value: _, from, kind: _ } => {
+                let fk = m.types[from.index.to_u64()].kind
+                let tk = m.types[m.exprs[ei].ty.index.to_u64()].kind
+                match fk {
+                    .Vec { lane: fl, width: fw } => {
+                        match tk {
+                            .Vec { lane: tl, width: tw } => {
+                                assert tw == fw
+                                if fl == shader_ir.Scalar.U32 && tl == shader_ir.Scalar.F32 && fw == 4u8 {
+                                    saw_u4_f4 = true
+                                }
+                                if fl == shader_ir.Scalar.F32 && tl == shader_ir.Scalar.I32 && fw == 4u8 {
+                                    saw_f4_i4 = true
+                                }
+                                if fl == shader_ir.Scalar.F32 && tl == shader_ir.Scalar.U32 && fw == 4u8 {
+                                    saw_f4_u4 = true
+                                }
+                                if fl == shader_ir.Scalar.I32 && tl == shader_ir.Scalar.F32 && fw == 2u8 {
+                                    saw_i2_f2 = true
+                                }
+                            }
+                            _ => assert false
+                        }
+                    }
+                    .Scalar(_) => {
+                        match tk {
+                            .Scalar(_) => saw_scalar = true,
+                            _ => assert false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_u4_f4
+    assert saw_f4_i4
+    assert saw_f4_u4
+    assert saw_i2_f2
+    assert saw_scalar
+    // Const whole-vector conversions fold lane-wise.
+    let ci = match t_const_idx(m, "CI") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    match m.consts[ci].value.clone() {
+        .Vec(xs) => {
+            assert xs.len() == 2u64
+            assert t_const_i32(xs[0u64]) == 1i32
+            assert t_const_i32(xs[1u64]) == 2i32
+        }
+        _ => assert false
+    }
+    let cu = match t_const_idx(m, "CU") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    match m.consts[cu].value.clone() {
+        .Vec(xs) => {
+            assert xs.len() == 2u64
+            assert t_const_u32(xs[0u64]) == 1u32
+            assert t_const_u32(xs[1u64]) == 2u32
+        }
+        _ => assert false
+    }
+}
+
+// ── Wave 2 §5.5: @repr, handle-in-uniform rejection, nested rule propagation ───
+
+const T_REPR: str = """
+namespace zoo.reprcase
+
+@repr(C, nopad)
+pub struct PackedByRepr {
+    pub a: f32
+    pub b: simd<f32, 2>
+}
+
+@repr(C)
+pub struct NaturalByRepr {
+    pub a: f32
+    pub b: simd<f32, 2>
+}
+
+@repr(C, nopad)
+pub struct UboByRepr {
+    pub a: f32
+    pub b: simd<f32, 2>
+}
+
+fn sizes(p: PackedByRepr, n: NaturalByRepr) -> f32 {
+    p.a + p.b.x + n.a + n.b.y
+}
+
+pub struct Rec {
+    @gpu.location(0) @gpu.packed(snorm16) pub n: simd<f32, 2>
+    @gpu.location(1) @gpu.packed(snorm16) pub s: f32
+}
+
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+}
+
+/// @vertex
+pub fn vs(r: Rec, @gpu.builtin(vertex_index) i: u32) -> Varying {
+    Varying { position: gpu.v4(r.n.x + r.s + i.to_f32(), r.n.y, 0.0, 1.0) }
+}
+
+/// @fragment
+pub fn fs(u: UboByRepr, @gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(u.a + u.b.x * sizes(PackedByRepr { a: 1.0, b: uv }, NaturalByRepr { a: uv.y, b: uv }), uv.x, uv.y, 1.0)
+}
+"""
+
+test "@repr(C,nopad) flows to Packed rule (and wins for a uniform struct), @repr(C) to Natural, packed snorm16 fields flow" {
+    let res = parse_and_lower(t_one("repr.shader.blood", T_REPR))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let packed_i = match t_struct_idx(m, "PackedByRepr") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let packed = m.structs[packed_i]
+    assert packed.rule == shader_ir.LayoutRule.Packed
+    assert packed.fields[0u64].offset == 0u32
+    // nopad: the vec2 follows the f32 immediately at offset 4 (natural C layout would pad to 8).
+    assert packed.fields[1u64].offset == 4u32
+    assert packed.fields[1u64].size == 8u32
+    let nat_i = match t_struct_idx(m, "NaturalByRepr") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let natural = m.structs[nat_i]
+    assert natural.rule == shader_ir.LayoutRule.Natural
+    assert natural.fields[1u64].offset == 8u32
+    // A uniform struct carrying @repr(C, nopad) keeps the explicit Packed rule.
+    let ubo_i = match t_struct_idx(m, "UboByRepr") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[ubo_i].rule == shader_ir.LayoutRule.Packed
+    assert m.structs[ubo_i].fields[1u64].offset == 4u32
+    // `@gpu.packed(snorm16)` on F32 lanes (vector and scalar) is accepted and flows through.
+    let rec_i = match t_struct_idx(m, "Rec") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let rec = m.structs[rec_i]
+    assert rec.fields[0u64].packed == .Some(shader_ir.PackedKind.Snorm16)
+    assert rec.fields[0u64].offset == 0u32
+    assert rec.fields[0u64].size == 4u32
+    assert rec.fields[1u64].packed == .Some(shader_ir.PackedKind.Snorm16)
+    assert rec.fields[1u64].offset == 4u32
+    assert rec.fields[1u64].size == 2u32
+}
+
+const T_HANDLE_UNIFORM: str = """
+namespace zoo.baduniform
+pub struct BadUbo {
+    pub tex: gpu.Tex2D
+    pub count: u32
+}
+/// @fragment
+pub fn fs(u: BadUbo, @gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(u.count.to_f32(), uv.x, uv.y, 1.0)
+}
+"""
+
+const T_HANDLE_STORAGE: str = """
+namespace zoo.badstorage
+pub struct BadStore {
+    pub samp: gpu.Sampler
+    pub n: u32
+}
+/// @compute @gpu.workgroup_size(1, 1, 1)
+pub fn cs(@gpu.storage(read_write) @gpu.binding(0) buf: BadStore) {
+    let _n = buf.n
+}
+"""
+
+const T_HANDLE_NESTED: str = """
+namespace zoo.badnested
+pub struct InnerBad {
+    pub tex: gpu.Tex2D
+}
+pub struct OuterBad {
+    pub inner: InnerBad
+    pub n: u32
+}
+/// @fragment
+pub fn fs(u: OuterBad, @gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(u.n.to_f32(), uv.x, uv.y, 1.0)
+}
+"""
+
+test "error: texture/sampler/handle fields inside Uniform/Storage structs are loud spanned errors" {
+    let files1 = t_one("baduniform.shader.blood", T_HANDLE_UNIFORM)
+    let sm1 = SourceMap.new(files1.clone())
+    let res1 = parse_and_lower(files1)
+    let diags1 = res1.1
+    assert t_has_diag_containing(diags1, "not allowed inside a `Uniform` struct")
+    assert t_has_diag_containing(diags1, "texture/sampler/handle field `tex`")
+    assert t_has_diag_containing(diags1, "`BadUbo`")
+    let spanned1 = false
+    for i in 0..diags1.len() {
+        if diags1[i].message.contains("`Uniform`") {
+            spanned1 = true
+            assert diags1[i].severity == shader_ir.Severity.Error
+            assert render_diagnostic(sm1, diags1[i].clone()).contains("pub tex: gpu.Tex2D")
+        }
+    }
+    assert spanned1
+
+    let res2 = parse_and_lower(t_one("badstorage.shader.blood", T_HANDLE_STORAGE))
+    let diags2 = res2.1
+    assert t_has_diag_containing(diags2, "not allowed inside a `Storage` struct")
+    assert t_has_diag_containing(diags2, "texture/sampler/handle field `samp`")
+    assert t_has_diag_containing(diags2, "`BadStore`")
+
+    // Nested: the handle sits in InnerBad, embedded in the uniform OuterBad.
+    let res3 = parse_and_lower(t_one("badnested.shader.blood", T_HANDLE_NESTED))
+    let diags3 = res3.1
+    assert t_has_diag_containing(diags3, "not allowed inside a `Uniform` struct")
+    assert t_has_diag_containing(diags3, "texture/sampler/handle field `tex`")
+    assert t_has_diag_containing(diags3, "`InnerBad`")
+}
+
+const T_PROPAGATE: str = """
+namespace zoo.propagate
+pub struct InnerP {
+    pub v: simd<f32, 3>
+    pub s: f32
+    pub t: f32
+}
+pub struct MidP {
+    pub inner: InnerP
+}
+pub struct OuterU {
+    pub mid: MidP
+    pub tail: f32
+}
+pub struct InnerS {
+    pub v: simd<f32, 3>
+    pub s: f32
+}
+pub struct OuterStore {
+    pub inner: InnerS
+    pub tail: f32
+}
+/// @fragment
+pub fn fs(u: OuterU, @gpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {
+    gpu.v4(u.mid.inner.v.x + u.mid.inner.s + u.tail, uv.x, uv.y, 1.0)
+}
+/// @compute @gpu.workgroup_size(1, 1, 1)
+pub fn cs(@gpu.storage(read_write) @gpu.binding(0) buf: OuterStore) {
+    let _t = buf.inner.v.x + buf.inner.s + buf.tail
+}
+"""
+
+test "outer Uniform/Storage layout rule propagates transitively into nested structs in finalize_layouts" {
+    let res = parse_and_lower(t_one("propagate.shader.blood", T_PROPAGATE))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let inner_i = match t_struct_idx(m, "InnerP") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    // Std140 propagated through OuterU -> MidP -> InnerP.
+    assert m.structs[inner_i].rule == shader_ir.LayoutRule.Std140
+    let mid_i = match t_struct_idx(m, "MidP") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[mid_i].rule == shader_ir.LayoutRule.Std140
+    let outer_i = match t_struct_idx(m, "OuterU") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let outer = m.structs[outer_i]
+    assert outer.rule == shader_ir.LayoutRule.Std140
+    // InnerP under std140: vec3 is 16-aligned/12 bytes, scalars at 12 and 16, struct size
+    // pads 20 -> 32, so MidP is 32 bytes and `tail` lands at offset 32 (natural layout
+    // would give InnerP size 20 and put `tail` at offset 20).
+    assert m.structs[inner_i].fields[0u64].size == 12u32
+    assert m.structs[inner_i].fields[1u64].offset == 12u32
+    assert m.structs[inner_i].fields[2u64].offset == 16u32
+    assert outer.fields[0u64].size == 32u32
+    assert outer.fields[1u64].name == "tail"
+    assert outer.fields[1u64].offset == 32u32
+    // Std430 propagates into the storage-nested struct too.
+    let inners_i = match t_struct_idx(m, "InnerS") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[inners_i].rule == shader_ir.LayoutRule.Std430
+    let outerstore_i = match t_struct_idx(m, "OuterStore") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[outerstore_i].rule == shader_ir.LayoutRule.Std430
+}
+
+const T_FRAGCOORD: str = """
+namespace zoo.fragcoord
+pub struct FragIn {
+    @gpu.builtin(frag_coord) pub fc: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+}
+/// @fragment
+pub fn fs(v: FragIn) -> simd<f32, 4> {
+    gpu.v4(v.fc.x, v.uv.x, v.uv.y, v.fc.w)
+}
+/// @fragment
+pub fn fs2(@gpu.builtin(frag_coord) fc: simd<f32, 4>) -> simd<f32, 4> {
+    fc
+}
+"""
+
+test "@gpu.builtin(frag_coord) lowers to Builtin.FragCoord on struct fields and parameters" {
+    let res = parse_and_lower(t_one("fragcoord.shader.blood", T_FRAGCOORD))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let fragin_i = match t_struct_idx(m, "FragIn") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.structs[fragin_i].fields[0u64].builtin == .Some(shader_ir.Builtin.FragCoord)
+    let fs_i = match t_entry_idx(m, "fs") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let fs_e = m.entries[fs_i]
+    assert fs_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.FragCoord)
+    assert fs_e.io.inputs[0u64].name == "fc"
+    let fs2_i = match t_entry_idx(m, "fs2") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let fs2_e = m.entries[fs2_i]
+    assert fs2_e.io.inputs.len() == 1u64
+    assert fs2_e.io.inputs[0u64].builtin == .Some(shader_ir.Builtin.FragCoord)
+    assert fs2_e.io.inputs[0u64].source == shader_ir.IoSource.Param(0u32)
+}
+
+const T_DEPTHTEX: str = """
+namespace zoo.depthtex
+fn depthzoo(dt: DepthTex2D, ds: DepthSampler, tc: TexCube, s: gpu.Sampler, uv: simd<f32, 2>, dir: gpu.Vec3) -> f32 {
+    gpu.sample_depth_compare(dt, ds, uv, 0.5) + gpu.sample_cube(tc, s, dir).x
+}
+/// @fragment
+pub fn fs(@gpu.binding(0) dt: gpu.DepthTex2D, @gpu.binding(1) ds: gpu.DepthSampler, @gpu.binding(2) cube: gpu.TexCube, @gpu.binding(3) samp: gpu.Sampler, @gpu.location(0) uv: simd<f32, 2>, @gpu.location(1) dir: gpu.Vec3) -> simd<f32, 4> {
+    let a = gpu.sample_depth_compare(dt, ds, uv, 0.5)
+    let b = gpu.sample_depth_compare_level(dt, ds, uv, 0.5, 1.0)
+    let c = gpu.sample_cube(cube, samp, dir)
+    let d = gpu.sample_cube_level(cube, samp, dir, 2.0)
+    let z = depthzoo(dt, ds, cube, samp, uv, dir)
+    gpu.v4(a + z, b, c.x, d.y)
+}
+"""
+
+test "gpu.DepthSampler/TexCube types and sample_depth_compare(_level)/sample_cube(_level) intrinsics" {
+    let res = parse_and_lower(t_one("depthtex.shader.blood", T_DEPTHTEX))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    // Global handle types: depth texture, comparison sampler, cube texture, plain sampler.
+    let dt_ty = false
+    let ds_ty = false
+    let cube_ty = false
+    let samp_ty = false
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        if g.name == "dt" {
+            assert m.types[g.ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.D2, arrayed: false, depth: true, sampled: true }
+            dt_ty = true
+        } else if g.name == "ds" {
+            assert m.types[g.ty.index.to_u64()].kind == shader_ir.TypeKind.Sampler { comparison: true }
+            ds_ty = true
+        } else if g.name == "cube" {
+            assert m.types[g.ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.Cube, arrayed: false, depth: false, sampled: true }
+            cube_ty = true
+        } else if g.name == "samp" {
+            assert m.types[g.ty.index.to_u64()].kind == shader_ir.TypeKind.Sampler { comparison: false }
+            samp_ty = true
+        }
+    }
+    assert dt_ty
+    assert ds_ty
+    assert cube_ty
+    assert samp_ty
+    // Unqualified DepthTex2D/DepthSampler/TexCube parameter types resolve identically.
+    let dz_i = match t_func_idx(m, "depthzoo") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let dz = m.funcs[dz_i]
+    assert m.types[dz.params[0u64].ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.D2, arrayed: false, depth: true, sampled: true }
+    assert m.types[dz.params[1u64].ty.index.to_u64()].kind == shader_ir.TypeKind.Sampler { comparison: true }
+    assert m.types[dz.params[2u64].ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.Cube, arrayed: false, depth: false, sampled: true }
+    // Intrinsics with the DSL argument order (texture, sampler, coords, ...).
+    let ncmp = 0u64
+    let ncmpl = 0u64
+    let ncube = 0u64
+    let ncubel = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args } => {
+                if which == shader_ir.Intrinsic.TextureSampleCompare {
+                    ncmp += 1u64
+                    assert args.len() == 4u64
+                    assert m.exprs[ei].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.F32)) }
+                    assert m.types[m.exprs[args[0u64].index.to_u64()].ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.D2, arrayed: false, depth: true, sampled: true }
+                    assert m.types[m.exprs[args[1u64].index.to_u64()].ty.index.to_u64()].kind == shader_ir.TypeKind.Sampler { comparison: true }
+                }
+                if which == shader_ir.Intrinsic.TextureSampleCompareLevel {
+                    ncmpl += 1u64
+                    assert args.len() == 5u64
+                }
+                if which == shader_ir.Intrinsic.TextureSample && args.len() == 3u64 {
+                    ncube += 1u64
+                    assert m.types[m.exprs[args[0u64].index.to_u64()].ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.Cube, arrayed: false, depth: false, sampled: true }
+                    assert m.exprs[ei].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+                }
+                if which == shader_ir.Intrinsic.TextureSampleLevel && args.len() == 4u64 {
+                    ncubel += 1u64
+                    assert m.types[m.exprs[args[0u64].index.to_u64()].ty.index.to_u64()].kind == shader_ir.TypeKind.Texture { dim: shader_ir.TexDim.Cube, arrayed: false, depth: false, sampled: true }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert ncmp == 2u64
+    assert ncmpl == 1u64
+    assert ncube == 2u64
+    assert ncubel == 1u64
+}
+
+const T_INVSQL_ALLANY: str = """
+namespace zoo.invsql
+fn math2(x: f32, v3: gpu.Vec3, v4: simd<f32, 4>, v2: simd<f32, 2>) -> f32 {
+    let a = gpu.inversesqrt(x)
+    let b = gpu.inversesqrt3(v3).x
+    let c = std.f32.inversesqrt(x)
+    let d = x.inversesqrt()
+    let e = if gpu.all(v4) { 1.0 } else { 0.0 }
+    let f = if gpu.any(v4) { 1.0 } else { 0.0 }
+    let g = if gpu.all2(v2) { 1.0 } else { 0.0 }
+    let h = if gpu.any2(v2) { 1.0 } else { 0.0 }
+    a + b + c + d + e + f + g + h
+}
+/// @fragment
+pub fn fs(@gpu.location(0) c: simd<f32, 4>) -> simd<f32, 4> {
+    let r = math2(c.x, gpu.xyz(c), c, gpu.xy(c))
+    gpu.v4s(r)
+}
+"""
+
+test "gpu.inversesqrt/inversesqrt3, std.f32.inversesqrt and scalar method lower to InverseSqrt; gpu.all/any(_level2) to All/Any bool" {
+    let res = parse_and_lower(t_one("invsql.shader.blood", T_INVSQL_ALLANY))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    let n = Vec.filled<u32>(64u64, 0u32)
+    let bool_ok = false
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Intrinsic { which, args: _ } => {
+                n[t_intrinsic_slot(which)] += 1u32
+                if which == shader_ir.Intrinsic.All || which == shader_ir.Intrinsic.Any {
+                    if m.exprs[ei].ty == (shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Scalar(shader_ir.Scalar.Bool)) }) {
+                        bool_ok = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // gpu.inversesqrt + gpu.inversesqrt3 + std.f32.inversesqrt + x.inversesqrt()
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.InverseSqrt)] == 4u32
+    // gpu.all + gpu.all2; gpu.any + gpu.any2
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.All)] == 2u32
+    assert n[t_intrinsic_slot(shader_ir.Intrinsic.Any)] == 2u32
+    assert bool_ok
+}
+
+// ── Wave 2 §5.5: gpu.Mat3/gpu.Mat4 types and ops ────────────────────────────────
+// Chosen lowering (documented here and in lower.blood): dimension-matched mul_vecN/mul
+// are Binary.Mul on the Mat kind; Mat3.mul_vec4 copies w through swizzle/construct;
+// Mat4.mul_vec3 extends w=1 and swizzles xyz back out; mul_vec3_projective divides by w
+// via Select (w == 0 keeps the undivided xyz, matching the DSL stub); transpose is
+// explicit column construction from m[col][row] Index+Swizzle scalars.
+
+const T_MATS: str = """
+namespace zoo.mats
+pub const MID: gpu.Mat4 = gpu.Mat4.identity()
+pub const M3C: gpu.Mat3 = gpu.Mat3.cols(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+fn matzoo(m3: gpu.Mat3, m4: gpu.Mat4, v3v: gpu.Vec3, v4v: simd<f32, 4>) -> simd<f32, 4> {
+    let i3 = gpu.Mat3.identity()
+    let i4 = gpu.Mat4.identity()
+    let c3 = gpu.Mat3.cols(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+    let c4 = gpu.Mat4.cols(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    let n3 = gpu.Mat3.new(gpu.v3s(1.0), gpu.v3s(2.0), gpu.v3s(3.0))
+    let n4 = gpu.Mat4.new(gpu.v4s(1.0), gpu.v4s(2.0), gpu.v4s(3.0), gpu.v4s(4.0))
+    let a = m3.mul_vec3(v3v)
+    let b = gpu.mul_vec3(m3, v3v)
+    let b2 = gpu.Mat3.mul_vec3(m3, v3v)
+    let c = m3.mul_vec4(v4v)
+    let d = m4.mul_vec4(v4v)
+    let d2 = gpu.Mat4.mul_vec4(m4, v4v)
+    let e = m4.mul_vec3(v3v)
+    let f = m4.mul_vec3_projective(v3v)
+    let g = m3.mul(i3)
+    let h = m4.mul(n4)
+    let t3 = m3.transpose()
+    let t4 = gpu.Mat4.transpose(m4)
+    let s1 = a.x + b.x + b2.x + c.x + d.x + d2.x + e.x + f.x
+    let s2 = g.mul_vec3(v3v).y + h.mul_vec4(v4v).y + t3.mul_vec3(v3v).z + t4.mul_vec4(v4v).z
+    let s3 = c3.mul_vec3(v3v).x + n3.mul_vec3(a).y + c4.mul_vec4(v4v).z + n4.mul_vec4(d).w
+    let s4 = MID.mul_vec4(v4v).x + M3C.mul_vec4(v4v).y + i3.mul_vec3(v3v).z + i4.mul_vec3(v3v).z
+    gpu.v4(s1 + s3, s2, s3, s4)
+}
+/// @fragment
+pub fn fs(@gpu.location(0) c: simd<f32, 4>) -> simd<f32, 4> {
+    matzoo(gpu.Mat3.identity(), gpu.Mat4.identity(), gpu.xyz(c), c)
+}
+"""
+
+test "gpu.Mat3/gpu.Mat4 types, new/cols/identity constructs, mul_vec3/mul_vec4/mul/transpose/projective lowering and const folding" {
+    let res = parse_and_lower(t_one("mats.shader.blood", T_MATS))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    // IR matrix types exist and are what the helper's parameters carry.
+    let mat3_ty = t_type_idx(m, shader_ir.TypeKind.Mat { cols: 3u8, rows: 3u8, lane: shader_ir.Scalar.F32 })
+    let mat4_ty = t_type_idx(m, shader_ir.TypeKind.Mat { cols: 4u8, rows: 4u8, lane: shader_ir.Scalar.F32 })
+    assert mat3_ty != 0u32
+    assert mat4_ty != 0u32
+    let mz_i = match t_func_idx(m, "matzoo") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    let mz = m.funcs[mz_i]
+    assert mz.params[0u64].ty == shader_ir.TypeId { index: mat3_ty }
+    assert mz.params[1u64].ty == shader_ir.TypeId { index: mat4_ty }
+    assert mz.params[2u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }
+    assert mz.params[3u64].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+    assert mz.result == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+
+    // Matrix constructs by (result type, arg count): identity/cols are scalar lists in
+    // column-major order, new() takes one vector per column.
+    let has_c3_9 = false
+    let has_c4_16 = false
+    let has_n3_3 = false
+    let has_n4_4 = false
+    let matvec3_mul = 0u64
+    let matvec4_mul = 0u64
+    let matmat_mul = 0u64
+    let bad_mat3_vec4 = 0u64
+    let bad_mat4_vec3 = 0u64
+    let selects_vec3 = 0u64
+    let mat_index = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Construct { kind, args } => match kind {
+                .Matrix => {
+                    let rty = m.exprs[ei].ty
+                    if rty == (shader_ir.TypeId { index: mat3_ty }) && args.len() == 9u64 {
+                        has_c3_9 = true
+                    }
+                    if rty == (shader_ir.TypeId { index: mat4_ty }) && args.len() == 16u64 {
+                        has_c4_16 = true
+                    }
+                    if rty == (shader_ir.TypeId { index: mat3_ty }) && args.len() == 3u64 {
+                        has_n3_3 = true
+                        for ai in 0..args.len() {
+                            assert m.exprs[args[ai].index.to_u64()].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }
+                        }
+                    }
+                    if rty == (shader_ir.TypeId { index: mat4_ty }) && args.len() == 4u64 {
+                        has_n4_4 = true
+                        for ai in 0..args.len() {
+                            assert m.exprs[args[ai].index.to_u64()].ty == shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            .Binary { op, lhs, rhs } => {
+                if op == shader_ir.BinOp.Mul {
+                    let lk = m.types[m.exprs[lhs.index.to_u64()].ty.index.to_u64()].kind
+                    let rk = m.types[m.exprs[rhs.index.to_u64()].ty.index.to_u64()].kind
+                    let rty = m.exprs[ei].ty
+                    match lk {
+                        .Mat { cols: lc, rows: _, lane: _ } => match rk {
+                            .Vec { lane: _, width: rw } => {
+                                if rw == 3u8 && rty == (shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }) {
+                                    matvec3_mul += 1u64
+                                }
+                                if rw == 4u8 && rty == (shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 4u8 }) }) {
+                                    matvec4_mul += 1u64
+                                }
+                                if lc == 3u8 && rw == 4u8 {
+                                    bad_mat3_vec4 += 1u64
+                                }
+                                if lc == 4u8 && rw == 3u8 {
+                                    bad_mat4_vec3 += 1u64
+                                }
+                            }
+                            .Mat { cols: _, rows: _, lane: _ } => matmat_mul += 1u64,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            .Select { cond: _, accept: _, reject: _ } => {
+                if m.exprs[ei].ty == (shader_ir.TypeId { index: t_type_idx(m, shader_ir.TypeKind.Vec { lane: shader_ir.Scalar.F32, width: 3u8 }) }) {
+                    selects_vec3 += 1u64
+                }
+            }
+            .Index { base, index: _ } => {
+                match m.types[m.exprs[base.index.to_u64()].ty.index.to_u64()].kind {
+                    .Mat { cols: _, rows: _, lane: _ } => mat_index += 1u64,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert has_c3_9
+    assert has_c4_16
+    assert has_n3_3
+    assert has_n4_4
+    // Binary.Mul matrix products actually used: mat3*vec3 (a, b, b2, g.mul_vec3, ...),
+    // mat4*vec4 (d, d2, h.mul_vec4, t4.mul_vec4, ...), mat3*mat3 and mat4*mat4 (g, h).
+    assert matvec3_mul >= 4u64
+    assert matvec4_mul >= 4u64
+    assert matmat_mul >= 2u64
+    // Dimension-crossing products are NOT lowered to a raw Mat*Vec Binary.Mul.
+    assert bad_mat3_vec4 == 0u64
+    assert bad_mat4_vec3 == 0u64
+    // mul_vec3_projective is the vec3 Select on (w == 0.0).
+    assert selects_vec3 == 1u64
+    // transpose reads every matrix element through Index on the Mat value:
+    // 9 elements for Mat3.transpose + 16 for Mat4.transpose.
+    assert mat_index >= 25u64
+
+    // Const matrices fold: identity lanes and cols lanes in column-major order.
+    let mid_i = match t_const_idx(m, "MID") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.consts[mid_i].ty == shader_ir.TypeId { index: mat4_ty }
+    match m.consts[mid_i].value.clone() {
+        .Mat(xs) => {
+            assert xs.len() == 16u64
+            assert t_const_f32(xs[0u64]) == 1.0
+            assert t_const_f32(xs[5u64]) == 1.0
+            assert t_const_f32(xs[10u64]) == 1.0
+            assert t_const_f32(xs[15u64]) == 1.0
+            assert t_const_f32(xs[1u64]) == 0.0
+            assert t_const_f32(xs[14u64]) == 0.0
+        }
+        _ => assert false
+    }
+    let m3c_i = match t_const_idx(m, "M3C") {
+        .Some(i) => i
+        .None => 0u64
+    }
+    assert m.consts[m3c_i].ty == shader_ir.TypeId { index: mat3_ty }
+    match m.consts[m3c_i].value.clone() {
+        .Mat(xs) => {
+            assert xs.len() == 9u64
+            // cols(1,0,0, 0,1,0, 0,0,1): flat column-major identity.
+            assert t_const_f32(xs[0u64]) == 1.0
+            assert t_const_f32(xs[4u64]) == 1.0
+            assert t_const_f32(xs[8u64]) == 1.0
+            assert t_const_f32(xs[3u64]) == 0.0
+        }
+        _ => assert false
+    }
+}
+
+// ── Wave 2 §5.5: receiver-type method dispatch ─────────────────────────────────
+
+const T_RECEIVER: str = """
+namespace zoo.receiver
+pub struct Alpha {
+    pub v: f32
+}
+pub struct Beta {
+    pub v: f32
+    pub w: f32
+}
+pub fn Alpha.shade(a: Alpha) -> f32 {
+    a.v * 2.0
+}
+pub fn Beta.shade(b: Beta) -> f32 {
+    b.v + b.w
+}
+fn boost(a: Alpha) -> f32 {
+    a.v + 1.0
+}
+pub fn Alpha.scale(a: Alpha, k: f32) -> f32 {
+    a.v * k
+}
+fn plain(b: Beta) -> f32 {
+    b.shade() + b.scale_for_test()
+}
+pub fn Beta.scale_for_test(b: Beta) -> f32 {
+    b.w * 3.0
+}
+/// @fragment
+pub fn fs(al: Alpha, be: Beta) -> simd<f32, 4> {
+    let x = al.shade()
+    let y = be.shade()
+    let z = al.boost()
+    let s = al.scale(3.0)
+    let p = plain(be)
+    gpu.v4(x + Alpha.shade(al), y + Beta.shade(be), z + s, p)
+}
+"""
+
+test "receiver-type dispatch: Alpha.shade and Beta.shade coexist, r.foo() picks by first-parameter type" {
+    let res = parse_and_lower(t_one("receiver.shader.blood", T_RECEIVER))
+    let m = res.0
+    let diags = res.1
+    assert diags.len() == 0
+    // Both dotted definitions registered under sanitised IR names (no duplicate-name error).
+    let alpha_shade = match t_func_idx(m, "Alpha_shade") {
+        .Some(i) => i
+        .None => 9999u64
+    }
+    let beta_shade = match t_func_idx(m, "Beta_shade") {
+        .Some(i) => i
+        .None => 9999u64
+    }
+    assert alpha_shade != 9999u64
+    assert beta_shade != 9999u64
+    assert alpha_shade != beta_shade
+    // Their first parameters keep the distinct receiver types.
+    let alpha_ty = t_struct_type_index(m, "Alpha")
+    let beta_ty = t_struct_type_index(m, "Beta")
+    assert alpha_ty != beta_ty
+    assert m.funcs[alpha_shade].params[0u64].ty == shader_ir.TypeId { index: alpha_ty }
+    assert m.funcs[beta_shade].params[0u64].ty == shader_ir.TypeId { index: beta_ty }
+    // Calls: al.shade() + Alpha.shade(al) -> Alpha_shade twice; be.shade() (in fs and in
+    // plain) + Beta.shade(be) -> Beta_shade three times. Cross-dispatch would type-error
+    // (already asserted diags == 0), so the counts pin the receiver-type preference.
+    let alpha_calls = 0u64
+    let beta_calls = 0u64
+    let boost_calls = 0u64
+    let scale_calls = 0u64
+    let plain_calls = 0u64
+    for ei in 0..m.exprs.len() {
+        match m.exprs[ei].kind {
+            .Call { func, args: _ } => {
+                if func.index.to_u64() == alpha_shade {
+                    alpha_calls += 1u64
+                }
+                if func.index.to_u64() == beta_shade {
+                    beta_calls += 1u64
+                }
+                if m.funcs[func.index.to_u64()].name == "boost" {
+                    boost_calls += 1u64
+                }
+                if m.funcs[func.index.to_u64()].name == "Alpha_scale" {
+                    scale_calls += 1u64
+                }
+                if m.funcs[func.index.to_u64()].name == "plain" {
+                    plain_calls += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert alpha_calls == 2u64
+    assert beta_calls == 3u64
+    // Plain free helper called as a method still resolves by name+receiver.
+    assert boost_calls == 1u64
+    assert scale_calls == 1u64
+    assert plain_calls == 1u64
+    assert t_entry_idx(m, "fs").is_some()
+}
+

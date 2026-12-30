@@ -1,0 +1,346 @@
+/// Call-graph construction, recursion rejection, reverse-topological ordering, and
+/// transitive dependency needs for the typed structured shader IR.
+namespace shader_check
+
+@derive(Copy, Eq)
+pub struct IntrinsicSite {
+    pub which: shader_ir.Intrinsic
+    pub span: shader_ir.Span = shader_ir.Span {}
+}
+
+/// Everything one walk of a function body collects. Shared by the call-graph
+/// builder, the uniformity analyzer's dirtiness pass, and the ABI validator.
+pub struct ExprScan {
+    pub calls: Vec<shader_ir.FuncId> = []
+    pub globals: Vec<shader_ir.GlobalId> = []
+    pub consts: Vec<shader_ir.ConstId> = []
+    pub structs: Vec<shader_ir.StructId> = []
+    pub intrinsics: Vec<IntrinsicSite> = []
+    pub discards: Vec<shader_ir.Span> = []
+    pub builtin_reads: Vec<shader_ir.Builtin> = []
+}
+
+priv fn scan_push_func(mut out: ExprScan, f: shader_ir.FuncId) {
+    if !out.calls.contains(f) { out.calls.push(f) }
+}
+
+priv fn scan_push_global(mut out: ExprScan, g: shader_ir.GlobalId) {
+    if !out.globals.contains(g) { out.globals.push(g) }
+}
+
+priv fn scan_push_const(mut out: ExprScan, c: shader_ir.ConstId) {
+    if !out.consts.contains(c) { out.consts.push(c) }
+}
+
+priv fn scan_push_struct(mut out: ExprScan, s: shader_ir.StructId) {
+    if !out.structs.contains(s) { out.structs.push(s) }
+}
+
+/// Record the struct ids mentioned directly by a type (arrays recurse into their
+/// element; structs themselves are closed over in a later pass).
+pub fn collect_type_structs(m: shader_ir.Module, tid: shader_ir.TypeId, mut out: ExprScan, depth: u32) {
+    if depth > 64u32 || tid.index >= m.types.len() { return }
+    match m.types[tid.index].kind {
+        .Struct(sid) => scan_push_struct(mut out, sid),
+        .Array { elem, .. } => collect_type_structs(m, elem, mut out, depth + 1u32),
+        _ => {}
+    }
+}
+
+pub fn scan_block(m: shader_ir.Module, b: shader_ir.BlockId, mut out: ExprScan) {
+    if b.index >= m.blocks.len() { return }
+    for s in m.blocks[b.index].stmts {
+        scan_stmt(m, s, mut out)
+    }
+}
+
+pub fn scan_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut out: ExprScan) {
+    if sid.index >= m.stmts.len() { return }
+    let span = m.stmts[sid.index].span
+    match m.stmts[sid.index].kind {
+        .Let { init, .. } => scan_expr(m, init, mut out),
+        .Var { init, .. } => {
+            if init is .Some(e) { scan_expr(m, e, mut out) }
+        }
+        .Assign { target, value, .. } => {
+            scan_expr(m, target, mut out)
+            scan_expr(m, value, mut out)
+        }
+        .Expr(e) => scan_expr(m, e, mut out),
+        .If { cond, then_, else_ } => {
+            scan_expr(m, cond, mut out)
+            scan_block(m, then_, mut out)
+            if else_ is .Some(b) { scan_block(m, b, mut out) }
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(st) { scan_stmt(m, st, mut out) }
+            if cond is .Some(e) { scan_expr(m, e, mut out) }
+            if update is .Some(st) { scan_stmt(m, st, mut out) }
+            scan_block(m, body, mut out)
+        }
+        .While { cond, body } => {
+            scan_expr(m, cond, mut out)
+            scan_block(m, body, mut out)
+        }
+        .Switch { scrutinee, cases } => {
+            scan_expr(m, scrutinee, mut out)
+            for c in cases { scan_block(m, c.body, mut out) }
+        }
+        .Return { value } => {
+            if value is .Some(e) { scan_expr(m, e, mut out) }
+        }
+        .Discard => out.discards.push(span),
+        .Break | .Continue => {}
+    }
+}
+
+pub fn scan_expr(m: shader_ir.Module, eid: shader_ir.ExprId, mut out: ExprScan) {
+    if eid.index >= m.exprs.len() { return }
+    let span = m.exprs[eid.index].span
+    collect_type_structs(m, m.exprs[eid.index].ty, mut out, 0u32)
+    match m.exprs[eid.index].kind {
+        .Literal(_) | .Zero => {}
+        .Local(_) => {}
+        .Global(g) => scan_push_global(mut out, g),
+        .Const(c) => scan_push_const(mut out, c),
+        .Field { base, field } => {
+            // A field carrying `@builtin(...)` is a builtin read: remember which.
+            if base.index < m.exprs.len() {
+                let bt = m.exprs[base.index].ty
+                if bt.index < m.types.len() {
+                    match m.types[bt.index].kind {
+                        .Struct(sid) => {
+                            if sid.index < m.structs.len() && field < m.structs[sid.index].fields.len() {
+                                if m.structs[sid.index].fields[field].builtin is .Some(b) {
+                                    out.builtin_reads.push(b)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            scan_expr(m, base, mut out)
+        }
+        .Swizzle { base, .. } => scan_expr(m, base, mut out),
+        .Index { base, index } => {
+            scan_expr(m, base, mut out)
+            scan_expr(m, index, mut out)
+        }
+        .Call { func, args } => {
+            scan_push_func(mut out, func)
+            for a in args { scan_expr(m, a, mut out) }
+        }
+        .Intrinsic { which, args } => {
+            out.intrinsics.push(IntrinsicSite { which, span })
+            for a in args { scan_expr(m, a, mut out) }
+        }
+        .Convert { value, .. } => scan_expr(m, value, mut out),
+        .Construct { kind, args } => {
+            match kind {
+                .Struct(sid) => scan_push_struct(mut out, sid),
+                _ => {}
+            }
+            for a in args { scan_expr(m, a, mut out) }
+        }
+        .Unary { value, .. } => scan_expr(m, value, mut out),
+        .Binary { lhs, rhs, .. } => {
+            scan_expr(m, lhs, mut out)
+            scan_expr(m, rhs, mut out)
+        }
+        .Select { cond, accept, reject } => {
+            scan_expr(m, cond, mut out)
+            scan_expr(m, accept, mut out)
+            scan_expr(m, reject, mut out)
+        }
+    }
+}
+
+// ── 3-colour DFS ─────────────────────────────────────────────────────────────
+
+priv fn dfs_order(
+    m: shader_ir.Module,
+    cg: shader_ir.CallGraph,
+    fi: shader_ir.FuncId,
+    mut color: Vec<u8>,
+    mut stack: Vec<shader_ir.FuncId>,
+    mut order: Vec<shader_ir.FuncId>,
+    mut diags: Vec<shader_ir.Diagnostic>,
+) {
+    if fi.index >= color.len() { return }
+    color[fi.index] = 1u8
+    stack.push(fi)
+    if fi.index < cg.callees.len() {
+        for k in 0..cg.callees[fi.index].len() {
+            let c = cg.callees[fi.index][k]
+            if c.index >= color.len() { continue }
+            if color[c.index] == 1u8 {
+                // Back edge: name the cycle from `c` down the current DFS path.
+                let start: u64 = 0u64
+                let found: bool = false
+                for i in 0..stack.len() {
+                    if stack[i] == c && !found {
+                        start = i
+                        found = true
+                    }
+                }
+                let names = Vec.new<str>()
+                for i in start..stack.len() {
+                    names.push(m.funcs[stack[i].index].name.clone())
+                }
+                names.push(m.funcs[c.index].name.clone())
+                let trace = std.text.join(names, " -> ")
+                let msg = "recursive call cycle: $trace"
+                diags.push(shader_ir.diag_err(msg, m.funcs[fi.index].span))
+            } else if color[c.index] == 0u8 {
+                dfs_order(m, cg, c, mut color, mut stack, mut order, mut diags)
+            }
+        }
+    }
+    color[fi.index] = 2u8
+    let _ = stack.pop() ?? fi
+    order.push(fi)
+}
+
+/// Build the call graph of every function in `m`, banning all recursion (direct
+/// and mutual) with an error diagnostic naming the cycle. `order` is reverse
+/// topological: every callee appears before every caller.
+pub fn build_call_graph(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
+    let n = m.funcs.len()
+    let cg = shader_ir.CallGraph { callees: Vec.new(), callers: Vec.new(), order: Vec.new() }
+    let diags = Vec.new<shader_ir.Diagnostic>()
+    for _ in 0..n {
+        cg.callees.push(Vec.new<shader_ir.FuncId>())
+        cg.callers.push(Vec.new<shader_ir.FuncId>())
+    }
+    for fi in 0..n {
+        let f = m.funcs[fi]
+        let out = ExprScan {}
+        scan_block(m, f.body, mut out)
+        for c in out.calls {
+            if c.index >= n { continue }
+            if !cg.callees[fi].contains(c) {
+                cg.callees[fi].push(c)
+                if c.index < cg.callers.len() && !cg.callers[c.index].contains(shader_ir.FuncId { index: fi.to_u32() }) {
+                    cg.callers[c.index].push(shader_ir.FuncId { index: fi.to_u32() })
+                }
+            }
+        }
+    }
+    let color = Vec.filled<u8>(n, 0u8)
+    let stack = Vec.new<shader_ir.FuncId>()
+    let order = Vec.new<shader_ir.FuncId>()
+    for fi in 0..n {
+        if color[fi] == 0u8 {
+            dfs_order(m, cg, shader_ir.FuncId { index: fi.to_u32() }, mut color, mut stack, mut order, mut diags)
+        }
+    }
+    cg.order = order
+    (move cg, move diags)
+}
+
+// ── Transitive needs ─────────────────────────────────────────────────────────
+
+/// Transitive closure of everything reachable from `entry`: functions, globals,
+/// consts, and structs (including nested struct field types).
+pub fn needs_of(m: shader_ir.Module, cg: shader_ir.CallGraph, entry: shader_ir.FuncId) -> shader_ir.Needs {
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+    let nc = m.consts.len()
+    let ns = m.structs.len()
+    let needs = shader_ir.Needs {
+        funcs: Vec.filled<bool>(nf, false),
+        globals: Vec.filled<bool>(ng, false),
+        consts: Vec.filled<bool>(nc, false),
+        structs: Vec.filled<bool>(ns, false),
+    }
+    if entry.index >= nf { return needs }
+    let work = Vec.new<shader_ir.FuncId>()
+    work.push(entry)
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let f = work[wi]
+        wi += 1u64
+        if f.index >= nf || needs.funcs[f.index] { continue }
+        needs.funcs[f.index] = true
+        if f.index < cg.callees.len() {
+            for c in cg.callees[f.index] {
+                if c.index < nf && !needs.funcs[c.index] { work.push(c) }
+            }
+        }
+    }
+    let scan = ExprScan {}
+    for fi in 0..nf {
+        if !needs.funcs[fi] { continue }
+        let f = m.funcs[fi]
+        collect_type_structs(m, f.result, mut scan, 0u32)
+        for p in f.params { collect_type_structs(m, p.ty, mut scan, 0u32) }
+        for l in f.locals { collect_type_structs(m, l.ty, mut scan, 0u32) }
+        scan_block(m, f.body, mut scan)
+    }
+    let seen_globals = Vec.filled<bool>(ng, false)
+    let seen_consts = Vec.filled<bool>(nc, false)
+    let seen_structs = Vec.filled<bool>(ns, false)
+    let changed = true
+    while changed {
+        changed = false
+        for g in scan.globals {
+            if g.index < ng && !needs.globals[g.index] {
+                needs.globals[g.index] = true
+                changed = true
+            }
+        }
+        for c in scan.consts {
+            if c.index < nc && !needs.consts[c.index] {
+                needs.consts[c.index] = true
+                changed = true
+            }
+        }
+        for s in scan.structs {
+            if s.index < ns && !needs.structs[s.index] {
+                needs.structs[s.index] = true
+                changed = true
+            }
+        }
+        for gi in 0..ng {
+            if needs.globals[gi] && !seen_globals[gi] {
+                seen_globals[gi] = true
+                changed = true
+                collect_type_structs(m, m.globals[gi].ty, mut scan, 0u32)
+                if m.globals[gi].init is .Some(e) { scan_expr(m, e, mut scan) }
+            }
+        }
+        for ci in 0..nc {
+            if needs.consts[ci] && !seen_consts[ci] {
+                seen_consts[ci] = true
+                changed = true
+                collect_type_structs(m, m.consts[ci].ty, mut scan, 0u32)
+            }
+        }
+        for si in 0..ns {
+            if needs.structs[si] && !seen_structs[si] {
+                seen_structs[si] = true
+                changed = true
+                for f in m.structs[si].fields {
+                    collect_type_structs(m, f.ty, mut scan, 0u32)
+                }
+            }
+        }
+    }
+    needs
+}
+
+/// Per-function ordered list of transitively referenced globals (ascending id).
+/// Drives MSL resource/private-state threading through helper signatures.
+pub fn func_needs_globals(m: shader_ir.Module, cg: shader_ir.CallGraph) -> Vec<Vec<shader_ir.GlobalId>> {
+    let out = Vec.new<Vec<shader_ir.GlobalId>>()
+    for fi in 0..m.funcs.len() {
+        let needs = needs_of(m, cg, shader_ir.FuncId { index: fi.to_u32() })
+        let gs = Vec.new<shader_ir.GlobalId>()
+        for gi in 0..m.globals.len() {
+            if needs.globals[gi] { gs.push(shader_ir.GlobalId { index: gi.to_u32() }) }
+        }
+        out.push(move gs)
+    }
+    out
+}

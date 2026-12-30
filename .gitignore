@@ -1,0 +1,11 @@
+# build
+build/
+.vein/
+.blood/
+target/
+*.air
+*.spv
+*.metal
+*.out
+.DS_Store
+__pycache__/

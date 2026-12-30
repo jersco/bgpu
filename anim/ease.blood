@@ -1,0 +1,168 @@
+namespace anim
+
+/// Easing curve for transitions, layered blends and GPU-pre-eased weights.
+///
+/// Every variant maps `0.0 -> 0.0` and `1.0 -> 1.0` exactly (including `Spring`,
+/// which snaps to `1.0` at the end of its normalized `[0, 1]` window), and clamps
+/// its input to `[0, 1]` (NaN maps to `0.0`).
+///
+/// * `Smooth` / `Smoother` — classic 3rd / 5th order smoothstep polynomials.
+/// * `EaseIn` / `EaseOut` / `EaseInOut` — quadratic curves.
+/// * `StepEnd` — holds `0.0` until `t >= 1.0`, then jumps to `1.0`.
+/// * `Cubic` — CSS-style `cubic-bezier(x1, y1, x2, y2)` with implicit endpoints
+///   `(0, 0)` and `(1, 1)`; solved with Newton iteration polished by bisection,
+///   so `x(s) = t` is exact to f32 precision for any control points.
+/// * `Spring` — closed-form unit-step response of a mass-1 damped harmonic
+///   oscillator (`damping` = c, `stiffness` = k): under-, critically- and
+///   over-damped closed forms, renormalized by the raw response at `t = 1.0`
+///   so `t -> 1` approaches `1.0` continuously even at low stiffness (the raw
+///   response at `t = 1` is far from 1 there, e.g. `1 - cos(1)` at `k = 1`).
+@derive(Copy, Eq)
+pub enum Ease {
+    Linear,
+    Smooth,
+    Smoother,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    StepEnd,
+    Cubic { x1: f32, y1: f32, x2: f32, y2: f32 },
+    Spring { damping: f32, stiffness: f32 },
+}
+
+/// Clamps `t` into `[0, 1]`, mapping NaN (and anything not `> 0`) to `0`.
+pub fn clamp01(t: f32) -> f32 {
+    if !(t > 0.0) { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+/// Cubic Bezier x(s) for control abscissae x1, x2 and implicit endpoints 0, 1.
+@inline
+priv fn bez_x(s: f32, x1: f32, x2: f32) -> f32 {
+    let a = 1.0 - s
+    3.0 * a * a * s * x1 + 3.0 * a * s * s * x2 + s * s * s
+}
+
+/// Derivative dx/ds of `bez_x`.
+@inline
+priv fn bez_dx(s: f32, x1: f32, x2: f32) -> f32 {
+    let a = 1.0 - s
+    3.0 * a * a * x1 + 6.0 * a * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2)
+}
+
+/// Cubic Bezier y(s) for control ordinates y1, y2 and implicit endpoints 0, 1.
+@inline
+priv fn bez_y(s: f32, y1: f32, y2: f32) -> f32 {
+    let a = 1.0 - s
+    3.0 * a * a * s * y1 + 3.0 * a * s * s * y2 + s * s * s
+}
+
+/// Solves `x(s) = t` for the cubic Bezier `(x1, y1, x2, y2)` and returns `y(s)`.
+///
+/// Abscissae are clamped to `[0, 1]` so `x(s)` is monotone; ordinates may
+/// overshoot outside `[0, 1]` for anticipation / overshoot curves. Newton
+/// converges in ~3 iterations for ordinary curves and a bracket bisection
+/// polish guarantees accuracy even where `dx/ds` vanishes.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let cx1 = clamp01(x1)
+    let cx2 = clamp01(x2)
+    let s = t
+    for _i in 0..8u64 {
+        let err = bez_x(s, cx1, cx2) - t
+        if std.f32.abs(err) < 1.0e-7 { break }
+        let d = bez_dx(s, cx1, cx2)
+        if std.f32.abs(d) < 1.0e-6 { break }
+        let next = s - err / d
+        s = if next > 0.0 && next < 1.0 { next } else { clamp01(next) }
+    }
+    // Bracket polish: invariant s in [lo, hi] with x(lo) <= t <= x(hi).
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _i in 0..28u64 {
+        let x = bez_x(s, cx1, cx2)
+        let err = x - t
+        if std.f32.abs(err) < 1.0e-7 { break }
+        if err < 0.0 { lo = s } else { hi = s }
+        s = 0.5 * (lo + hi)
+    }
+    bez_y(s, y1, y2)
+}
+
+/// Raw closed-form unit-step response of a damped harmonic oscillator
+/// (mass 1, damping `c`, stiffness `k`) at `t`, with NO endpoint snap: the
+/// value at `t = 1.0` is whatever the oscillator has reached, which is the
+/// renormalization denominator for `spring`.
+priv fn spring_raw(damping: f32, stiffness: f32, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if !(stiffness > 0.0) { return t }
+    let w0 = std.f32.sqrt(stiffness)
+    let z = if damping > 0.0 { damping / (2.0 * w0) } else { 0.0 }
+    let e = std.f32.exp(-(z * w0 * t))
+    if z < 0.9999 {
+        // Underdamped: decaying sinusoid around the target.
+        let wd = w0 * std.f32.sqrt(1.0 - z * z)
+        let a = z * w0 / wd
+        let (sn, cs) = std.f32.sin_cos(wd * t)
+        1.0 - e * (cs + a * sn)
+    } else if z <= 1.0001 {
+        // Critically damped: fastest non-oscillating approach.
+        1.0 - e * (1.0 + w0 * t)
+    } else {
+        // Overdamped: difference of two real exponentials.
+        let sq = std.f32.sqrt(z * z - 1.0)
+        let r1 = -w0 * (z - sq)
+        let r2 = -w0 * (z + sq)
+        let e1 = std.f32.exp(r1 * t)
+        let e2 = std.f32.exp(r2 * t)
+        1.0 - (r2 * e1 - r1 * e2) / (r2 - r1)
+    }
+}
+
+/// Renormalized spring response on `[0, 1]`: `spring_raw(c, k, t)` scaled by
+/// `spring_raw(c, k, 1.0)`, so the curve reaches `1.0` continuously as
+/// `t -> 1` even when the raw oscillator has barely moved by `t = 1`
+/// (low stiffness). When the raw endpoint is degenerate (`<= 1e-6`, e.g. an
+/// undamped oscillator completing a full cycle), falls back to linear `t`,
+/// which is likewise continuous at the endpoint. `t >= 1` snaps to `1.0`.
+pub fn spring(damping: f32, stiffness: f32, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    if !(stiffness > 0.0) { return t }
+    let d = spring_raw(damping, stiffness, 1.0)
+    if d > 1.0e-6 { spring_raw(damping, stiffness, t) / d } else { t }
+}
+
+/// Evaluates an easing curve at `t`, clamped to `[0, 1]`.
+pub fn Ease.eval(e: Ease, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    match e {
+        Ease.Linear => t,
+        Ease.Smooth => t * t * (3.0 - 2.0 * t),
+        Ease.Smoother => t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
+        Ease.EaseIn => t * t,
+        Ease.EaseOut => {
+            let a = 1.0 - t
+            1.0 - a * a
+        }
+        Ease.EaseInOut => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                let a = 1.0 - t
+                1.0 - 2.0 * a * a
+            }
+        }
+        Ease.StepEnd => 0.0,
+        Ease.Cubic { x1, y1, x2, y2 } => cubic_bezier(x1, y1, x2, y2, t),
+        Ease.Spring { damping, stiffness } => spring(damping, stiffness, t),
+    }
+}
+
+/// Convenience: pre-eased interpolation weight for elapsed time over duration.
+/// Returns `1.0` for a non-positive duration or once `elapsed >= duration`.
+pub fn Ease.weight(e: Ease, elapsed_s: f32, duration_s: f32) -> f32 {
+    if !(duration_s > 0.0) { return 1.0 }
+    e.eval(clamp01(elapsed_s / duration_s))
+}

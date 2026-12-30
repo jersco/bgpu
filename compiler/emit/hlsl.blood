@@ -1,0 +1,2425 @@
+/// HLSL Shader Model 6.0 backend for Windows D3D12 (pure Blood, zero dependencies).
+/// Emits one stage per call: `vs_main` / `fs_main` / `cs_main`, `cbuffer` uniforms at
+/// `register(b<n>, space<g>)`, structured buffers and textures/samplers at
+/// `register(t/u/s<n>, space<g>)`, `SV_POSITION` / `TEXCOORD<n>` varyings,
+/// `SV_TARGET<n>` / `SV_Depth` fragment outputs, and `[numthreads(...)]` compute
+/// entry points with `SV_DispatchThreadID`-family builtins. Matrix products use
+/// HLSL `mul()` (the `*` operator is component-wise in HLSL). Atomics lower to
+/// `Interlocked*` calls returning the old value through a temporary `out`
+/// parameter at statement level, or through prelude helpers when nested inside a
+/// larger expression. Any stage without a matching entry point fails closed.
+namespace shader_emit
+
+// ── HLSL Keyword Mangling ────────────────────────────────────────────────────
+
+/// Whether `name` is an HLSL keyword, reserved word, or predeclared type name.
+pub fn hlsl_is_keyword(name: str) -> bool {
+    match name {
+        "append" | "asm" | "asm_decl" | "asm_fragment" | "auto" | "bool" | "bool2" | "bool3"
+        | "bool4" | "break" | "buffer" | "ByteAddressBuffer" | "case" | "catch" | "cbuffer"
+        | "centroid" | "char" | "class" | "column_major" | "const" | "consume" | "continue"
+        | "default" | "delete" | "discard" | "do" | "double" | "double2" | "double3" | "double4"
+        | "else" | "enum" | "export" | "extern" | "false" | "float" | "float2" | "float3"
+        | "float4" | "float2x2" | "float2x3" | "float2x4" | "float3x2" | "float3x3" | "float3x4"
+        | "float4x2" | "float4x3" | "float4x4" | "for" | "friend" | "groupshared" | "half"
+        | "half2" | "half3" | "half4" | "if" | "in" | "inout" | "inline" | "input" | "int"
+        | "int2" | "int3" | "int4" | "interface" | "line" | "linear" | "long" | "matrix"
+        | "namespace" | "new" | "nointerpolation" | "noperspective" | "operator" | "out"
+        | "output" | "packoffset" | "point" | "precise" | "private" | "protected" | "public"
+        | "register" | "return" | "row_major" | "RWByteAddressBuffer" | "RWStructuredBuffer"
+        | "sample" | "sampler" | "SamplerState" | "SamplerComparisonState" | "short" | "signed"
+        | "static" | "struct" | "StructuredBuffer" | "switch" | "tbuffer" | "template"
+        | "Texture1D" | "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube"
+        | "TextureCubeArray" | "this" | "throw" | "triangle" | "true" | "try" | "typedef"
+        | "uint" | "uint2" | "uint3" | "uint4" | "uniform" | "union" | "unsigned" | "vector"
+        | "virtual" | "void" | "volatile" | "while" => true,
+        _ => false,
+    }
+}
+
+/// Escape an identifier for HLSL: ABI-fixed names stay untouched, keywords gain a
+/// trailing `_` (repeated until free), and the empty name becomes `_sh_anon`.
+pub fn hlsl_escape_ident(name: str) -> str {
+    if is_abi_fixed(name) { return name.clone() }
+    if name.len() == 0u64 { return "_sh_anon".clone() }
+    if !hlsl_is_keyword(name) { return name.clone() }
+    let out = "${name}_"
+    while hlsl_is_keyword(out) { out.push("_") }
+    out
+}
+
+// ── HLSL Type Spelling ───────────────────────────────────────────────────────
+
+pub fn hlsl_scalar_type(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "bool".clone()
+        .F32 => "float".clone()
+        .I32 => "int".clone()
+        .U32 => "uint".clone()
+    }
+}
+
+pub fn hlsl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+    if width <= 1u32 { return hlsl_scalar_type(s) }
+    "${hlsl_scalar_type(s)}${fmt_u32(width)}"
+}
+
+fn hlsl_tex_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Texture { dim, arrayed, depth, sampled: _ } => {
+            if depth {
+                match dim {
+                    .D1 => "Texture1D<float>".clone()
+                    .D2 => if arrayed { "Texture2DArray<float>".clone() } else { "Texture2D<float>".clone() }
+                    .D3 => "Texture3D<float>".clone()
+                    .Cube => "TextureCube<float>".clone()
+                }
+            } else {
+                match dim {
+                    .D1 => "Texture1D<float4>".clone()
+                    .D2 => if arrayed { "Texture2DArray<float4>".clone() } else { "Texture2D<float4>".clone() }
+                    .D3 => "Texture3D<float4>".clone()
+                    .Cube => "TextureCube<float4>".clone()
+                }
+            }
+        }
+        _ => "Texture2D<float4>".clone(),
+    }
+}
+
+pub fn hlsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "void".clone()
+        .Scalar(s) => hlsl_scalar_type(s)
+        .Vec { lane, width } => hlsl_vec_type(lane, width.to_u32())
+        // HLSL matrix types are row-major spelled: IR Mat{cols,rows} -> float<rows>x<cols>.
+        .Mat { cols, rows, lane } => "${hlsl_scalar_type(lane)}${fmt_u32(rows.to_u32())}x${fmt_u32(cols.to_u32())}"
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "${hlsl_type_name(m, elem)}[${fmt_u32(n)}]"
+                .None => "${hlsl_type_name(m, elem)}[]",
+            }
+        }
+        .Struct(sid) => hlsl_escape_ident(m.structs[sid.index.to_u64()].name.clone()),
+        .Texture { .. } => hlsl_tex_type_name(m, ty),
+        .Sampler { comparison } => if comparison { "SamplerComparisonState".clone() } else { "SamplerState".clone() },
+        .Atomic(s) => hlsl_scalar_type(s),
+    }
+}
+
+/// Declaration spelling (`<type> <name>` with array brackets attached to the name).
+pub fn hlsl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "${hlsl_decl(m, elem, name)}[${fmt_u32(n)}]"
+                .None => "${hlsl_decl(m, elem, name)}[]",
+            }
+        }
+        _ => "${hlsl_type_name(m, ty)} ${name}",
+    }
+}
+
+pub fn hlsl_scalar_zero(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "false".clone()
+        .F32 => "0.0".clone()
+        .I32 => "0".clone()
+        .U32 => "0u".clone()
+    }
+}
+
+pub fn hlsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "".clone()
+        .Scalar(s) => hlsl_scalar_zero(s)
+        .Vec { lane, width } => {
+            let out = hlsl_vec_type(lane, width.to_u32())
+            out.push("(")
+            out.push(hlsl_scalar_zero(lane))
+            out.push(")")
+            out
+        }
+        .Mat { cols, rows, lane } => {
+            let out = "${hlsl_scalar_type(lane)}${fmt_u32(rows.to_u32())}x${fmt_u32(cols.to_u32())}"
+            out.push("(")
+            out.push(hlsl_scalar_zero(lane))
+            out.push(")")
+            out
+        }
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => {
+                    let out = "{"
+                    let i = 0u32
+                    while i < n {
+                        if i > 0u32 { out.push(", ") }
+                        out.push(hlsl_zero(m, elem))
+                        i += 1u32
+                    }
+                    out.push("}")
+                    out
+                }
+                .None => hlsl_zero(m, elem),
+            }
+        }
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let out = hlsl_escape_ident(sd.name.clone())
+            out.push("(")
+            let i = 0u64
+            while i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(hlsl_zero(m, sd.fields[i].ty))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Texture { .. } => hlsl_tex_type_name(m, ty),
+        .Sampler { .. } => hlsl_type_name(m, ty),
+        .Atomic(s) => hlsl_scalar_zero(s),
+    }
+}
+
+// ── Const Value Spelling ─────────────────────────────────────────────────────
+
+fn hlsl_const_scalar(cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        _ => "0".clone(),
+    }
+}
+
+pub fn hlsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        .Vec(items) => {
+            let out = hlsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(hlsl_const_scalar(items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Mat(items) => {
+            let col_ty = match m.types[ty.index.to_u64()].kind {
+                .Mat { cols: _, rows, lane } => hlsl_vec_type(lane, rows.to_u32()),
+                _ => "float4".clone(),
+            }
+            let out = hlsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(col_ty.clone())
+                out.push("(")
+                match items[i] {
+                    .Vec(comps) => {
+                        let j = 0u64
+                        while j < comps.len() {
+                            if j > 0u64 { out.push(", ") }
+                            out.push(hlsl_const_scalar(comps[j]))
+                            j += 1u64
+                        }
+                    }
+                    _ => out.push(hlsl_const_scalar(items[i])),
+                }
+                out.push(")")
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Array(items) => {
+            let elem = match m.types[ty.index.to_u64()].kind {
+                .Array { elem, len: _ } => elem,
+                _ => ty,
+            }
+            let out = "{"
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(hlsl_const_value(m, elem, items[i]))
+                i += 1u64
+            }
+            out.push("}")
+            out
+        }
+        .Struct(items) => {
+            let sid = match m.types[ty.index.to_u64()].kind {
+                .Struct(sid) => sid,
+                _ => return "".clone(),
+            }
+            let sd = m.structs[sid.index.to_u64()]
+            let out = "{"
+            let i = 0u64
+            while i < items.len() && i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(hlsl_const_value(m, sd.fields[i].ty, items[i]))
+                i += 1u64
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// ── Small Type Queries (HLSL-local copies, no cross-backend coupling) ────────
+
+fn hlsl_ty_struct_sid(m: shader_ir.Module, ty: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+    match m.types[ty.index.to_u64()].kind {
+        .Struct(sid) => .Some(sid)
+        _ => .None,
+    }
+}
+
+fn hlsl_ty_is_vec(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Vec { .. } => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_is_mat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Mat { .. } => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_vec_width(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+    match m.types[ty.index.to_u64()].kind {
+        .Vec { width, .. } => width.to_u32()
+        _ => 1u32,
+    }
+}
+
+fn hlsl_ty_lane(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.Scalar {
+    match m.types[ty.index.to_u64()].kind {
+        .Scalar(s) => s
+        .Vec { lane, .. } => lane
+        .Atomic(s) => s
+        .Mat { lane, .. } => lane
+        _ => .F32,
+    }
+}
+
+fn hlsl_ty_is_bool_scalar(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Scalar(.Bool) => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_is_array(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Array { .. } => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_is_sampler(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Sampler { .. } => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_is_texture(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Texture { .. } => true
+        _ => false,
+    }
+}
+
+fn hlsl_ty_tex_arrayed(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Texture { arrayed, .. } => arrayed
+        _ => false,
+    }
+}
+
+fn hlsl_scalar_family(s: shader_ir.Scalar) -> u8 {
+    match s {
+        .Bool | .F32 => 0u8
+        .U32 => 1u8
+        .I32 => 2u8
+    }
+}
+
+fn hlsl_attr_kind(field: shader_ir.FieldDef, field_ty: shader_ir.TypeId, m: shader_ir.Module) -> u8 {
+    match field.packed {
+        .Some(p) => match p {
+            .Float32 | .Float16 | .Unorm16 | .Snorm16 | .Unorm8 | .Snorm8 => 0u8
+            .Uint32 | .Uint16 | .Uint8 => 1u8
+            .Sint32 | .Sint16 | .Sint8 => 2u8
+        },
+        .None => hlsl_scalar_family(hlsl_ty_lane(m, field_ty)),
+    }
+}
+
+fn hlsl_attr_type_name(kind: u8, width: u32) -> str {
+    let s = if kind == 0u8 { shader_ir.Scalar.F32 } else if kind == 1u8 { shader_ir.Scalar.U32 } else { shader_ir.Scalar.I32 }
+    hlsl_vec_type(s, width)
+}
+
+fn hlsl_needs_flat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    let lane = hlsl_ty_lane(m, ty)
+    lane == .I32 || lane == .U32
+}
+
+// ── Entry Point Resolution (HLSL-local copies) ───────────────────────────────
+
+fn hlsl_find_param_slot(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
+    for i in 0..e.io.inputs.len() {
+        match e.io.inputs[i].source {
+            .Param(k) => if k == pi { return .Some(i.to_u32()) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn hlsl_find_global_by_name(m: shader_ir.Module, name: str) -> Option<u32> {
+    for i in 0..m.globals.len() {
+        if m.globals[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn hlsl_entry_struct_by_flag(m: shader_ir.Module, f: shader_ir.Function, record: bool) -> Option<shader_ir.StructId> {
+    for p in f.params {
+        match hlsl_ty_struct_sid(m, p.ty) {
+            .Some(sid) => {
+                let fl = m.structs[sid.index.to_u64()].flags
+                if (record && fl.record) || (!record && fl.shape) { return .Some(sid) }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..m.globals.len() {
+        match hlsl_ty_struct_sid(m, m.globals[i].ty) {
+            .Some(sid) => {
+                let fl = m.structs[sid.index.to_u64()].flags
+                if (record && fl.record) || (!record && fl.shape) { return .Some(sid) }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn hlsl_entry_varying_sid(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Option<shader_ir.StructId> {
+    if e.io.varyings is .Some(sid) { return .Some(sid) }
+    match hlsl_ty_struct_sid(m, f.result) {
+        .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
+        .None => {}
+    }
+    for p in f.params {
+        match hlsl_ty_struct_sid(m, p.ty) {
+            .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn hlsl_collect_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+    let locs: Vec<u32> = []
+    let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, true) }
+    let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, false) }
+    if rec is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    if sha is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    for slot in e.io.inputs {
+        if slot.builtin is .None {
+            if slot.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    locs
+}
+
+// ── Module Scope: Structs, Consts & Globals ──────────────────────────────────
+
+fn hlsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.structs.len() {
+        if !needs.structs[i] { continue }
+        let sd = m.structs[i]
+        w.push("struct ${hlsl_escape_ident(sd.name.clone())} {\n")
+        for fld in sd.fields {
+            w.push("    ")
+            w.push(hlsl_decl(m, fld.ty, hlsl_escape_ident(fld.name.clone())))
+            w.push(";\n")
+        }
+        w.push("};\n\n")
+    }
+}
+
+fn hlsl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    let any = false
+    for i in 0..m.consts.len() {
+        if !needs.consts[i] { continue }
+        let c = m.consts[i]
+        w.push("static const ")
+        w.push(hlsl_decl(m, c.ty, hlsl_escape_ident(c.name.clone())))
+        w.push(" = ")
+        w.push(hlsl_const_value(m, c.ty, c.value))
+        w.push(";\n")
+        any = true
+    }
+    if any { w.push("\n") }
+}
+
+fn hlsl_binding_of(g: shader_ir.Global, idx: u32) -> shader_ir.Binding {
+    match g.binding {
+        .Some(b) => b
+        .None => shader_ir.Binding { group: 0u32, binding: idx },
+    }
+}
+
+fn hlsl_storage_elem_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.TypeId {
+    match m.types[ty.index.to_u64()].kind {
+        .Array { elem, len: _ } => elem
+        _ => ty,
+    }
+}
+
+fn hlsl_storage_elem_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let et = hlsl_storage_elem_type(m, ty)
+    match m.types[et.index.to_u64()].kind {
+        .Atomic(s) => hlsl_scalar_type(s)
+        _ => hlsl_type_name(m, et),
+    }
+}
+
+fn hlsl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Global(gid) => w.push(hlsl_escape_ident(m.globals[gid.index.to_u64()].name.clone())),
+        .Const(cid) => w.push(hlsl_escape_ident(m.consts[cid.index.to_u64()].name.clone())),
+        .Zero => w.push(hlsl_zero(m, ex.ty)),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~"),
+            }
+            hlsl_expr_const(m, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => {
+            let lhs_ty = m.exprs[lhs.index.to_u64()].ty
+            let rhs_ty = m.exprs[rhs.index.to_u64()].ty
+            if op == .Mul && hlsl_is_mat_mul(m, lhs_ty, rhs_ty) {
+                w.push("mul(")
+                hlsl_expr_const(m, lhs, mut w)
+                w.push(", ")
+                hlsl_expr_const(m, rhs, mut w)
+                w.push(")")
+                return
+            }
+            let sep = match op {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " * "
+                .Div => " / "
+                .Rem => " % "
+                .And => " & "
+                .Or => " | "
+                .Xor => " ^ "
+                .Shl => " << "
+                .Shr => " >> "
+                .Eq => " == "
+                .Ne => " != "
+                .Lt => " < "
+                .Le => " <= "
+                .Gt => " > "
+                .Ge => " >= "
+                .LogicalAnd => " && "
+                .LogicalOr => " || "
+            }
+            w.push("(")
+            hlsl_expr_const(m, lhs, mut w)
+            w.push(sep)
+            hlsl_expr_const(m, rhs, mut w)
+            w.push(")")
+        }
+        .Construct { kind, args } => {
+            match kind {
+                .Vector | .Matrix => {
+                    w.push(hlsl_type_name(m, ex.ty))
+                    w.push("(")
+                    let i = 0u64
+                    while i < args.len() {
+                        if i > 0u64 { w.push(", ") }
+                        hlsl_expr_const(m, args[i], mut w)
+                        i += 1u64
+                    }
+                    w.push(")")
+                }
+                .Array => {
+                    w.push("{")
+                    let i = 0u64
+                    while i < args.len() {
+                        if i > 0u64 { w.push(", ") }
+                        hlsl_expr_const(m, args[i], mut w)
+                        i += 1u64
+                    }
+                    w.push("}")
+                }
+                .Struct(sid) => {
+                    w.push(hlsl_escape_ident(m.structs[sid.index.to_u64()].name.clone()))
+                    w.push("(")
+                    let i = 0u64
+                    while i < args.len() {
+                        if i > 0u64 { w.push(", ") }
+                        hlsl_expr_const(m, args[i], mut w)
+                        i += 1u64
+                    }
+                    w.push(")")
+                }
+            }
+        }
+        _ => w.push(hlsl_zero(m, ex.ty)),
+    }
+}
+
+fn hlsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    // Uniform cbuffers: cbuffer <name>_cb : register(b<b>, space<g>) { <Type> <name>; };
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Uniform { continue }
+        let name = hlsl_escape_ident(g.name.clone())
+        let b = hlsl_binding_of(g, i.to_u32())
+        let decl = hlsl_decl(m, g.ty, name.clone())
+        w.push("cbuffer ${name}_cb : register(b${fmt_u32(b.binding)}, space${fmt_u32(b.group)}) { ${decl}; };\n")
+    }
+    // Storage: StructuredBuffer<Elem> (t) for read, RWStructuredBuffer<Elem> (u) for read_write.
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Storage { continue }
+        let name = hlsl_escape_ident(g.name.clone())
+        let b = hlsl_binding_of(g, i.to_u32())
+        let elem = hlsl_storage_elem_name(m, g.ty)
+        if g.access == .Read {
+            w.push("StructuredBuffer<${elem}> ${name} : register(t${fmt_u32(b.binding)}, space${fmt_u32(b.group)});\n")
+        } else {
+            w.push("RWStructuredBuffer<${elem}> ${name} : register(u${fmt_u32(b.binding)}, space${fmt_u32(b.group)});\n")
+        }
+    }
+    // Private module globals: static <Type> <name> = <init>;
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Private { continue }
+        if hlsl_ty_is_texture(m, g.ty) || hlsl_ty_is_sampler(m, g.ty) { continue }
+        let name = hlsl_escape_ident(g.name.clone())
+        w.push("static ")
+        w.push(hlsl_decl(m, g.ty, name.clone()))
+        w.push(" = ")
+        if g.init is .Some(init) {
+            hlsl_expr_const(m, init, mut w)
+        } else {
+            w.push(hlsl_zero(m, g.ty))
+        }
+        w.push(";\n")
+    }
+    // Workgroup (compute-shared) variables: groupshared <Type> <name>;
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Workgroup { continue }
+        let name = hlsl_escape_ident(g.name.clone())
+        w.push("groupshared ")
+        w.push(hlsl_decl(m, g.ty, name.clone()))
+        w.push(";\n")
+    }
+    // Handles: textures at t<b>, samplers at s<b>.
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Handle { continue }
+        let name = hlsl_escape_ident(g.name.clone())
+        let b = hlsl_binding_of(g, i.to_u32())
+        let k = m.types[g.ty.index.to_u64()].kind
+        match k {
+            .Texture { .. } => {
+                w.push("${hlsl_tex_type_name(m, g.ty)} ${name} : register(t${fmt_u32(b.binding)}, space${fmt_u32(b.group)});\n")
+            }
+            .Sampler { comparison } => {
+                let st = if comparison { "SamplerComparisonState".clone() } else { "SamplerState".clone() }
+                w.push("${st} ${name} : register(s${fmt_u32(b.binding)}, space${fmt_u32(b.group)});\n")
+            }
+            _ => {}
+        }
+    }
+    if hlsl_needs_default_sampler(m) {
+        w.push("SamplerState sh_default_sampler : register(s31, space31);\n")
+    }
+    w.push("\n")
+}
+
+// ── Prelude Helpers & Usage Scans ────────────────────────────────────────────
+
+fn hlsl_has_intrinsic(m: shader_ir.Module, which: shader_ir.Intrinsic) -> bool {
+    for e in m.exprs {
+        match e.kind {
+            .Intrinsic { which: w2, args: _ } => { if w2 == which { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn hlsl_has_atomic_intrinsic(m: shader_ir.Module) -> bool {
+    if hlsl_has_intrinsic(m, .AtomicLoad) { return true }
+    if hlsl_has_intrinsic(m, .AtomicStore) { return true }
+    if hlsl_has_intrinsic(m, .AtomicAdd) { return true }
+    if hlsl_has_intrinsic(m, .AtomicSub) { return true }
+    if hlsl_has_intrinsic(m, .AtomicMin) { return true }
+    if hlsl_has_intrinsic(m, .AtomicMax) { return true }
+    if hlsl_has_intrinsic(m, .AtomicAnd) { return true }
+    if hlsl_has_intrinsic(m, .AtomicOr) { return true }
+    if hlsl_has_intrinsic(m, .AtomicXor) { return true }
+    if hlsl_has_intrinsic(m, .AtomicExchange) { return true }
+    if hlsl_has_intrinsic(m, .AtomicCas) { return true }
+    false
+}
+
+fn hlsl_needs_f2u(m: shader_ir.Module) -> bool {
+    for e in m.exprs {
+        match e.kind {
+            .Convert { value: _, from, kind } => {
+                if kind == .Convert && from != e.ty && hlsl_ty_lane(m, from) == .F32 && hlsl_ty_lane(m, e.ty) == .U32 { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn hlsl_needs_default_sampler(m: shader_ir.Module) -> bool {
+    for e in m.exprs {
+        match e.kind {
+            .Intrinsic { which, args } => {
+                match which {
+                    .TextureSample | .TextureSampleLevel | .TextureSampleBias | .TextureSampleGrad | .TextureSampleCompare | .TextureSampleCompareLevel => {
+                        if hlsl_tex_coord_start(m, args) == 1u64 { return true }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn hlsl_smoothstep_helpers(mut w: Writer) {
+    w.push("float sh_smoothstep(float e0, float e1, float x) {\n")
+    w.push("    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);\n")
+    w.push("    return t * t * (3.0 - 2.0 * t);\n}\n")
+    let i = 2u32
+    while i <= 4u32 {
+        let t = hlsl_vec_type(.F32, i)
+        w.push("${t} sh_smoothstep(${t} e0, ${t} e1, ${t} x) {\n")
+        w.push("    ${t} t = clamp((x - e0) / (e1 - e0), ${t}(0.0), ${t}(1.0));\n")
+        w.push("    return t * t * (${t}(3.0) - ${t}(2.0) * t);\n}\n")
+        i += 1u32
+    }
+    w.push("\n")
+}
+
+fn hlsl_f2u_helpers(mut w: Writer) {
+    w.push("uint sh_f2u32(float x) {\n")
+    w.push("    if (!(x > 0.0)) { return 0u; }\n")
+    w.push("    if (x >= 4294967296.0) { return 4294967295u; }\n")
+    w.push("    return uint(x);\n}\n")
+    w.push("uint2 sh_f2u32(float2 x) { return uint2(sh_f2u32(x.x), sh_f2u32(x.y)); }\n")
+    w.push("uint3 sh_f2u32(float3 x) { return uint3(sh_f2u32(x.x), sh_f2u32(x.y), sh_f2u32(x.z)); }\n")
+    w.push("uint4 sh_f2u32(float4 x) { return uint4(sh_f2u32(x.x), sh_f2u32(x.y), sh_f2u32(x.z), sh_f2u32(x.w)); }\n")
+    w.push("\n")
+}
+
+fn hlsl_atomic_helpers(mut w: Writer) {
+    w.push("uint sh_atomic_add(inout uint dest, uint val) { uint old = 0u; InterlockedAdd(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_add(inout int dest, int val) { int old = 0; InterlockedAdd(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_sub(inout uint dest, uint val) { uint old = 0u; InterlockedAdd(dest, 0u - val, old); return old; }\n")
+    w.push("int sh_atomic_sub(inout int dest, int val) { int old = 0; InterlockedAdd(dest, -val, old); return old; }\n")
+    w.push("uint sh_atomic_min(inout uint dest, uint val) { uint old = 0u; InterlockedMin(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_min(inout int dest, int val) { int old = 0; InterlockedMin(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_max(inout uint dest, uint val) { uint old = 0u; InterlockedMax(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_max(inout int dest, int val) { int old = 0; InterlockedMax(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_and(inout uint dest, uint val) { uint old = 0u; InterlockedAnd(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_and(inout int dest, int val) { int old = 0; InterlockedAnd(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_or(inout uint dest, uint val) { uint old = 0u; InterlockedOr(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_or(inout int dest, int val) { int old = 0; InterlockedOr(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_xor(inout uint dest, uint val) { uint old = 0u; InterlockedXor(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_xor(inout int dest, int val) { int old = 0; InterlockedXor(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_exchange(inout uint dest, uint val) { uint old = 0u; InterlockedExchange(dest, val, old); return old; }\n")
+    w.push("int sh_atomic_exchange(inout int dest, int val) { int old = 0; InterlockedExchange(dest, val, old); return old; }\n")
+    w.push("uint sh_atomic_cas(inout uint dest, uint cmp, uint val) { uint old = 0u; InterlockedCompareExchange(dest, cmp, val, old); return old; }\n")
+    w.push("int sh_atomic_cas(inout int dest, int cmp, int val) { int old = 0; InterlockedCompareExchange(dest, cmp, val, old); return old; }\n")
+    w.push("uint sh_atomic_load(inout uint dest) { uint old = 0u; InterlockedAdd(dest, 0u, old); return old; }\n")
+    w.push("int sh_atomic_load(inout int dest) { int old = 0; InterlockedAdd(dest, 0, old); return old; }\n")
+    w.push("void sh_atomic_store(inout uint dest, uint val) { uint old = 0u; InterlockedExchange(dest, val, old); }\n")
+    w.push("void sh_atomic_store(inout int dest, int val) { int old = 0; InterlockedExchange(dest, val, old); }\n")
+    w.push("\n")
+}
+
+fn hlsl_texdim_helpers(mut w: Writer) {
+    w.push("uint sh_tex_dimensions(Texture1D<float4> tex) { uint w = 0u; tex.GetDimensions(w); return w; }\n")
+    w.push("uint sh_tex_dimensions(Texture1D<float> tex) { uint w = 0u; tex.GetDimensions(w); return w; }\n")
+    w.push("uint2 sh_tex_dimensions(Texture2D<float4> tex) { uint w = 0u; uint h = 0u; tex.GetDimensions(w, h); return uint2(w, h); }\n")
+    w.push("uint2 sh_tex_dimensions(Texture2D<float> tex) { uint w = 0u; uint h = 0u; tex.GetDimensions(w, h); return uint2(w, h); }\n")
+    w.push("uint2 sh_tex_dimensions(Texture2DArray<float4> tex) { uint w = 0u; uint h = 0u; uint elements = 0u; tex.GetDimensions(w, h, elements); return uint2(w, h); }\n")
+    w.push("uint2 sh_tex_dimensions(Texture2DArray<float> tex) { uint w = 0u; uint h = 0u; uint elements = 0u; tex.GetDimensions(w, h, elements); return uint2(w, h); }\n")
+    w.push("uint3 sh_tex_dimensions(Texture3D<float4> tex) { uint w = 0u; uint h = 0u; uint d = 0u; tex.GetDimensions(w, h, d); return uint3(w, h, d); }\n")
+    w.push("uint3 sh_tex_dimensions(Texture3D<float> tex) { uint w = 0u; uint h = 0u; uint d = 0u; tex.GetDimensions(w, h, d); return uint3(w, h, d); }\n")
+    w.push("uint2 sh_tex_dimensions(TextureCube<float4> tex) { uint w = 0u; uint h = 0u; tex.GetDimensions(w, h); return uint2(w, h); }\n")
+    w.push("uint2 sh_tex_dimensions(TextureCube<float> tex) { uint w = 0u; uint h = 0u; tex.GetDimensions(w, h); return uint2(w, h); }\n")
+    w.push("\n")
+}
+
+fn hlsl_prelude_helpers(m: shader_ir.Module, mut w: Writer) {
+    if hlsl_has_intrinsic(m, .Smoothstep) { hlsl_smoothstep_helpers(mut w) }
+    if hlsl_needs_f2u(m) { hlsl_f2u_helpers(mut w) }
+    if hlsl_has_atomic_intrinsic(m) { hlsl_atomic_helpers(mut w) }
+    if hlsl_has_intrinsic(m, .TextureDimensions) { hlsl_texdim_helpers(mut w) }
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+fn hlsl_swizzle_chars(parts: Vec<u8>) -> str {
+    let out = ""
+    for p in parts {
+        match p {
+            0u8 => out.push("x")
+            1u8 => out.push("y")
+            2u8 => out.push("z")
+            _ => out.push("w"),
+        }
+    }
+    out
+}
+
+fn hlsl_is_mat_mul(m: shader_ir.Module, lhs_ty: shader_ir.TypeId, rhs_ty: shader_ir.TypeId) -> bool {
+    let lhs_mat = hlsl_ty_is_mat(m, lhs_ty)
+    let rhs_mat = hlsl_ty_is_mat(m, rhs_ty)
+    if lhs_mat && (rhs_mat || hlsl_ty_is_vec(m, rhs_ty)) { return true }
+    if rhs_mat && hlsl_ty_is_vec(m, lhs_ty) { return true }
+    false
+}
+
+fn hlsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    let cf = m.funcs[func.index.to_u64()]
+    if cf.stage is .Some(_) {
+        w.push("sh_entry_${hlsl_escape_ident(cf.name.clone())}")
+    } else {
+        w.push(hlsl_escape_ident(cf.name.clone()))
+    }
+    w.push("(")
+    let i = 0u64
+    while i < args.len() {
+        if i > 0u64 { w.push(", ") }
+        hlsl_expr(m, f, args[i], mut w)
+        i += 1u64
+    }
+    w.push(")")
+}
+
+pub fn hlsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Local(id) => w.push(hlsl_escape_ident(local_name_raw(f, id))),
+        .Global(gid) => w.push(hlsl_escape_ident(m.globals[gid.index.to_u64()].name.clone())),
+        .Const(cid) => w.push(hlsl_escape_ident(m.consts[cid.index.to_u64()].name.clone())),
+        .Field { base, field } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            let bsid = hlsl_ty_struct_sid(m, base_ty)
+            hlsl_expr(m, f, base, mut w)
+            w.push(".")
+            match bsid {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    if field.to_u64() < sd.fields.len() {
+                        w.push(hlsl_escape_ident(sd.fields[field.to_u64()].name.clone()))
+                    }
+                }
+                .None => w.push("_f${fmt_u32(field)}"),
+            }
+        }
+        .Swizzle { base, parts } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            hlsl_expr(m, f, base, mut w)
+            if hlsl_ty_is_vec(m, base_ty) {
+                w.push(".")
+                w.push(hlsl_swizzle_chars(parts))
+            }
+        }
+        .Index { base, index } => {
+            hlsl_expr(m, f, base, mut w)
+            w.push("[")
+            hlsl_expr(m, f, index, mut w)
+            w.push("]")
+        }
+        .Call { func, args } => hlsl_call(m, f, func, args, mut w),
+        .Intrinsic { which, args } => hlsl_intrinsic(m, f, ex.ty, which, args, mut w),
+        .Convert { value, from, kind } => hlsl_convert(m, f, value, from, ex.ty, kind, mut w),
+        .Construct { kind, args } => hlsl_construct(m, f, kind, args, ex.ty, mut w),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~"),
+            }
+            hlsl_expr(m, f, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => hlsl_binary(m, f, op, lhs, rhs, ex.ty, mut w),
+        .Select { cond, accept, reject } => {
+            let cty = m.exprs[cond.index.to_u64()].ty
+            if hlsl_ty_is_vec(m, cty) && hlsl_ty_lane(m, ex.ty) == .F32 {
+                w.push("lerp(")
+                hlsl_expr(m, f, reject, mut w)
+                w.push(", ")
+                hlsl_expr(m, f, accept, mut w)
+                w.push(", ")
+                hlsl_expr(m, f, cond, mut w)
+                w.push(")")
+            } else {
+                w.push("(")
+                hlsl_expr(m, f, cond, mut w)
+                w.push(" ? ")
+                hlsl_expr(m, f, accept, mut w)
+                w.push(" : ")
+                hlsl_expr(m, f, reject, mut w)
+                w.push(")")
+            }
+        }
+        .Zero => w.push(hlsl_zero(m, ex.ty)),
+    }
+}
+
+fn hlsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+    let lhs_ty = m.exprs[lhs.index.to_u64()].ty
+    let rhs_ty = m.exprs[rhs.index.to_u64()].ty
+    // HLSL rule: `*` is component-wise; matrix products must use mul().
+    if op == .Mul && hlsl_is_mat_mul(m, lhs_ty, rhs_ty) {
+        w.push("mul(")
+        hlsl_expr(m, f, lhs, mut w)
+        w.push(", ")
+        hlsl_expr(m, f, rhs, mut w)
+        w.push(")")
+        let _ = result_ty
+        return
+    }
+    if op == .Shl || op == .Shr {
+        let is_u = hlsl_ty_lane(m, rhs_ty) == .U32
+        w.push("(")
+        hlsl_expr(m, f, lhs, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        if is_u {
+            hlsl_expr(m, f, rhs, mut w)
+            w.push(" & 31u)")
+        } else {
+            w.push("uint(")
+            hlsl_expr(m, f, rhs, mut w)
+            w.push(") & 31u)")
+        }
+        w.push(")")
+        return
+    }
+    let lhs_bool = hlsl_ty_is_bool_scalar(m, lhs_ty)
+    let sep = match op {
+        .Add => " + "
+        .Sub => " - "
+        .Mul => " * "
+        .Div => " / "
+        .Rem => " % "
+        .And => if lhs_bool { " && " } else { " & " }
+        .Or => if lhs_bool { " || " } else { " | " }
+        .Xor => if lhs_bool { " != " } else { " ^ " }
+        .Eq => " == "
+        .Ne => " != "
+        .Lt => " < "
+        .Le => " <= "
+        .Gt => " > "
+        .Ge => " >= "
+        .LogicalAnd => " && "
+        .LogicalOr => " || "
+        .Shl => " << "
+        .Shr => " >> "
+    }
+    w.push("(")
+    hlsl_expr(m, f, lhs, mut w)
+    w.push(sep)
+    hlsl_expr(m, f, rhs, mut w)
+    w.push(")")
+    let _ = result_ty
+}
+
+fn hlsl_convert(m: shader_ir.Module, f: shader_ir.Function, value: shader_ir.ExprId, from: shader_ir.TypeId, to: shader_ir.TypeId, kind: shader_ir.ConvertKind, mut w: Writer) {
+    if from == to {
+        hlsl_expr(m, f, value, mut w)
+        return
+    }
+    if kind == .Bitcast {
+        let fl = hlsl_ty_lane(m, from)
+        let tl = hlsl_ty_lane(m, to)
+        let fw = hlsl_ty_vec_width(m, from)
+        let tw = hlsl_ty_vec_width(m, to)
+        if fw == tw {
+            if fl == .F32 && tl == .U32 { w.push("asuint("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .F32 && tl == .I32 { w.push("asint("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .U32 && tl == .F32 { w.push("asfloat("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .I32 && tl == .F32 { w.push("asfloat("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .U32 && tl == .I32 { w.push("asint("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+            if fl == .I32 && tl == .U32 { w.push("asuint("); hlsl_expr(m, f, value, mut w); w.push(")"); return }
+        }
+        if hlsl_ty_is_array(m, to) { hlsl_expr(m, f, value, mut w); return }
+        w.push(hlsl_type_name(m, to))
+        w.push("(")
+        hlsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    // Saturating float -> uint conversion to match the canonical semantics.
+    let fl = hlsl_ty_lane(m, from)
+    let tl = hlsl_ty_lane(m, to)
+    if fl == .F32 && tl == .U32 {
+        let width = hlsl_ty_vec_width(m, to)
+        if width <= 1u32 {
+            w.push("sh_f2u32(")
+            hlsl_expr(m, f, value, mut w)
+            w.push(")")
+        } else {
+            w.push("${hlsl_vec_type(.U32, width)}(")
+            w.push("sh_f2u32((")
+            hlsl_expr(m, f, value, mut w)
+            w.push(").x), sh_f2u32((")
+            hlsl_expr(m, f, value, mut w)
+            w.push(").y)")
+            if width >= 3u32 {
+                w.push(", sh_f2u32((")
+                hlsl_expr(m, f, value, mut w)
+                w.push(").z)")
+            }
+            if width >= 4u32 {
+                w.push(", sh_f2u32((")
+                hlsl_expr(m, f, value, mut w)
+                w.push(").w)")
+            }
+            w.push(")")
+        }
+        return
+    }
+    if hlsl_ty_is_array(m, to) {
+        hlsl_expr(m, f, value, mut w)
+        return
+    }
+    w.push(hlsl_type_name(m, to))
+    w.push("(")
+    hlsl_expr(m, f, value, mut w)
+    w.push(")")
+}
+
+fn hlsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+    match kind {
+        .Vector | .Matrix => {
+            w.push(hlsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                hlsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Array => {
+            w.push("{")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                hlsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push("}")
+        }
+        .Struct(sid) => {
+            w.push(hlsl_escape_ident(m.structs[sid.index.to_u64()].name.clone()))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                hlsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+    }
+}
+
+fn hlsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+    w.push(name)
+    w.push("(")
+    let i = from
+    while i < args.len() {
+        if i > from { w.push(", ") }
+        hlsl_expr(m, f, args[i], mut w)
+        i += 1u64
+    }
+    w.push(")")
+}
+
+/// Index of the coordinate expression in texture intrinsic args: supports both
+/// `(tex, sampler, coords...)` and `(tex, coords...)`.
+fn hlsl_tex_coord_start(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+    if args.len() >= 3u64 {
+        let a1_ty = m.exprs[args[1u64].index.to_u64()].ty
+        if hlsl_ty_is_sampler(m, a1_ty) { return 2u64 }
+        let a0_ty = m.exprs[args[0u64].index.to_u64()].ty
+        match m.types[a0_ty.index.to_u64()].kind {
+            .Texture { .. } => {
+                let a1_k = m.types[a1_ty.index.to_u64()].kind
+                match a1_k {
+                    .Vec { .. } => return 1u64,
+                    _ => return 2u64,
+                }
+            }
+            _ => return 2u64,
+        }
+    }
+    1u64
+}
+
+fn hlsl_default_sampler_name(m: shader_ir.Module) -> str {
+    for g in m.globals {
+        if hlsl_ty_is_sampler(m, g.ty) { return hlsl_escape_ident(g.name.clone()) }
+    }
+    "sh_default_sampler".clone()
+}
+
+fn hlsl_emit_sampler(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+    if ci == 2u64 && args.len() >= 2u64 {
+        hlsl_expr(m, f, args[1u64], mut w)
+    } else {
+        w.push(hlsl_default_sampler_name(m))
+    }
+}
+
+fn hlsl_emit_tex_coords(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+    let arrayed = hlsl_ty_tex_arrayed(m, tex_ty)
+    let cw = hlsl_ty_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    if arrayed && cw == 2u32 && ci + 1u64 < args.len() {
+        w.push("float3(")
+        hlsl_expr(m, f, args[ci], mut w)
+        w.push(", float(")
+        hlsl_expr(m, f, args[ci + 1u64], mut w)
+        w.push("))")
+    } else {
+        hlsl_expr(m, f, args[ci], mut w)
+    }
+}
+
+fn hlsl_push_float_arg(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+    let ety = m.exprs[e.index.to_u64()].ty
+    if hlsl_ty_lane(m, ety) == .F32 {
+        hlsl_expr(m, f, e, mut w)
+    } else {
+        w.push("float(")
+        hlsl_expr(m, f, e, mut w)
+        w.push(")")
+    }
+}
+
+fn hlsl_emit_compare(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, level_zero: bool, mut w: Writer) {
+    let tex = args[0u64]
+    let tex_ty = m.exprs[tex.index.to_u64()].ty
+    let ci = hlsl_tex_coord_start(m, args)
+    hlsl_expr(m, f, tex, mut w)
+    w.push(if level_zero { ".SampleCmpLevelZero(" } else { ".SampleCmp(" })
+    hlsl_emit_sampler(m, f, args, ci, mut w)
+    w.push(", ")
+    let arrayed = hlsl_ty_tex_arrayed(m, tex_ty)
+    let cw = hlsl_ty_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    if arrayed && cw == 2u32 && ci + 2u64 < args.len() {
+        w.push("float3(")
+        hlsl_expr(m, f, args[ci], mut w)
+        w.push(", float(")
+        hlsl_expr(m, f, args[ci + 1u64], mut w)
+        w.push(")), ")
+        hlsl_push_float_arg(m, f, args[ci + 2u64], mut w)
+    } else if ci + 1u64 < args.len() {
+        hlsl_expr(m, f, args[ci], mut w)
+        w.push(", ")
+        hlsl_push_float_arg(m, f, args[ci + 1u64], mut w)
+    } else {
+        hlsl_expr(m, f, args[ci], mut w)
+        w.push(", 0.0")
+    }
+    w.push(")")
+}
+
+fn hlsl_tex_dim_helper_width(m: shader_ir.Module, tex_ty: shader_ir.TypeId) -> u32 {
+    let k = m.types[tex_ty.index.to_u64()].kind
+    match k {
+        .Texture { dim, arrayed: _, depth: _, sampled: _ } => match dim {
+            .D1 => 1u32
+            .D3 => 3u32
+            _ => 2u32,
+        },
+        _ => 2u32,
+    }
+}
+
+fn hlsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    match which {
+        .Abs => hlsl_named_call(m, f, "abs", args, 0u64, mut w),
+        .Sign => hlsl_named_call(m, f, "sign", args, 0u64, mut w),
+        .Floor => hlsl_named_call(m, f, "floor", args, 0u64, mut w),
+        .Ceil => hlsl_named_call(m, f, "ceil", args, 0u64, mut w),
+        .Fract => hlsl_named_call(m, f, "frac", args, 0u64, mut w),
+        .Trunc => hlsl_named_call(m, f, "trunc", args, 0u64, mut w),
+        .Round => hlsl_named_call(m, f, "round", args, 0u64, mut w),
+        .Sqrt => hlsl_named_call(m, f, "sqrt", args, 0u64, mut w),
+        .InverseSqrt => hlsl_named_call(m, f, "rsqrt", args, 0u64, mut w),
+        .Exp => hlsl_named_call(m, f, "exp", args, 0u64, mut w),
+        .Exp2 => hlsl_named_call(m, f, "exp2", args, 0u64, mut w),
+        .Log => hlsl_named_call(m, f, "log", args, 0u64, mut w),
+        .Log2 => hlsl_named_call(m, f, "log2", args, 0u64, mut w),
+        .Pow => hlsl_named_call(m, f, "pow", args, 0u64, mut w),
+        .Sin => hlsl_named_call(m, f, "sin", args, 0u64, mut w),
+        .Cos => hlsl_named_call(m, f, "cos", args, 0u64, mut w),
+        .Tan => hlsl_named_call(m, f, "tan", args, 0u64, mut w),
+        .Asin => hlsl_named_call(m, f, "asin", args, 0u64, mut w),
+        .Acos => hlsl_named_call(m, f, "acos", args, 0u64, mut w),
+        .Atan => hlsl_named_call(m, f, "atan", args, 0u64, mut w),
+        .Atan2 => hlsl_named_call(m, f, "atan2", args, 0u64, mut w),
+        .Min => hlsl_named_call(m, f, "min", args, 0u64, mut w),
+        .Max => hlsl_named_call(m, f, "max", args, 0u64, mut w),
+        .Clamp => hlsl_named_call(m, f, "clamp", args, 0u64, mut w),
+        .Mix => hlsl_named_call(m, f, "lerp", args, 0u64, mut w),
+        .Step => hlsl_named_call(m, f, "step", args, 0u64, mut w),
+        .Smoothstep => hlsl_named_call(m, f, "sh_smoothstep", args, 0u64, mut w),
+        .Fma => hlsl_named_call(m, f, "mad", args, 0u64, mut w),
+        .Distance => hlsl_named_call(m, f, "distance", args, 0u64, mut w),
+        .Length => hlsl_named_call(m, f, "length", args, 0u64, mut w),
+        .Normalize => hlsl_named_call(m, f, "normalize", args, 0u64, mut w),
+        .Dot => hlsl_named_call(m, f, "dot", args, 0u64, mut w),
+        .Cross => hlsl_named_call(m, f, "cross", args, 0u64, mut w),
+        .Reflect => hlsl_named_call(m, f, "reflect", args, 0u64, mut w),
+        .All => hlsl_named_call(m, f, "all", args, 0u64, mut w),
+        .Any => hlsl_named_call(m, f, "any", args, 0u64, mut w),
+        .Dpdx => hlsl_named_call(m, f, "ddx", args, 0u64, mut w),
+        .Dpdy => hlsl_named_call(m, f, "ddy", args, 0u64, mut w),
+        .Fwidth => hlsl_named_call(m, f, "fwidth", args, 0u64, mut w),
+        .TextureSample => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = hlsl_tex_coord_start(m, args)
+            hlsl_expr(m, f, tex, mut w)
+            w.push(".Sample(")
+            hlsl_emit_sampler(m, f, args, ci, mut w)
+            w.push(", ")
+            hlsl_emit_tex_coords(m, f, tex_ty, args, ci, mut w)
+            w.push(")")
+        }
+        .TextureSampleLevel => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = hlsl_tex_coord_start(m, args)
+            let lvl = args.len() - 1u64
+            hlsl_expr(m, f, tex, mut w)
+            w.push(".SampleLevel(")
+            hlsl_emit_sampler(m, f, args, ci, mut w)
+            w.push(", ")
+            hlsl_emit_tex_coords(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            hlsl_push_float_arg(m, f, args[lvl], mut w)
+            w.push(")")
+        }
+        .TextureSampleBias => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = hlsl_tex_coord_start(m, args)
+            let bias = args.len() - 1u64
+            hlsl_expr(m, f, tex, mut w)
+            w.push(".SampleBias(")
+            hlsl_emit_sampler(m, f, args, ci, mut w)
+            w.push(", ")
+            hlsl_emit_tex_coords(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            hlsl_push_float_arg(m, f, args[bias], mut w)
+            w.push(")")
+        }
+        .TextureSampleGrad => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let ci = hlsl_tex_coord_start(m, args)
+            let n = args.len()
+            hlsl_expr(m, f, tex, mut w)
+            w.push(".SampleGrad(")
+            hlsl_emit_sampler(m, f, args, ci, mut w)
+            w.push(", ")
+            hlsl_emit_tex_coords(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[n - 2u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[n - 1u64], mut w)
+            w.push(")")
+        }
+        .TextureDimensions => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let hw = hlsl_tex_dim_helper_width(m, tex_ty)
+            let rw = hlsl_ty_vec_width(m, result_ty)
+            if rw > hw {
+                w.push("${hlsl_type_name(m, result_ty)}(")
+            }
+            w.push("sh_tex_dimensions(")
+            hlsl_expr(m, f, tex, mut w)
+            w.push(")")
+            if rw > hw {
+                w.push(")")
+            } else if rw == 1u32 && hw > 1u32 {
+                w.push(".x")
+            } else if rw == 2u32 && hw > 2u32 {
+                w.push(".xy")
+            }
+        }
+        .TextureSampleCompare => hlsl_emit_compare(m, f, args, false, mut w),
+        .TextureSampleCompareLevel => hlsl_emit_compare(m, f, args, true, mut w),
+        .Unpack2x16snorm => {
+            w.push("float2(float(asint((")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(") << 16u) >> 16), float(asint(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(") >> 16)) / 32767.0")
+        }
+        .Pack2x16snorm => {
+            w.push("(asuint(int(saturate((")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(").x) * 32767.0)) & 0xffffu) | ((asuint(int(saturate((")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(").y) * 32767.0)) & 0xffffu) << 16u))")
+        }
+        .WorkgroupBarrier => w.push("GroupMemoryBarrierWithGroupSync()"),
+        .StorageBarrier => w.push("DeviceMemoryBarrierWithGroupSync()"),
+        .AtomicLoad => hlsl_named_call(m, f, "sh_atomic_load", args, 0u64, mut w),
+        .AtomicStore => hlsl_named_call(m, f, "sh_atomic_store", args, 0u64, mut w),
+        .AtomicAdd => hlsl_named_call(m, f, "sh_atomic_add", args, 0u64, mut w),
+        .AtomicSub => hlsl_named_call(m, f, "sh_atomic_sub", args, 0u64, mut w),
+        .AtomicMin => hlsl_named_call(m, f, "sh_atomic_min", args, 0u64, mut w),
+        .AtomicMax => hlsl_named_call(m, f, "sh_atomic_max", args, 0u64, mut w),
+        .AtomicAnd => hlsl_named_call(m, f, "sh_atomic_and", args, 0u64, mut w),
+        .AtomicOr => hlsl_named_call(m, f, "sh_atomic_or", args, 0u64, mut w),
+        .AtomicXor => hlsl_named_call(m, f, "sh_atomic_xor", args, 0u64, mut w),
+        .AtomicExchange => hlsl_named_call(m, f, "sh_atomic_exchange", args, 0u64, mut w),
+        .AtomicCas => hlsl_named_call(m, f, "sh_atomic_cas", args, 0u64, mut w),
+    }
+}
+
+// ── Atomics at Statement Level (direct Interlocked* with temp `out`) ─────────
+
+fn hlsl_atomic_which(m: shader_ir.Module, e: shader_ir.ExprId) -> Option<shader_ir.Intrinsic> {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Intrinsic { which, args: _ } => {
+            match which {
+                .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr | .AtomicXor | .AtomicExchange | .AtomicCas => .Some(which),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn hlsl_atomic_dest_ty(m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.TypeId {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Intrinsic { which: _, args } => {
+            if args.len() > 0u64 { return m.exprs[args[0u64].index.to_u64()].ty }
+            shader_ir.TypeId { index: 0u32 }
+        }
+        _ => shader_ir.TypeId { index: 0u32 },
+    }
+}
+
+fn hlsl_emit_interlocked(m: shader_ir.Module, f: shader_ir.Function, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, old_name: str, mut w: Writer) {
+    match which {
+        .AtomicAdd => {
+            w.push("InterlockedAdd(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicSub => {
+            let dest_ty = m.exprs[args[0u64].index.to_u64()].ty
+            w.push("InterlockedAdd(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            if hlsl_ty_lane(m, dest_ty) == .I32 {
+                w.push(", -(")
+                hlsl_expr(m, f, args[1u64], mut w)
+                w.push("), ${old_name})")
+            } else {
+                w.push(", (0u - (")
+                hlsl_expr(m, f, args[1u64], mut w)
+                w.push(")), ${old_name})")
+            }
+        }
+        .AtomicMin => {
+            w.push("InterlockedMin(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicMax => {
+            w.push("InterlockedMax(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicAnd => {
+            w.push("InterlockedAnd(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicOr => {
+            w.push("InterlockedOr(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicXor => {
+            w.push("InterlockedXor(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicExchange | .AtomicStore => {
+            w.push("InterlockedExchange(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicCas => {
+            w.push("InterlockedCompareExchange(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[1u64], mut w)
+            w.push(", ")
+            hlsl_expr(m, f, args[2u64], mut w)
+            w.push(", ${old_name})")
+        }
+        .AtomicLoad => {
+            let dest_ty = m.exprs[args[0u64].index.to_u64()].ty
+            let zero = if hlsl_ty_lane(m, dest_ty) == .I32 { "0".clone() } else { "0u".clone() }
+            w.push("InterlockedAdd(")
+            hlsl_expr(m, f, args[0u64], mut w)
+            w.push(", ${zero}, ${old_name})")
+        }
+        _ => {}
+    }
+}
+
+fn hlsl_emit_interlocked_for_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, old_name: str, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Intrinsic { which, args } => hlsl_emit_interlocked(m, f, which, args, old_name, mut w),
+        _ => {}
+    }
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+fn hlsl_assign_op_text(op: shader_ir.AssignOp) -> str {
+    match op {
+        .Assign => "=".clone()
+        .Add => "+=".clone()
+        .Sub => "-=".clone()
+        .Mul => "*=".clone()
+        .Div => "/=".clone()
+        .Rem => "%=".clone()
+        .And => "&=".clone()
+        .Or => "|=".clone()
+        .Xor => "^=".clone()
+        .Shl => "<<=".clone()
+        .Shr => ">>=".clone()
+    }
+}
+
+fn hlsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+    let tty = m.exprs[target.index.to_u64()].ty
+    let vty = m.exprs[value.index.to_u64()].ty
+    if op == .Mul && hlsl_is_mat_mul(m, tty, vty) {
+        hlsl_expr(m, f, target, mut w)
+        w.push(" = mul(")
+        hlsl_expr(m, f, target, mut w)
+        w.push(", ")
+        hlsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    if op == .Rem {
+        hlsl_expr(m, f, target, mut w)
+        w.push(" = (")
+        hlsl_expr(m, f, target, mut w)
+        w.push(") % (")
+        hlsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    if op == .Shl || op == .Shr {
+        let is_u = hlsl_ty_lane(m, vty) == .U32
+        hlsl_expr(m, f, target, mut w)
+        w.push(" = ")
+        hlsl_expr(m, f, target, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        if is_u {
+            hlsl_expr(m, f, value, mut w)
+            w.push(" & 31u)")
+        } else {
+            w.push("uint(")
+            hlsl_expr(m, f, value, mut w)
+            w.push(") & 31u)")
+        }
+        return
+    }
+    hlsl_expr(m, f, target, mut w)
+    w.push(" ")
+    w.push(hlsl_assign_op_text(op))
+    w.push(" ")
+    hlsl_expr(m, f, value, mut w)
+}
+
+fn hlsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = hlsl_escape_ident(local_name_raw(f, local))
+            let ty = local_ty(f, local)
+            w.push(hlsl_decl(m, ty, name))
+            w.push(" = ")
+            hlsl_expr(m, f, init, mut w)
+        }
+        .Var { local, init } => {
+            let name = hlsl_escape_ident(local_name_raw(f, local))
+            let ty = local_ty(f, local)
+            w.push(hlsl_decl(m, ty, name))
+            w.push(" = ")
+            if init is .Some(e) {
+                hlsl_expr(m, f, e, mut w)
+            } else {
+                w.push(hlsl_zero(m, ty))
+            }
+        }
+        .Assign { target, op, value } => hlsl_assign(m, f, target, op, value, mut w),
+        .Expr(e) => hlsl_expr(m, f, e, mut w),
+        _ => {}
+    }
+}
+
+fn hlsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
+    let blk = m.blocks[b.index.to_u64()]
+    if blk.stmts.len() == 0u64 { return false }
+    let last = m.stmts[blk.stmts[blk.stmts.len() - 1u64].index.to_u64()]
+    match last.kind {
+        .Break | .Continue | .Return { .. } | .Discard => true,
+        .If { cond: _, then_, else_ } => {
+            match else_ {
+                .Some(eb) => hlsl_block_terminates(m, then_) && hlsl_block_terminates(m, eb),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn hlsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = hlsl_escape_ident(local_name_raw(f, local))
+            let ty = local_ty(f, local)
+            match hlsl_atomic_which(m, init) {
+                .Some(which) => {
+                    if which == .AtomicStore {
+                        w.indent(ind)
+                        w.push(hlsl_decl(m, ty, name.clone()))
+                        w.push(" = ")
+                        hlsl_expr(m, f, init, mut w)
+                        w.push(";\n")
+                    } else {
+                        w.indent(ind)
+                        w.push(hlsl_decl(m, ty, name.clone()))
+                        w.push(";\n")
+                        w.indent(ind)
+                        hlsl_emit_interlocked_for_expr(m, f, init, name.clone(), mut w)
+                        w.push(";\n")
+                    }
+                }
+                .None => {
+                    w.indent(ind)
+                    w.push(hlsl_decl(m, ty, name.clone()))
+                    w.push(" = ")
+                    hlsl_expr(m, f, init, mut w)
+                    w.push(";\n")
+                }
+            }
+        }
+        .Var { local, init } => {
+            let name = hlsl_escape_ident(local_name_raw(f, local))
+            let ty = local_ty(f, local)
+            match init {
+                .Some(e) => {
+                    match hlsl_atomic_which(m, e) {
+                        .Some(which) => {
+                            if which == .AtomicStore {
+                                w.indent(ind)
+                                w.push(hlsl_decl(m, ty, name.clone()))
+                                w.push(" = ")
+                                hlsl_expr(m, f, e, mut w)
+                                w.push(";\n")
+                            } else {
+                                w.indent(ind)
+                                w.push(hlsl_decl(m, ty, name.clone()))
+                                w.push(";\n")
+                                w.indent(ind)
+                                hlsl_emit_interlocked_for_expr(m, f, e, name.clone(), mut w)
+                                w.push(";\n")
+                            }
+                        }
+                        .None => {
+                            w.indent(ind)
+                            w.push(hlsl_decl(m, ty, name.clone()))
+                            w.push(" = ")
+                            hlsl_expr(m, f, e, mut w)
+                            w.push(";\n")
+                        }
+                    }
+                }
+                .None => {
+                    w.indent(ind)
+                    w.push(hlsl_decl(m, ty, name.clone()))
+                    w.push(" = ")
+                    w.push(hlsl_zero(m, ty))
+                    w.push(";\n")
+                }
+            }
+        }
+        .Assign { target, op, value } => {
+            let aw = hlsl_atomic_which(m, value)
+            let handled = false
+            if op == .Assign {
+                if aw is .Some(which) {
+                    if which != .AtomicStore {
+                        let dest_ty = hlsl_atomic_dest_ty(m, value)
+                        let k = w.fresh()
+                        let tmp = "_sh_old${fmt_u32(k)}"
+                        w.indent(ind)
+                        w.push("${hlsl_type_name(m, dest_ty)} ${tmp};\n")
+                        w.indent(ind)
+                        hlsl_emit_interlocked_for_expr(m, f, value, tmp.clone(), mut w)
+                        w.push(";\n")
+                        w.indent(ind)
+                        hlsl_expr(m, f, target, mut w)
+                        w.push(" = ${tmp};\n")
+                        handled = true
+                    }
+                }
+            }
+            if !handled {
+                w.indent(ind)
+                hlsl_assign(m, f, target, op, value, mut w)
+                w.push(";\n")
+            }
+        }
+        .Expr(e) => {
+            match hlsl_atomic_which(m, e) {
+                .Some(_) => {
+                    let dest_ty = hlsl_atomic_dest_ty(m, e)
+                    let k = w.fresh()
+                    let tmp = "_sh_old${fmt_u32(k)}"
+                    w.indent(ind)
+                    w.push("${hlsl_type_name(m, dest_ty)} ${tmp};\n")
+                    w.indent(ind)
+                    hlsl_emit_interlocked_for_expr(m, f, e, tmp.clone(), mut w)
+                    w.push(";\n")
+                }
+                .None => {
+                    w.indent(ind)
+                    hlsl_expr(m, f, e, mut w)
+                    w.push(";\n")
+                }
+            }
+        }
+        .If { cond, then_, else_ } => {
+            w.indent(ind)
+            w.push("if (")
+            hlsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            hlsl_block(m, f, then_, mut w, ind + 1u32)
+            w.indent(ind)
+            if else_ is .Some(eb) {
+                w.push("} else {\n")
+                hlsl_block(m, f, eb, mut w, ind + 1u32)
+                w.indent(ind)
+            }
+            w.push("}\n")
+        }
+        .For { init, cond, update, body } => {
+            w.indent(ind)
+            w.push("for (")
+            if init is .Some(is) { hlsl_partial(m, f, is, mut w) }
+            w.push("; ")
+            if cond is .Some(ce) { hlsl_expr(m, f, ce, mut w) }
+            w.push("; ")
+            if update is .Some(us) { hlsl_partial(m, f, us, mut w) }
+            w.push(") {\n")
+            hlsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .While { cond, body } => {
+            w.indent(ind)
+            w.push("while (")
+            hlsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            hlsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Switch { scrutinee, cases } => {
+            let sty = m.exprs[scrutinee.index.to_u64()].ty
+            let is_u = hlsl_ty_lane(m, sty) == .U32
+            w.indent(ind)
+            w.push("switch (")
+            hlsl_expr(m, f, scrutinee, mut w)
+            w.push(") {\n")
+            for c in cases {
+                w.indent(ind + 1u32)
+                if c.is_default {
+                    w.push("default: {\n")
+                } else {
+                    for sel in c.selectors {
+                        if is_u { w.push("case ${fmt_u32(sel.to_u32())}u: ") } else { w.push("case ${fmt_i32(sel)}: ") }
+                    }
+                    w.push("{\n")
+                }
+                hlsl_block(m, f, c.body, mut w, ind + 2u32)
+                if !hlsl_block_terminates(m, c.body) {
+                    w.indent(ind + 2u32)
+                    w.push("break;\n")
+                }
+                w.indent(ind + 1u32)
+                w.push("}\n")
+            }
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Break => { w.indent(ind); w.push("break;\n") }
+        .Continue => { w.indent(ind); w.push("continue;\n") }
+        .Return { value } => {
+            match value {
+                .Some(e) => {
+                    let aw = hlsl_atomic_which(m, e)
+                    let handled = false
+                    if aw is .Some(which) {
+                        if which != .AtomicStore {
+                            let dest_ty = hlsl_atomic_dest_ty(m, e)
+                            let k = w.fresh()
+                            let tmp = "_sh_old${fmt_u32(k)}"
+                            w.indent(ind)
+                            w.push("${hlsl_type_name(m, dest_ty)} ${tmp};\n")
+                            w.indent(ind)
+                            hlsl_emit_interlocked_for_expr(m, f, e, tmp.clone(), mut w)
+                            w.push(";\n")
+                            w.indent(ind)
+                            w.push("return ${tmp};\n")
+                            handled = true
+                        }
+                    }
+                    if !handled {
+                        w.indent(ind)
+                        w.push("return ")
+                        hlsl_expr(m, f, e, mut w)
+                        w.push(";\n")
+                    }
+                }
+                .None => { w.indent(ind); w.push("return;\n") }
+            }
+        }
+        .Discard => { w.indent(ind); w.push("discard;\n") }
+    }
+}
+
+fn hlsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        hlsl_stmt(m, f, s, mut w, ind)
+    }
+}
+
+// ── Helper Functions ─────────────────────────────────────────────────────────
+
+fn hlsl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+    for e in m.entries {
+        if e.func.index == fi { return true }
+    }
+    false
+}
+
+fn hlsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
+    let f = m.funcs[fi.to_u64()]
+    let fname = if hlsl_is_entry_func(m, fi) { "sh_entry_${hlsl_escape_ident(f.name.clone())}" } else { hlsl_escape_ident(f.name.clone()) }
+    w.push("${hlsl_type_name(m, f.result)} ${fname}(")
+    let first = true
+    for p in f.params {
+        if hlsl_ty_is_sampler(m, p.ty) && !first { }
+        if !first { w.push(", ") }
+        first = false
+        if p.by_ref { w.push("inout ") }
+        w.push(hlsl_decl(m, p.ty, hlsl_escape_ident(p.name.clone())))
+    }
+    w.push(") {\n")
+    hlsl_block(m, f, f.body, mut w, 1u32)
+    w.push("}\n\n")
+}
+
+// ── Entry Point Wrappers ─────────────────────────────────────────────────────
+
+fn hlsl_entry_name(stage: shader_ir.Stage) -> str {
+    match stage {
+        .Vertex => "vs_main".clone()
+        .Fragment => "fs_main".clone()
+        .Compute => "cs_main".clone()
+    }
+}
+
+fn hlsl_push_cast(m: shader_ir.Module, ty: shader_ir.TypeId, raw: str, mut w: Writer) {
+    if hlsl_ty_is_array(m, ty) {
+        w.push(raw)
+    } else {
+        w.push("${hlsl_type_name(m, ty)}(")
+        w.push(raw)
+        w.push(")")
+    }
+}
+
+fn hlsl_emit_varying_fields(m: shader_ir.Module, var_sid: Option<shader_ir.StructId>, slots: Vec<shader_ir.IoSlot>, mut w: Writer) {
+    match var_sid {
+        .Some(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            for fld in sd.fields {
+                if fld.builtin is .Some(_) { continue }
+                if fld.location is .Some(loc) {
+                    w.push("    ")
+                    match fld.interp {
+                        .Some(.Flat) => w.push("nointerpolation ")
+                        .Some(.NoPerspective) => w.push("noperspective ")
+                        .None => {
+                            if hlsl_needs_flat(m, fld.ty) { w.push("nointerpolation ") }
+                        }
+                    }
+                    w.push(hlsl_decl(m, fld.ty, "_vs2fs_location${fmt_u32(loc)}"))
+                    w.push(" : TEXCOORD${fmt_u32(loc)};\n")
+                }
+            }
+        }
+        .None => {
+            for slot in slots {
+                if slot.builtin is .None {
+                    if slot.location is .Some(loc) {
+                        w.push("    ")
+                        match slot.interp {
+                            .Some(.Flat) => w.push("nointerpolation ")
+                            .Some(.NoPerspective) => w.push("noperspective ")
+                            .None => {
+                                if hlsl_needs_flat(m, slot.ty) { w.push("nointerpolation ") }
+                            }
+                        }
+                        w.push(hlsl_decl(m, slot.ty, "_vs2fs_location${fmt_u32(loc)}"))
+                        w.push(" : TEXCOORD${fmt_u32(loc)};\n")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hlsl_emit_vs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
+    let var_sid = hlsl_entry_varying_sid(m, e, f)
+    let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+    let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, true) }
+    let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, false) }
+
+    // VSInput: TEXCOORD<loc> attributes plus SV_VertexID / SV_InstanceID builtins.
+    let locs = hlsl_collect_attr_locs(m, e, f)
+    let has_input = locs.len() > 0u64
+    w.push("struct VSInput {\n")
+    for j in 0..locs.len() {
+        let loc = locs[j]
+        let kind = 0u8
+        let width = 1u32
+        let found = false
+        if rec is .Some(sid) {
+            for fld in m.structs[sid.index.to_u64()].fields {
+                if fld.location is .Some(fl) && fl == loc && !found {
+                    kind = hlsl_attr_kind(fld, fld.ty, m)
+                    width = hlsl_ty_vec_width(m, fld.ty)
+                    found = true
+                }
+            }
+        }
+        if sha is .Some(sid) {
+            for fld in m.structs[sid.index.to_u64()].fields {
+                if fld.location is .Some(fl) && fl == loc && !found {
+                    kind = hlsl_attr_kind(fld, fld.ty, m)
+                    width = hlsl_ty_vec_width(m, fld.ty)
+                    found = true
+                }
+            }
+        }
+        for slot in e.io.inputs {
+            if slot.builtin is .None && !found {
+                if slot.location is .Some(fl) && fl == loc {
+                    kind = hlsl_scalar_family(hlsl_ty_lane(m, slot.ty))
+                    width = hlsl_ty_vec_width(m, slot.ty)
+                    found = true
+                }
+            }
+        }
+        w.push("    ${hlsl_attr_type_name(kind, width)} _p2vs_location${fmt_u32(loc)} : TEXCOORD${fmt_u32(loc)};\n")
+    }
+    for pi in 0..f.params.len() {
+        if hlsl_find_param_slot(e, pi.to_u32()) is .Some(si) {
+            let slot = e.io.inputs[si.to_u64()]
+            let p = f.params[pi]
+            match slot.builtin {
+                .Some(.VertexIndex) => {
+                    w.push("    uint ${hlsl_escape_ident(p.name.clone())} : SV_VertexID;\n")
+                    has_input = true
+                }
+                .Some(.InstanceIndex) => {
+                    w.push("    uint ${hlsl_escape_ident(p.name.clone())} : SV_InstanceID;\n")
+                    has_input = true
+                }
+                _ => {}
+            }
+        }
+    }
+    w.push("};\n\n")
+
+    // VSOutput: SV_POSITION plus TEXCOORD<loc> varyings.
+    w.push("struct VSOutput {\n    float4 position : SV_POSITION;\n")
+    hlsl_emit_varying_fields(m, var_sid, e.io.outputs, mut w)
+    w.push("};\n\n")
+
+    if has_input {
+        w.push("VSOutput vs_main(VSInput _sh_in) {\n")
+    } else {
+        w.push("VSOutput vs_main() {\n")
+    }
+    let call_args = ""
+    let pi = 0u32
+    while pi < f.params.len() {
+        let p = f.params[pi.to_u64()]
+        let pn = hlsl_escape_ident(p.name.clone())
+        if pi > 0u32 { call_args.push(", ") }
+        let handled = false
+        if hlsl_find_param_slot(e, pi) is .Some(si) {
+            let slot = e.io.inputs[si.to_u64()]
+            match slot.builtin {
+                .Some(.VertexIndex) | .Some(.InstanceIndex) => {
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ")
+                    hlsl_push_cast(m, p.ty, "_sh_in.${pn}", mut w)
+                    w.push(";\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+                _ => {
+                    if slot.location is .Some(loc) {
+                        w.push("    ")
+                        w.push(hlsl_decl(m, p.ty, pn.clone()))
+                        w.push(" = ")
+                        hlsl_push_cast(m, p.ty, "_sh_in._p2vs_location${fmt_u32(loc)}", mut w)
+                        w.push(";\n")
+                        call_args.push(pn.clone())
+                        handled = true
+                    }
+                }
+            }
+        }
+        if !handled {
+            if hlsl_ty_struct_sid(m, p.ty) is .Some(sid) {
+                let is_buf = (rec is .Some(r) && r == sid) || (sha is .Some(s) && s == sid)
+                if is_buf {
+                    let sd = m.structs[sid.index.to_u64()]
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ${hlsl_escape_ident(sd.name.clone())}(")
+                    let k = 0u64
+                    while k < sd.fields.len() {
+                        if k > 0u64 { w.push(", ") }
+                        let fld = sd.fields[k]
+                        if fld.location is .Some(loc) {
+                            hlsl_push_cast(m, fld.ty, "_sh_in._p2vs_location${fmt_u32(loc)}", mut w)
+                        } else {
+                            w.push(hlsl_zero(m, fld.ty))
+                        }
+                        k += 1u64
+                    }
+                    w.push(");\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            match hlsl_find_global_by_name(m, p.name.clone()) {
+                .Some(gi) => {
+                    call_args.push(hlsl_escape_ident(m.globals[gi.to_u64()].name.clone()))
+                    handled = true
+                }
+                .None => {}
+            }
+        }
+        if !handled { call_args.push(hlsl_zero(m, p.ty)) }
+        pi += 1u32
+    }
+    if has_result {
+        w.push("    ${hlsl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args});\n")
+    } else {
+        w.push("    ${impl_name}(${call_args});\n")
+    }
+    w.push("    VSOutput _sh_o;\n")
+    if has_result {
+        match hlsl_ty_struct_sid(m, f.result) {
+            .Some(sid) => {
+                let sd = m.structs[sid.index.to_u64()]
+                for fld in sd.fields {
+                    let fnm = hlsl_escape_ident(fld.name.clone())
+                    if fld.builtin is .Some(.Position) {
+                        w.push("    _sh_o.position = _sh_r.${fnm};\n")
+                    } else if fld.builtin is .None {
+                        if fld.location is .Some(loc) {
+                            w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                        }
+                    }
+                }
+            }
+            .None => {
+                let placed = false
+                for slot in e.io.outputs {
+                    if slot.source == .Result {
+                        placed = true
+                        if slot.builtin is .Some(.Position) {
+                            w.push("    _sh_o.position = _sh_r;\n")
+                        } else if slot.location is .Some(loc) {
+                            w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r;\n")
+                        }
+                    }
+                }
+                if !placed {
+                    if hlsl_ty_vec_width(m, f.result) == 4u32 {
+                        w.push("    _sh_o.position = _sh_r;\n")
+                    }
+                }
+            }
+        }
+    }
+    w.push("    return _sh_o;\n}\n\n")
+}
+
+fn hlsl_emit_fs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
+    let var_sid = hlsl_entry_varying_sid(m, e, f)
+    let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+
+    let need_ff = false
+    for slot in e.io.inputs {
+        if slot.builtin is .Some(.FrontFacing) { need_ff = true }
+    }
+    if var_sid is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.builtin is .Some(.FrontFacing) { need_ff = true }
+        }
+    }
+
+    // PSInput: SV_POSITION (fragment coordinate), SV_IsFrontFace, TEXCOORD varyings.
+    w.push("struct PSInput {\n    float4 position : SV_POSITION;\n")
+    if need_ff {
+        w.push("    bool front : SV_IsFrontFace;\n")
+    }
+    hlsl_emit_varying_fields(m, var_sid, e.io.inputs, mut w)
+    w.push("};\n\n")
+
+    // PSOutput: SV_TARGET<loc> colour outputs plus SV_Depth when present.
+    w.push("struct PSOutput {\n")
+    let has_out = false
+    match hlsl_ty_struct_sid(m, f.result) {
+        .Some(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            for fld in sd.fields {
+                if fld.is_discard { continue }
+                if fld.builtin is .Some(.FragDepth) {
+                    w.push("    float frag_depth : SV_Depth;\n")
+                    has_out = true
+                } else if fld.builtin is .None {
+                    if fld.location is .Some(loc) {
+                        w.push("    ${hlsl_type_name(m, fld.ty)} _fs2p_location${fmt_u32(loc)} : SV_TARGET${fmt_u32(loc)};\n")
+                        has_out = true
+                    }
+                }
+            }
+        }
+        .None => {
+            for slot in e.io.outputs {
+                if slot.builtin is .Some(.FragDepth) {
+                    w.push("    float frag_depth : SV_Depth;\n")
+                    has_out = true
+                } else if slot.builtin is .None {
+                    let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                    w.push("    ${hlsl_type_name(m, slot.ty)} _fs2p_location${fmt_u32(loc)} : SV_TARGET${fmt_u32(loc)};\n")
+                    has_out = true
+                }
+            }
+        }
+    }
+    if !has_out {
+        w.push("    float4 _fs2p_location0 : SV_TARGET0;\n")
+    }
+    w.push("};\n\n")
+
+    w.push("PSOutput fs_main(PSInput _sh_in) {\n")
+    let call_args = ""
+    let pi = 0u32
+    while pi < f.params.len() {
+        let p = f.params[pi.to_u64()]
+        let pn = hlsl_escape_ident(p.name.clone())
+        if pi > 0u32 { call_args.push(", ") }
+        let handled = false
+        if hlsl_find_param_slot(e, pi) is .Some(si) {
+            let slot = e.io.inputs[si.to_u64()]
+            match slot.builtin {
+                .Some(.FrontFacing) => {
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ")
+                    hlsl_push_cast(m, p.ty, "_sh_in.front", mut w)
+                    w.push(";\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+                .Some(.Position) | .Some(.FragCoord) => {
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ")
+                    hlsl_push_cast(m, p.ty, "_sh_in.position", mut w)
+                    w.push(";\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+                .Some(.FragDepth) => {
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ")
+                    hlsl_push_cast(m, p.ty, "_sh_in.position.z", mut w)
+                    w.push(";\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+                _ => {
+                    if slot.location is .Some(loc) {
+                        w.push("    ")
+                        w.push(hlsl_decl(m, p.ty, pn.clone()))
+                        w.push(" = ")
+                        hlsl_push_cast(m, p.ty, "_sh_in._vs2fs_location${fmt_u32(loc)}", mut w)
+                        w.push(";\n")
+                        call_args.push(pn.clone())
+                        handled = true
+                    }
+                }
+            }
+        }
+        if !handled {
+            if hlsl_ty_struct_sid(m, p.ty) is .Some(sid) {
+                let is_var = match var_sid { .Some(v) => v == sid, .None => false }
+                if is_var {
+                    let sd = m.structs[sid.index.to_u64()]
+                    w.push("    ")
+                    w.push(hlsl_decl(m, p.ty, pn.clone()))
+                    w.push(" = ${hlsl_escape_ident(sd.name.clone())}(")
+                    let k = 0u64
+                    while k < sd.fields.len() {
+                        if k > 0u64 { w.push(", ") }
+                        let fld = sd.fields[k]
+                        if fld.builtin is .Some(.Position) {
+                            w.push("_sh_in.position")
+                        } else if fld.builtin is .Some(.FragCoord) {
+                            w.push("_sh_in.position")
+                        } else if fld.builtin is .Some(.FrontFacing) {
+                            w.push("_sh_in.front")
+                        } else if fld.builtin is .Some(.FragDepth) {
+                            w.push("_sh_in.position.z")
+                        } else if fld.location is .Some(loc) {
+                            hlsl_push_cast(m, fld.ty, "_sh_in._vs2fs_location${fmt_u32(loc)}", mut w)
+                        } else {
+                            w.push(hlsl_zero(m, fld.ty))
+                        }
+                        k += 1u64
+                    }
+                    w.push(");\n")
+                    call_args.push(pn.clone())
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            match hlsl_find_global_by_name(m, p.name.clone()) {
+                .Some(gi) => {
+                    call_args.push(hlsl_escape_ident(m.globals[gi.to_u64()].name.clone()))
+                    handled = true
+                }
+                .None => {}
+            }
+        }
+        if !handled { call_args.push(hlsl_zero(m, p.ty)) }
+        pi += 1u32
+    }
+    if has_result {
+        w.push("    ${hlsl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args});\n")
+    } else {
+        w.push("    ${impl_name}(${call_args});\n")
+    }
+    w.push("    PSOutput _sh_o;\n")
+    if has_result {
+        match hlsl_ty_struct_sid(m, f.result) {
+            .Some(sid) => {
+                let sd = m.structs[sid.index.to_u64()]
+                for fld in sd.fields {
+                    let fnm = hlsl_escape_ident(fld.name.clone())
+                    if fld.is_discard {
+                        w.push("    if (_sh_r.${fnm}) { discard; }\n")
+                    } else if fld.builtin is .Some(.FragDepth) {
+                        w.push("    _sh_o.frag_depth = _sh_r.${fnm};\n")
+                    } else if fld.builtin is .None {
+                        if fld.location is .Some(loc) {
+                            w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                        }
+                    }
+                }
+            }
+            .None => {
+                let placed = false
+                for slot in e.io.outputs {
+                    if slot.source == .Result {
+                        placed = true
+                        let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                        if slot.builtin is .Some(.FragDepth) {
+                            w.push("    _sh_o.frag_depth = _sh_r;\n")
+                        } else {
+                            w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r;\n")
+                        }
+                    }
+                }
+                if !placed {
+                    w.push("    _sh_o._fs2p_location0 = _sh_r;\n")
+                }
+            }
+        }
+    }
+    w.push("    return _sh_o;\n}\n\n")
+}
+
+fn hlsl_builtin_entry_sig(b: shader_ir.Builtin) -> (str, str) {
+    match b {
+        .GlobalInvocationId => ("uint3".clone(), "SV_DispatchThreadID".clone())
+        .LocalInvocationId => ("uint3".clone(), "SV_GroupThreadID".clone())
+        .LocalInvocationIndex => ("uint".clone(), "SV_GroupIndex".clone())
+        .WorkgroupId => ("uint3".clone(), "SV_GroupID".clone())
+        .NumWorkgroups => ("uint3".clone(), "SV_DispatchGroupCount".clone())
+        .VertexIndex => ("uint".clone(), "SV_VertexID".clone())
+        .InstanceIndex => ("uint".clone(), "SV_InstanceID".clone())
+        .FrontFacing => ("bool".clone(), "SV_IsFrontFace".clone())
+        .Position | .FragCoord => ("float4".clone(), "SV_POSITION".clone())
+        .FragDepth => ("float".clone(), "SV_Depth".clone())
+    }
+}
+
+fn hlsl_str_vec_contains(list: Vec<str>, s: str) -> bool {
+    for x in list {
+        if x == s { return true }
+    }
+    false
+}
+
+fn hlsl_emit_cs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
+    let wg = match e.workgroup { .Some(x) => x, .None => [64u32, 1u32, 1u32] }
+    w.push("[numthreads(${fmt_u32(wg[0u64])}, ${fmt_u32(wg[1u64])}, ${fmt_u32(wg[2u64])})]\n")
+    w.push("void cs_main(")
+    let seen: Vec<str> = []
+    let first = true
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        if hlsl_find_param_slot(e, pi.to_u32()) is .Some(si) {
+            let slot = e.io.inputs[si.to_u64()]
+            if slot.builtin is .Some(b) {
+                let (etype, sem) = hlsl_builtin_entry_sig(b)
+                if !hlsl_str_vec_contains(seen, sem.clone()) {
+                    seen.push(sem.clone())
+                    if !first { w.push(", ") }
+                    first = false
+                    w.push("${etype} ${hlsl_escape_ident(p.name.clone())} : ${sem}")
+                }
+            }
+        }
+    }
+    w.push(") {\n")
+    let call_args = ""
+    let pi = 0u32
+    while pi < f.params.len() {
+        let p = f.params[pi.to_u64()]
+        let pn = hlsl_escape_ident(p.name.clone())
+        if pi > 0u32 { call_args.push(", ") }
+        let handled = false
+        if hlsl_find_param_slot(e, pi) is .Some(si) {
+            let slot = e.io.inputs[si.to_u64()]
+            if slot.builtin is .Some(b) {
+                let (etype, _) = hlsl_builtin_entry_sig(b)
+                let ename = pn.clone()
+                let pj = 0u32
+                let mut_found = false
+                while pj < pi {
+                    let pp = f.params[pj.to_u64()]
+                    if hlsl_find_param_slot(e, pj) is .Some(sj) {
+                        let sp = e.io.inputs[sj.to_u64()]
+                        if sp.builtin is .Some(b2) {
+                            if b2 == b && !mut_found {
+                                ename = hlsl_escape_ident(pp.name.clone())
+                                mut_found = true
+                            }
+                        }
+                    }
+                    pj += 1u32
+                }
+                if etype == hlsl_type_name(m, p.ty) {
+                    call_args.push(ename)
+                } else if hlsl_ty_is_array(m, p.ty) {
+                    call_args.push(ename)
+                } else {
+                    call_args.push("${hlsl_type_name(m, p.ty)}(${ename})")
+                }
+                handled = true
+            }
+        }
+        if !handled {
+            match hlsl_find_global_by_name(m, p.name.clone()) {
+                .Some(gi) => {
+                    call_args.push(hlsl_escape_ident(m.globals[gi.to_u64()].name.clone()))
+                    handled = true
+                }
+                .None => {}
+            }
+        }
+        if !handled { call_args.push(hlsl_zero(m, p.ty)) }
+        pi += 1u32
+    }
+    w.push("    ${impl_name}(${call_args});\n}\n\n")
+}
+
+fn hlsl_emit_entry(m: shader_ir.Module, ei: u32, stage: shader_ir.Stage, mut w: Writer) {
+    match stage {
+        .Vertex => hlsl_emit_vs_entry(m, ei, mut w),
+        .Fragment => hlsl_emit_fs_entry(m, ei, mut w),
+        .Compute => hlsl_emit_cs_entry(m, ei, mut w),
+    }
+}
+
+// ── Driver ───────────────────────────────────────────────────────────────────
+
+/// Emit HLSL Shader Model 6.0 source (Windows D3D12) for the first entry point
+/// matching `stage`. Returns the source plus any diagnostics; a missing entry
+/// point fails closed with an empty string and a single error diagnostic.
+pub fn emit_hlsl(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
+    let diags: Vec<shader_ir.Diagnostic> = []
+    let ei = match find_entry(m, stage) {
+        .Some(i) => i,
+        .None => {
+            diags.push(shader_ir.diag_err("no entry point for the requested stage", shader_ir.Span {}))
+            return ("", diags)
+        }
+    }
+    let e = m.entries[ei.to_u64()]
+    let needs = compute_reachable(m, e.func)
+    let w = Writer.new()
+    w.push("// HLSL Shader Model 6.0 generated by bgpu.\n")
+    w.push("// Entry: ${hlsl_entry_name(stage)}.\n\n")
+    hlsl_struct_defs(m, needs, mut w)
+    hlsl_const_defs(m, needs, mut w)
+    hlsl_globals(m, needs, mut w)
+    hlsl_prelude_helpers(m, mut w)
+    let order = func_order(m, needs)
+    for fi in order {
+        hlsl_emit_function(m, fi, mut w)
+    }
+    hlsl_emit_entry(m, ei, stage, mut w)
+    let _ = abi
+    (w.finish(), diags)
+}

@@ -1,0 +1,457 @@
+namespace render_graph
+
+// ---------------------------------------------------------------------------
+// Fixture builders
+// ---------------------------------------------------------------------------
+
+fn tgt(name: str, kind: TargetKind, format: Format, wide: u32, high: u32) -> TargetDesc {
+    TargetDesc { name: name.clone(), kind, format, wide, high }
+}
+
+fn tgt_ext(name: str, kind: TargetKind, format: Format, wide: u32, high: u32) -> TargetDesc {
+    TargetDesc { name: name.clone(), kind, format, wide, high, external: true }
+}
+
+fn rd(t: u32) -> TargetUse {
+    TargetUse { target: t, access: .Read }
+}
+
+fn wr(t: u32) -> TargetUse {
+    TargetUse { target: t, access: .Write }
+}
+
+fn mk_pass(name: str, kind: PassKind, reads: [TargetUse], writes: [TargetUse]) -> PassDesc {
+    let rv: Vec<TargetUse> = []
+    for u in reads {
+        rv.push(u)
+    }
+    let wv: Vec<TargetUse> = []
+    for u in writes {
+        wv.push(u)
+    }
+    PassDesc { name: name.clone(), kind, reads: rv, writes: wv }
+}
+
+/// The canonical 3D frame, declared shuffled (Post, Present, Clusters,
+/// Shadow, Main). Targets: 0 shadow depth, 1 HDR, 2 main depth,
+/// 3 cluster storage, 4 LDR, 5 swapchain (external).
+fn canonical_graph() -> RenderGraph {
+    let g = RenderGraph.new()
+    let shadow = g.add_target(tgt("shadow", .Depth, .Depth32F, 2048u32, 2048u32))
+    let hdr = g.add_target(tgt("hdr", .Color, .Rgba16F, 1920u32, 1080u32))
+    let depth = g.add_target(tgt("depth", .Depth, .Depth32F, 1920u32, 1080u32))
+    let cluster = g.add_target(tgt("cluster", .Storage, .R32F, 512u32, 512u32))
+    let ldr = g.add_target(tgt("ldr", .Color, .Rgba8, 1920u32, 1080u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 1920u32, 1080u32))
+
+    let post = mk_pass("Post", .Render, [rd(hdr), rd(cluster)], [wr(ldr)])
+    post.shader = 4u32
+    post.mesh = 43u32
+    let present = mk_pass("Present", .Present, [rd(ldr)], [wr(swap)])
+    let clusters = mk_pass("Clusters", .Compute, [rd(hdr)], [wr(cluster)])
+    clusters.shader = 3u32
+    clusters.groups = [32u32, 18u32, 1u32]
+    let shadow_pass = mk_pass("Shadow", .ShadowDepth, [], [wr(shadow)])
+    shadow_pass.shader = 1u32
+    shadow_pass.mesh = 7u32
+    let main = mk_pass("Main", .Render, [rd(shadow)], [wr(hdr), wr(depth)])
+    main.shader = 2u32
+    main.mesh = 42u32
+
+    let _ = g.add_pass(post)
+    let _ = g.add_pass(present)
+    let _ = g.add_pass(clusters)
+    let _ = g.add_pass(shadow_pass)
+    let _ = g.add_pass(main)
+    g
+}
+
+fn order_names(g: RenderGraph, order: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pi in order {
+        out.push(g.passes[pi].name.clone())
+    }
+    out
+}
+
+fn has_diag(diags: Vec<GDiag>, needle: str) -> bool {
+    for d in diags {
+        if d.message.contains(needle) { return true }
+    }
+    false
+}
+
+fn has_error_diag(diags: Vec<GDiag>, pass: u32, needle: str) -> bool {
+    for d in diags {
+        if d.is_error && d.pass == pass && d.message.contains(needle) { return true }
+    }
+    false
+}
+
+fn trace_contains(trace: Vec<str>, needle: str) -> bool {
+    for s in trace {
+        if s == needle { return true }
+    }
+    false
+}
+
+fn trace_index_of(trace: Vec<str>, needle: str) -> u64 {
+    for i in 0..trace.len() {
+        if trace[i] == needle { return i }
+    }
+    trace.len()
+}
+
+fn alloc_slot(allocs: Vec<Allocation>, target: u32) -> u32 {
+    for a in allocs {
+        if a.target == target { return a.slot }
+    }
+    4294967295u32
+}
+
+fn transitions_continuous(c: CompiledGraph) -> bool {
+    let last_to = Vec.filled<TargetState>(64u64, .Undefined)
+    let seen = Vec.filled<bool>(64u64, false)
+    for tr in c.transitions {
+        if tr.target.to_u64() >= 64u64 { return false }
+        if tr.from_state != last_to[tr.target] { return false }
+        last_to[tr.target] = tr.to_state
+        seen[tr.target] = true
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Canonical frame: shuffled declaration -> exact dependency order
+// ---------------------------------------------------------------------------
+
+test "canonical 3d frame topo sorts shuffled declarations" {
+    let g = canonical_graph()
+    let (order, diags) = topo_sort(g)
+    assert diags.len() == 0u64
+    assert order.len() == 5u64
+    // Declaration order was Post(0), Present(1), Clusters(2), Shadow(3), Main(4).
+    assert order[0u64] == 3u32
+    assert order[1u64] == 4u32
+    assert order[2u64] == 2u32
+    assert order[3u64] == 0u32
+    assert order[4u64] == 1u32
+    let names = order_names(g, order)
+    assert names[0u64] == "Shadow"
+    assert names[1u64] == "Main"
+    assert names[2u64] == "Clusters"
+    assert names[3u64] == "Post"
+    assert names[4u64] == "Present"
+
+    let c = compile(g)
+    assert c.diagnostics.len() == 0u64
+    assert c.order.len() == 5u64
+    assert c.order[0u64] == 3u32 && c.order[1u64] == 4u32 && c.order[2u64] == 2u32
+    assert c.order[3u64] == 0u32 && c.order[4u64] == 1u32
+    assert c.culled.len() == 5u64
+    for i in 0..5u64 {
+        assert !c.culled[i]
+    }
+    assert transitions_continuous(c)
+    let vd = verify_sim(g, c)
+    assert vd.len() == 0u64
+}
+
+test "canonical 3d frame driver trace and transitions" {
+    let g = canonical_graph()
+    let c = compile(g)
+    assert c.transitions.len() == 11u64
+    assert c.allocations.len() == 6u64
+    // External swapchain never aliases the same-sized LDR target.
+    assert alloc_slot(c.allocations, 5u32) != alloc_slot(c.allocations, 4u32)
+    // Cluster storage size: 512*512*R32F(4).
+    let cluster_size: u32 = 0u32
+    for a in c.allocations {
+        if a.target == 3u32 { cluster_size = a.size_bytes }
+    }
+    assert cluster_size == 1048576u32
+
+    let sim = DriverSim { trace: [] }
+    execute(mut sim, g, c)
+    assert sim.trace.len() == 34u64
+    assert sim.trace[0u64] == "begin_frame"
+    assert sim.trace[33u64] == "end_frame"
+    assert sim.trace[1u64] == "transition:0:Undefined->DepthWrite"
+    assert sim.trace[2u64] == "pass:Shadow"
+    assert sim.trace[4u64] == "draw:7"
+    assert trace_contains(sim.trace, "transition:0:DepthWrite->SampledRead")
+    assert trace_contains(sim.trace, "transition:1:Undefined->ColorWrite")
+    assert trace_contains(sim.trace, "transition:1:ColorWrite->StorageRead")
+    assert trace_contains(sim.trace, "transition:3:Undefined->StorageWrite")
+    assert trace_contains(sim.trace, "transition:1:StorageRead->SampledRead")
+    assert trace_contains(sim.trace, "transition:3:StorageWrite->StorageRead")
+    assert trace_contains(sim.trace, "transition:4:ColorWrite->TransferRead")
+    assert trace_contains(sim.trace, "transition:5:Undefined->Present")
+    assert trace_contains(sim.trace, "bind:0:0")
+    assert trace_contains(sim.trace, "bind:2:2")
+    assert trace_contains(sim.trace, "dispatch:3:32,18,1")
+    assert trace_contains(sim.trace, "draw:42")
+    assert trace_contains(sim.trace, "draw:43")
+    assert trace_contains(sim.trace, "copy:4->5")
+    let i_shadow = trace_index_of(sim.trace, "pass:Shadow")
+    let i_main = trace_index_of(sim.trace, "pass:Main")
+    let i_clusters = trace_index_of(sim.trace, "pass:Clusters")
+    let i_post = trace_index_of(sim.trace, "pass:Post")
+    let i_present = trace_index_of(sim.trace, "pass:Present")
+    assert i_shadow < i_main && i_main < i_clusters && i_clusters < i_post && i_post < i_present
+}
+
+// ---------------------------------------------------------------------------
+// Dead-pass culling
+// ---------------------------------------------------------------------------
+
+test "dead offscreen passes are culled, live chain preserved" {
+    let g = RenderGraph.new()
+    let a = g.add_target(tgt("a", .Color, .Rgba8, 64u32, 64u32))
+    let b = g.add_target(tgt("b", .Color, .Rgba8, 64u32, 64u32))
+    let cc = g.add_target(tgt("c", .Color, .Rgba8, 64u32, 64u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Src", .Render, [], [wr(a)]))
+    let _ = g.add_pass(mk_pass("Dead", .Render, [], [wr(b)]))
+    let _ = g.add_pass(mk_pass("DeadUse", .Render, [rd(b)], [wr(cc)]))
+    let _ = g.add_pass(mk_pass("Present", .Present, [rd(a)], [wr(swap)]))
+
+    let culled = cull_dead_passes(g)
+    assert culled.len() == 4u64
+    assert !culled[0u64] && culled[1u64] && culled[2u64] && !culled[3u64]
+
+    let c = compile(g)
+    assert c.diagnostics.len() == 0u64
+    assert c.order.len() == 2u64
+    assert c.order[0u64] == 0u32 && c.order[1u64] == 3u32
+    assert c.culled[1u64] && c.culled[2u64]
+    // Culled passes' private targets get no allocation.
+    assert c.allocations.len() == 2u64
+    let vd = verify_sim(g, c)
+    assert vd.len() == 0u64
+
+    let sim = DriverSim { trace: [] }
+    execute(mut sim, g, c)
+    assert trace_contains(sim.trace, "pass:Src")
+    assert trace_contains(sim.trace, "pass:Present")
+    assert !trace_contains(sim.trace, "pass:Dead")
+    assert !trace_contains(sim.trace, "pass:DeadUse")
+}
+
+// ---------------------------------------------------------------------------
+// Cycle detection
+// ---------------------------------------------------------------------------
+
+fn two_cycle_graph() -> RenderGraph {
+    let g = RenderGraph.new()
+    let x = g.add_target(tgt("x", .Color, .Rgba8, 64u32, 64u32))
+    let y = g.add_target(tgt("y", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Alpha", .Render, [rd(y)], [wr(x)]))
+    let _ = g.add_pass(mk_pass("Beta", .Render, [rd(x)], [wr(y)]))
+    g
+}
+
+test "cycle detection names a pass in the cycle" {
+    // 2-pass cycle via topo_sort.
+    let g2 = two_cycle_graph()
+    let (_, diags2) = topo_sort(g2)
+    assert diags2.len() >= 1u64
+    assert diags2[0u64].is_error
+    assert has_diag(diags2, "cycle")
+    let p2 = diags2[0u64].pass
+    assert p2 == 0u32 || p2 == 1u32
+    let nm2 = g2.passes[p2].name.clone()
+    assert diags2[0u64].message.contains(nm2)
+
+    // compile() over the live cycle (Present feeds Beta) also reports it.
+    let g2p = two_cycle_graph()
+    let swap = g2p.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g2p.add_pass(mk_pass("Present", .Present, [rd(0u32)], [wr(swap)]))
+    let c2 = compile(g2p)
+    assert has_diag(c2.diagnostics, "cycle")
+
+    // 3-pass cycle: A writes x reads z; B writes y reads x; C writes z reads y.
+    let g3 = RenderGraph.new()
+    let x = g3.add_target(tgt("x", .Color, .Rgba8, 64u32, 64u32))
+    let y = g3.add_target(tgt("y", .Color, .Rgba8, 64u32, 64u32))
+    let z = g3.add_target(tgt("z", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g3.add_pass(mk_pass("A", .Render, [rd(z)], [wr(x)]))
+    let _ = g3.add_pass(mk_pass("B", .Render, [rd(x)], [wr(y)]))
+    let _ = g3.add_pass(mk_pass("C", .Render, [rd(y)], [wr(z)]))
+    let (_, diags3) = topo_sort(g3)
+    assert diags3.len() >= 1u64
+    assert diags3[0u64].is_error
+    assert has_diag(diags3, "cycle")
+    assert diags3[0u64].pass == 0u32 || diags3[0u64].pass == 1u32 || diags3[0u64].pass == 2u32
+}
+
+// ---------------------------------------------------------------------------
+// Hazards
+// ---------------------------------------------------------------------------
+
+test "hazard same-pass feedback is rejected" {
+    let g = RenderGraph.new()
+    let hdr = g.add_target(tgt("hdr", .Color, .Rgba16F, 64u32, 64u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Feedback", .Render, [rd(hdr)], [wr(hdr)]))
+    let _ = g.add_pass(mk_pass("Present", .Present, [rd(hdr)], [wr(swap)]))
+
+    let ord: Vec<u32> = [0u32, 1u32]
+    let diags = hazard_check(g, ord)
+    assert has_error_diag(diags, 0u32, "feedback")
+
+    let c = compile(g)
+    assert has_error_diag(c.diagnostics, 0u32, "feedback")
+}
+
+test "hazard read-before-write is rejected unless external" {
+    let g = RenderGraph.new()
+    let ghost = g.add_target(tgt("ghost", .Color, .Rgba8, 64u32, 64u32))
+    let out = g.add_target(tgt("out", .Color, .Rgba8, 64u32, 64u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Reader", .Render, [rd(ghost)], [wr(out)]))
+    let _ = g.add_pass(mk_pass("Present", .Present, [rd(out)], [wr(swap)]))
+
+    let ord: Vec<u32> = [0u32, 1u32]
+    let diags = hazard_check(g, ord)
+    assert has_error_diag(diags, 0u32, "read-before-write")
+    let c = compile(g)
+    assert has_error_diag(c.diagnostics, 0u32, "read-before-write")
+
+    // Same shape with an external ghost: reading it before any write is legal.
+    let g2 = RenderGraph.new()
+    let ghost2 = g2.add_target(tgt_ext("ghost", .Color, .Rgba8, 64u32, 64u32))
+    let out2 = g2.add_target(tgt("out", .Color, .Rgba8, 64u32, 64u32))
+    let swap2 = g2.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g2.add_pass(mk_pass("Reader", .Render, [rd(ghost2)], [wr(out2)]))
+    let _ = g2.add_pass(mk_pass("Present", .Present, [rd(out2)], [wr(swap2)]))
+    let diags2 = hazard_check(g2, ord)
+    assert diags2.len() == 0u64
+}
+
+test "hazard duplicate writes in one pass are rejected" {
+    let g = RenderGraph.new()
+    let out = g.add_target(tgt("out", .Color, .Rgba8, 64u32, 64u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Dup", .Render, [], [wr(out), wr(out)]))
+    let _ = g.add_pass(mk_pass("Present", .Present, [rd(out)], [wr(swap)]))
+
+    let ord: Vec<u32> = [0u32, 1u32]
+    let diags = hazard_check(g, ord)
+    assert has_error_diag(diags, 0u32, "duplicate")
+}
+
+// ---------------------------------------------------------------------------
+// Transient aliasing: sequential ping-pong reuse; external/depth never alias
+// ---------------------------------------------------------------------------
+
+test "transient aliasing reuses slot for disjoint targets only" {
+    let g = RenderGraph.new()
+    let a = g.add_target(tgt("ping", .Color, .Rgba16F, 512u32, 512u32))
+    let b = g.add_target(tgt("pong", .Color, .Rgba16F, 512u32, 512u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 512u32, 512u32))
+    let dep_a = g.add_target(tgt("depthPing", .Depth, .Depth32F, 512u32, 512u32))
+    let dep_b = g.add_target(tgt("depthPong", .Depth, .Depth32F, 512u32, 512u32))
+    let screen = g.add_target(tgt_ext("screen2", .Color, .Rgba16F, 512u32, 512u32))
+
+    let _ = g.add_pass(mk_pass("SrcPing", .Render, [], [wr(a), wr(dep_a)]))
+    let _ = g.add_pass(mk_pass("BlurPing", .Render, [rd(a)], [wr(swap)]))
+    let _ = g.add_pass(mk_pass("SrcPong", .Render, [], [wr(b), wr(dep_b)]))
+    let _ = g.add_pass(mk_pass("BlurPong", .Render, [rd(b)], [wr(screen)]))
+
+    let ord: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let allocs = allocate_targets(g, ord)
+    assert allocs.len() == 6u64
+    // Disjoint lifetimes ([0,1] vs [2,3]), same kind+format+size: one slot.
+    assert alloc_slot(allocs, a) == alloc_slot(allocs, b)
+    // Depth targets never share, even with disjoint identical depth targets.
+    assert alloc_slot(allocs, dep_a) != alloc_slot(allocs, dep_b)
+    assert alloc_slot(allocs, dep_a) != alloc_slot(allocs, a)
+    // External targets never share, even with an identical disjoint transient.
+    assert alloc_slot(allocs, screen) != alloc_slot(allocs, a)
+    assert alloc_slot(allocs, screen) != alloc_slot(allocs, b)
+    assert alloc_slot(allocs, swap) != alloc_slot(allocs, a)
+    let a_size: u32 = 0u32
+    for al in allocs {
+        if al.target == a { a_size = al.size_bytes }
+    }
+    assert a_size == 2097152u32
+
+    let c = compile(g)
+    assert c.diagnostics.len() == 0u64
+    let vd = verify_sim(g, c)
+    assert vd.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Copy pass, format sizes, frozen names, empty graph
+// ---------------------------------------------------------------------------
+
+test "copy pass transfers between targets" {
+    let g = RenderGraph.new()
+    let a = g.add_target(tgt("a", .Color, .Rgba8, 64u32, 64u32))
+    let b = g.add_target(tgt("b", .Color, .Rgba8, 64u32, 64u32))
+    let swap = g.add_target(tgt_ext("swap", .Color, .Rgba8, 64u32, 64u32))
+    let _ = g.add_pass(mk_pass("Src", .Render, [], [wr(a)]))
+    let _ = g.add_pass(mk_pass("Blit", .Copy, [rd(a)], [wr(b)]))
+    let _ = g.add_pass(mk_pass("Present", .Present, [rd(b)], [wr(swap)]))
+
+    let c = compile(g)
+    assert c.diagnostics.len() == 0u64
+    assert c.order.len() == 3u64
+    let vd = verify_sim(g, c)
+    assert vd.len() == 0u64
+
+    let sim = DriverSim { trace: [] }
+    execute(mut sim, g, c)
+    assert trace_contains(sim.trace, "transition:0:ColorWrite->TransferRead")
+    assert trace_contains(sim.trace, "copy:0->1")
+    assert trace_contains(sim.trace, "copy:1->2")
+}
+
+test "format byte sizes and target sizes" {
+    assert format_bytes_per_pixel(.Rgba8) == 4u32
+    assert format_bytes_per_pixel(.Rgba16F) == 8u32
+    assert format_bytes_per_pixel(.Rg16F) == 4u32
+    assert format_bytes_per_pixel(.R32F) == 4u32
+    assert format_bytes_per_pixel(.Depth32F) == 4u32
+    assert format_bytes_per_pixel(.Depth24) == 4u32
+
+    let hdr = TargetDesc { name: "hdr", kind: .Color, format: .Rgba16F, wide: 1920u32, high: 1080u32 }
+    assert target_size_bytes(hdr) == 16588800u32
+    let shadow = TargetDesc { name: "shadow", kind: .Depth, format: .Depth32F, wide: 2048u32, high: 2048u32 }
+    assert target_size_bytes(shadow) == 16777216u32
+    let msaa = TargetDesc { name: "msaa", kind: .Color, format: .Rgba16F, wide: 512u32, high: 512u32, samples: 2u32 }
+    assert target_size_bytes(msaa) == 4194304u32
+}
+
+test "driver sim enum names are frozen" {
+    assert state_name(.Undefined) == "Undefined"
+    assert state_name(.ColorWrite) == "ColorWrite"
+    assert state_name(.DepthWrite) == "DepthWrite"
+    assert state_name(.SampledRead) == "SampledRead"
+    assert state_name(.StorageRead) == "StorageRead"
+    assert state_name(.StorageWrite) == "StorageWrite"
+    assert state_name(.TransferRead) == "TransferRead"
+    assert state_name(.Present) == "Present"
+    assert kind_name(.Render) == "Render"
+    assert kind_name(.ShadowDepth) == "ShadowDepth"
+    assert kind_name(.Compute) == "Compute"
+    assert kind_name(.Copy) == "Copy"
+    assert kind_name(.Present) == "Present"
+}
+
+test "empty graph compiles clean" {
+    let g = RenderGraph.new()
+    let c = compile(g)
+    assert c.order.len() == 0u64
+    assert c.culled.len() == 0u64
+    assert c.transitions.len() == 0u64
+    assert c.allocations.len() == 0u64
+    assert c.diagnostics.len() == 0u64
+    let vd = verify_sim(g, c)
+    assert vd.len() == 0u64
+    let (o2, d2) = topo_sort(g)
+    assert o2.len() == 0u64 && d2.len() == 0u64
+    assert cull_dead_passes(g).len() == 0u64
+}

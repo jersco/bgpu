@@ -1,0 +1,1631 @@
+/// Unit and end-to-end CPU shader tests for the `gpu` prelude (`pkg/gpu_dsl`).
+///
+/// Everything here runs under `blood test` with `caps: []`: the same `.blood` shader bodies that
+/// `pkg/shader` compiles to GLSL / MSL / WGSL execute on the CPU against the `gpu` stubs.
+namespace gpu.dsl_test
+
+// ── Test helpers ─────────────────────────────────────────────────────────────
+
+fn near1(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+fn lo2(v: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(v, 0u64) }
+fn hi2(v: simd<f32, 2>) -> f32 { std.simd.f32x2.lane(v, 1u64) }
+
+fn near2(a: simd<f32, 2>, b: simd<f32, 2>, tol: f32) -> bool {
+    near1(std.simd.f32x2.lane(a, 0u64), std.simd.f32x2.lane(b, 0u64), tol)
+        && near1(std.simd.f32x2.lane(a, 1u64), std.simd.f32x2.lane(b, 1u64), tol)
+}
+
+fn near3(a: gpu.Vec3, b: gpu.Vec3, tol: f32) -> bool {
+    near1(a.x, b.x, tol) && near1(a.y, b.y, tol) && near1(a.z, b.z, tol)
+}
+
+fn near4(a: simd<f32, 4>, b: simd<f32, 4>, tol: f32) -> bool {
+    near1(gpu.x(a), gpu.x(b), tol) && near1(gpu.y(a), gpu.y(b), tol)
+        && near1(gpu.z(a), gpu.z(b), tol) && near1(gpu.w(a), gpu.w(b), tol)
+}
+
+// ── Attribute stubs ──────────────────────────────────────────────────────────
+
+/// Exercises every `@gpu.*` attribute stub in one place, so removing or renaming a stub is a
+/// compile error rather than a surprise in a downstream shader package.
+@derive(Copy)
+pub struct AttributeProbe {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub first: f32
+    @gpu.location(1) @gpu.packed(unorm8) pub packed_colour: simd<f32, 4>
+    @gpu.location(2) @gpu.interpolate(flat) pub flat_varying: f32
+    @gpu.group(0) @gpu.binding(3) pub uniform_index: u32
+    @gpu.storage(read_write) pub count: u32
+    @gpu.workgroup pub tile: u32
+}
+
+test "attribute stubs resolve and echo their arguments" {
+    assert gpu.location(4u64) == 4u64
+    assert gpu.builtin(1u64) == 1u64
+    assert gpu.interpolate(2u64) == 2u64
+    assert gpu.packed(3u64) == 3u64
+    assert gpu.group(0u64) == 0u64
+    assert gpu.binding(3u64) == 3u64
+    assert gpu.storage(5u64) == 5u64
+    assert gpu.workgroup(6u64) == 6u64
+    assert gpu.workgroup_size(64u64, 1u64, 1u64) == 64u64
+    assert gpu.workgroup_size(8u64, 8u64, 1u64) == 8u64
+    assert gpu.discard() == 0u64
+
+    let p = AttributeProbe {
+        position: gpu.v4s(1.0)
+        first: 0.5
+        packed_colour: gpu.v4s(1.0)
+        flat_varying: 2.0
+        uniform_index: 3u32
+        count: 4u32
+        tile: 5u32
+    }
+    assert p.first == 0.5 && p.uniform_index == 3u32 && p.count == 4u32 && p.tile == 5u32
+}
+
+// ── Vec3 ─────────────────────────────────────────────────────────────────────
+
+test "Vec3 arithmetic, geometry and component ops" {
+    let a = gpu.v3(1.0, 2.0, 3.0)
+    let b = gpu.v3(4.0, -5.0, 6.0)
+    assert a.x == 1.0 && a.y == 2.0 && a.z == 3.0
+    assert near3(gpu.v3s(2.5), gpu.v3(2.5, 2.5, 2.5), 0.0)
+
+    assert near3(a.add(b), gpu.v3(5.0, -3.0, 9.0), 1e-6)
+    assert near3(a.sub(b), gpu.v3(-3.0, 7.0, -3.0), 1e-6)
+    assert near3(a.mul(b), gpu.v3(4.0, -10.0, 18.0), 1e-6)
+    assert near3(a.scale(3.0), gpu.v3(3.0, 6.0, 9.0), 1e-6)
+    assert near3(a.neg(), gpu.v3(-1.0, -2.0, -3.0), 0.0)
+
+    // dot and length: (3, 4, 12) has length 13.
+    let l = gpu.v3(3.0, 4.0, 12.0)
+    assert near1(l.dot(l), 169.0, 1e-4)
+    assert near1(l.length(), 13.0, 1e-5)
+    assert near1(a.dot(b), 12.0, 1e-6)
+    assert near1(gpu.v3(1.0, 2.0, 3.0).distance(gpu.v3(1.0, 2.0, 0.0)), 3.0, 1e-5)
+
+    // Right-handed cross product.
+    assert near3(gpu.v3(1.0, 0.0, 0.0).cross(gpu.v3(0.0, 1.0, 0.0)), gpu.v3(0.0, 0.0, 1.0), 1e-6)
+    assert near3(gpu.v3(0.0, 1.0, 0.0).cross(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(0.0, 0.0, -1.0), 1e-6)
+    assert near1(gpu.v3(2.0, 3.0, 4.0).cross(gpu.v3(-1.0, 5.0, 2.0)).dot(gpu.v3(2.0, 3.0, 4.0)), 0.0, 1e-5)
+
+    // normalize: (0, 3, 4) -> (0, 0.6, 0.8); zero stays zero (no NaN).
+    let n = gpu.v3(0.0, 3.0, 4.0).normalize()
+    assert near3(n, gpu.v3(0.0, 0.6, 0.8), 1e-6)
+    assert near1(n.length(), 1.0, 1e-6)
+    assert near3(gpu.v3s(0.0).normalize(), gpu.v3s(0.0), 0.0)
+    assert near1(gpu.v3s(0.0).normalize().length(), 0.0, 0.0)
+
+    // reflect (1, -1, 0) about normal (0, 1, 0) -> (1, 1, 0).
+    let r = gpu.v3(1.0, -1.0, 0.0).reflect(gpu.v3(0.0, 1.0, 0.0))
+    assert near3(r, gpu.v3(1.0, 1.0, 0.0), 1e-6)
+
+    // mix, min, max, clamp, abs.
+    assert near3(gpu.v3s(0.0).mix(gpu.v3(10.0, 20.0, 30.0), 0.25), gpu.v3(2.5, 5.0, 7.5), 1e-6)
+    assert near3(gpu.v3(1.0, 5.0, -2.0).min(gpu.v3(3.0, 2.0, -4.0)), gpu.v3(1.0, 2.0, -4.0), 0.0)
+    assert near3(gpu.v3(1.0, 5.0, -2.0).max(gpu.v3(3.0, 2.0, -4.0)), gpu.v3(3.0, 5.0, -2.0), 0.0)
+    assert near3(gpu.v3(-1.0, 0.5, 2.0).clamp(0.0, 1.0), gpu.v3(0.0, 0.5, 1.0), 0.0)
+    // Reversed clamp bounds do not trap; they collapse to the upper bound (min(max(x, hi), hi)).
+    assert near3(gpu.v3(0.5, 2.0, -1.0).clamp(1.0, 0.0), gpu.v3(0.0, 0.0, 0.0), 0.0)
+    assert near3(gpu.v3(-3.0, 4.0, -0.5).abs(), gpu.v3(3.0, 4.0, 0.5), 0.0)
+
+    // to4 / to2.
+    assert near4(gpu.v3(1.0, 2.0, 3.0).to4(9.0), gpu.v4(1.0, 2.0, 3.0, 9.0), 0.0)
+    assert near2(gpu.v3(1.0, 2.0, 3.0).to2(), gpu.v2(1.0, 2.0), 0.0)
+    assert near3(gpu.v3(1.0, 2.0, 3.0), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert gpu.v3(1.0, 2.0, 3.0).near(gpu.v3(1.0, 2.0, 3.0), 0.0)
+}
+
+// ── Mat2 ─────────────────────────────────────────────────────────────────────
+
+test "Mat2 columns, mul_vec2 and composition match WGSL mat2x2" {
+    // earth.part.wgsl: `const R1 = mat2x2<f32>(0.80, 0.60, -0.60, 0.80);`
+    let r1 = gpu.Mat2.cols(0.80, 0.60, -0.60, 0.80)
+    let x_axis = r1.mul_vec2(gpu.v2(1.0, 0.0))
+    assert near2(x_axis, gpu.v2(0.80, 0.60), 1e-6)
+    let y_axis = gpu.mul_vec2(r1, gpu.v2(0.0, 1.0))
+    assert near2(y_axis, gpu.v2(-0.60, 0.80), 1e-6)
+    assert near2(r1.mul_vec2(gpu.v2(2.0, 0.0)), gpu.v2(1.6, 1.2), 1e-6)
+
+    // The three constant rotations of earth.part.wgsl preserve vector length.
+    let r2 = gpu.Mat2.cols(0.28, 0.96, -0.96, 0.28)
+    let r3 = gpu.Mat2.cols(-0.45, 0.893, -0.893, -0.45)
+    let q = gpu.v2(3.0, -4.0)
+    assert near1(gpu.len2(r1.mul_vec2(q)), 5.0, 1e-5)
+    assert near1(gpu.len2(r2.mul_vec2(q)), 5.0, 1e-5)
+    // R3's constants are rounded (0.45^2 + 0.893^2 = 0.999949), so allow their 1e-4 scale error.
+    assert near1(gpu.len2(r3.mul_vec2(q)), 5.0, 2e-4)
+
+    // Composition: (R1 * R2) * q == R1 * (R2 * q).
+    let comp = r1.mul(r2)
+    assert near2(comp.mul_vec2(q), r1.mul_vec2(r2.mul_vec2(q)), 1e-5)
+    let id = gpu.Mat2.cols(1.0, 0.0, 0.0, 1.0)
+    assert near2(id.mul_vec2(q), q, 1e-6)
+    assert near2(id.mul(r3).mul_vec2(q), r3.mul_vec2(q), 1e-6)
+
+    // R2 applied twice is a rotation by twice the angle; check it stays orthogonal.
+    let rr = r2.mul(r2).mul_vec2(gpu.v2(1.0, 0.0))
+    assert near1(gpu.len2(rr), 1.0, 1e-5)
+    let cc = gpu.Mat2.new(gpu.v2(0.0, 1.0), gpu.v2(-1.0, 0.0))
+    assert near2(cc.mul_vec2(gpu.v2(2.0, 3.0)), gpu.v2(-3.0, 2.0), 1e-6)
+}
+
+// ── Constructors, swizzles and intrinsics ────────────────────────────────────
+
+test "constructors, lane accessors and swizzles" {
+    let a = gpu.v4(1.0, 2.0, 3.0, 4.0)
+    assert gpu.x(a) == 1.0 && gpu.y(a) == 2.0 && gpu.z(a) == 3.0 && gpu.w(a) == 4.0
+    assert near4(gpu.v4s(7.0), gpu.v4(7.0, 7.0, 7.0, 7.0), 0.0)
+    assert near2(gpu.v2(5.0, 6.0), gpu.v2(5.0, 6.0), 0.0)
+    assert near2(gpu.v2s(2.0), gpu.v2(2.0, 2.0), 0.0)
+
+    assert near2(gpu.xy(a), gpu.v2(1.0, 2.0), 0.0)
+    assert near2(gpu.xz(a), gpu.v2(1.0, 3.0), 0.0)
+    assert near2(gpu.zw(a), gpu.v2(3.0, 4.0), 0.0)
+    assert near2(gpu.yx(a), gpu.v2(2.0, 1.0), 0.0)
+    assert near2(gpu.x2(a), gpu.v2(1.0, 2.0), 0.0)
+    assert near2(gpu.y2(a), gpu.v2(3.0, 4.0), 0.0)
+
+    assert near3(gpu.xyz(a), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert near3(gpu.rgb(a), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert near4(gpu.with_w(a, 9.0), gpu.v4(1.0, 2.0, 3.0, 9.0), 0.0)
+    assert near4(a, gpu.v4(1.0, 2.0, 3.0, 4.0), 0.0)
+}
+
+test "dot2, dot4, len2, floor2, fract2, min/max/mix, step" {
+    let a = gpu.v2(1.0, 2.0)
+    let b = gpu.v2(3.0, -4.0)
+    assert near1(gpu.dot2(a, b), -5.0, 1e-6)
+    assert near1(gpu.len2(gpu.v2(3.0, 4.0)), 5.0, 1e-6)
+    assert near1(gpu.len2(gpu.v2s(0.0)), 0.0, 0.0)
+
+    let p = gpu.v4(1.0, 2.0, 3.0, 4.0)
+    let q = gpu.v4(-1.0, 0.5, 2.0, 8.0)
+    assert near1(gpu.dot4(p, q), -1.0 + 1.0 + 6.0 + 32.0, 1e-5)
+
+    // floor/fract follow WGSL fract(x) = x - floor(x): fract(-0.25) == 0.75.
+    assert near2(gpu.floor2(gpu.v2(1.9, -0.1)), gpu.v2(1.0, -1.0), 0.0)
+    assert near2(gpu.fract2(gpu.v2(1.25, -0.25)), gpu.v2(0.25, 0.75), 1e-6)
+    assert near2(gpu.fract2(gpu.v2(-2.0, 3.0)), gpu.v2(0.0, 0.0), 0.0)
+    // Scalar WGSL fract differs from Blood's truncation-based std.f32.fract on negatives.
+    assert near1(gpu.fract(1.25), 0.25, 1e-6)
+    assert near1(gpu.fract(-0.25), 0.75, 1e-6)
+    assert near1(gpu.fract(-2.0), 0.0, 0.0)
+    assert near1(std.f32.fract(-0.25), -0.25, 0.0)
+
+    assert near2(gpu.min2(a, b), gpu.v2(1.0, -4.0), 0.0)
+    assert near2(gpu.max2(a, b), gpu.v2(3.0, 2.0), 0.0)
+    assert near4(gpu.min4(p, q), gpu.v4(-1.0, 0.5, 2.0, 4.0), 0.0)
+    assert near4(gpu.max4(p, q), gpu.v4(1.0, 2.0, 3.0, 8.0), 0.0)
+
+    assert near1(gpu.mix(2.0, 10.0, 0.25), 4.0, 1e-6)
+    assert near1(gpu.mix(2.0, 10.0, 0.0), 2.0, 0.0)
+    assert near1(gpu.mix(2.0, 10.0, 1.0), 10.0, 0.0)
+    assert near2(gpu.mix2(a, b, 0.5), gpu.v2(2.0, -1.0), 1e-6)
+    assert near4(gpu.mix4(p, q, 0.5), gpu.v4(0.0, 1.25, 2.5, 6.0), 1e-6)
+
+    assert gpu.step(0.5, 0.4) == 0.0
+    assert gpu.step(0.5, 0.5) == 1.0
+    assert gpu.step(0.5, 0.6) == 1.0
+}
+
+test "smoothstep_safe: ascending, descending (reversed edges), equal edges and no NaN" {
+    // Ascending ramp.
+    assert gpu.smoothstep_safe(0.0, 1.0, 0.0) == 0.0
+    assert gpu.smoothstep_safe(0.0, 1.0, 1.0) == 1.0
+    assert near1(gpu.smoothstep_safe(0.0, 1.0, 0.5), 0.5, 1e-6)
+    assert near1(gpu.smoothstep_safe(0.0, 1.0, 0.25), 0.15625, 1e-6)
+    assert gpu.smoothstep_safe(0.0, 1.0, -5.0) == 0.0
+    assert gpu.smoothstep_safe(0.0, 1.0, 5.0) == 1.0
+
+    // Descending ramp (reversed edges, as in `smoothstep(0.85, 0.50, px)` in life/mixed.wgsl).
+    assert gpu.smoothstep_safe(1.0, 0.0, 0.0) == 1.0
+    assert gpu.smoothstep_safe(1.0, 0.0, 1.0) == 0.0
+    assert near1(gpu.smoothstep_safe(1.0, 0.0, 0.5), 0.5, 1e-6)
+    assert near1(gpu.smoothstep_safe(1.0, 0.0, 0.25), 0.84375, 1e-6)
+    assert gpu.smoothstep_safe(1.0, 0.0, -5.0) == 1.0
+    assert gpu.smoothstep_safe(1.0, 0.0, 5.0) == 0.0
+
+    // No NaN on either side of the reversed ramp, and exact complement symmetry.
+    let hi_out = gpu.smoothstep_safe(0.85, 0.50, 0.95)
+    assert hi_out == 0.0
+    let lo_out = gpu.smoothstep_safe(0.85, 0.50, 0.20)
+    assert lo_out == 1.0
+    for i in 0..=8u64 {
+        let x = i.to_f32() / 8.0
+        assert near1(gpu.smoothstep_safe(1.0, 0.0, x), 1.0 - gpu.smoothstep_safe(0.0, 1.0, x), 1e-6)
+        assert near1(gpu.smoothstep_safe(4.0, 2.0, 1.0 + x * 4.0), 1.0 - gpu.smoothstep_safe(2.0, 4.0, 1.0 + x * 4.0), 1e-6)
+    }
+
+    // Negative edges.
+    assert near1(gpu.smoothstep_safe(-2.0, 2.0, 0.0), 0.5, 1e-6)
+    assert near1(gpu.smoothstep_safe(2.0, -2.0, 0.0), 0.5, 1e-6)
+
+    // Equal edges: hard step instead of 0/0.
+    assert gpu.smoothstep_safe(2.0, 2.0, 1.0) == 0.0
+    assert gpu.smoothstep_safe(2.0, 2.0, 2.0) == 1.0
+    assert gpu.smoothstep_safe(2.0, 2.0, 3.0) == 1.0
+    // The result must be a real number, never NaN.
+    let r = gpu.smoothstep_safe(2.0, 2.0, 1.0)
+    assert r == r
+    let r2 = gpu.smoothstep_safe(0.85, 0.50, 0.675)
+    assert r2 == r2 && near1(r2, 0.5, 1e-6)
+}
+
+test "select variants choose by boolean, WGSL argument order (false, true, cond)" {
+    assert gpu.select_f32(1.0, 2.0, true) == 2.0
+    assert gpu.select_f32(1.0, 2.0, false) == 1.0
+    assert gpu.select_u32(7u32, 9u32, true) == 9u32
+    assert gpu.select_u32(7u32, 9u32, false) == 7u32
+    assert near2(gpu.select2(gpu.v2(1.0, 2.0), gpu.v2(3.0, 4.0), true), gpu.v2(3.0, 4.0), 0.0)
+    assert near2(gpu.select2(gpu.v2(1.0, 2.0), gpu.v2(3.0, 4.0), false), gpu.v2(1.0, 2.0), 0.0)
+    assert near3(gpu.select3(gpu.v3(1.0, 2.0, 3.0), gpu.v3(4.0, 5.0, 6.0), true), gpu.v3(4.0, 5.0, 6.0), 0.0)
+    assert near3(gpu.select3(gpu.v3(1.0, 2.0, 3.0), gpu.v3(4.0, 5.0, 6.0), false), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert near4(gpu.select4(gpu.v4(1.0, 2.0, 3.0, 4.0), gpu.v4(5.0, 6.0, 7.0, 8.0), true), gpu.v4(5.0, 6.0, 7.0, 8.0), 0.0)
+    assert near4(gpu.select4(gpu.v4(1.0, 2.0, 3.0, 4.0), gpu.v4(5.0, 6.0, 7.0, 8.0), false), gpu.v4(1.0, 2.0, 3.0, 4.0), 0.0)
+}
+
+test "pack2x16snorm / unpack2x16snorm: layout, sign extension, rounding and round-trip" {
+    // Zero.
+    let z = gpu.unpack2x16snorm(0u32)
+    assert near2(z, gpu.v2(0.0, 0.0), 0.0)
+
+    // Low half = signed 16-bit lane x, high half = lane y.
+    // 0x7FFF_8001: low 0x8001 = -32767 -> -1.0, high 0x7FFF = +32767 -> +1.0.
+    let full = gpu.unpack2x16snorm(0x7FFF_8001u32)
+    assert near2(full, gpu.v2(-1.0, 1.0), 0.0)
+    // 0x4000 (16384) = 0.500015..., 0xC000 (-16384) = -0.500015...
+    let halves = gpu.unpack2x16snorm(0xC000_4000u32)
+    assert near1(lo2(halves), 16384.0 / 32767.0, 1e-6)
+    assert near1(hi2(halves), -16384.0 / 32767.0, 1e-6)
+    // 0x8000 is clamped to exactly -1.0 (max(-32768/32767, -1)).
+    let lowest = gpu.unpack2x16snorm(0x8000_8000u32)
+    assert near2(lowest, gpu.v2(-1.0, -1.0), 0.0)
+    // High-half sign extension independent of low half.
+    let hi_neg = gpu.unpack2x16snorm(0x8000_0000u32)
+    assert near2(hi_neg, gpu.v2(0.0, -1.0), 0.0)
+
+    // Exact packing: 0, +1, -1 (scale 32767, round to nearest even, low 16 bits).
+    assert gpu.pack2x16snorm(gpu.v2(0.0, 0.0)) == 0u32
+    assert gpu.pack2x16snorm(gpu.v2(1.0, 1.0)) == 0x7FFF_7FFFu32
+    assert gpu.pack2x16snorm(gpu.v2(-1.0, -1.0)) == 0x8001_8001u32
+    assert gpu.pack2x16snorm(gpu.v2(1.0, -1.0)) == 0x8001_7FFFu32
+    // 0.5 * 32767 = 16383.5 -> round-to-nearest-even -> 16384 = 0x4000.
+    assert gpu.pack2x16snorm(gpu.v2(0.5, 0.0)) == 0x0000_4000u32
+    // -0.5 * 32767 = -16383.5 -> -16384 = 0xC000.
+    assert gpu.pack2x16snorm(gpu.v2(-0.5, 0.0)) == 0x0000_C000u32
+    // Clamping keeps out-of-range inputs inside [-1, 1].
+    assert gpu.pack2x16snorm(gpu.v2(9.0, -9.0)) == 0x8001_7FFFu32
+
+    // Round-trip within half a quantization step.
+    let cases: [simd<f32, 2>; 6] = [
+        gpu.v2(0.0, 0.0),
+        gpu.v2(1.0, -1.0),
+        gpu.v2(0.5, -0.25),
+        gpu.v2(0.123, -0.987),
+        gpu.v2(-0.75, 0.333),
+        gpu.v2(0.999, 0.001)
+    ]
+    let i = 0u64
+    while i < 6u64 {
+        let back = gpu.unpack2x16snorm(gpu.pack2x16snorm(cases[i]))
+        assert near2(back, cases[i], 1.6e-5)
+        i += 1u64
+    }
+
+    // End-to-end: packing then unpacking the two halves of a normal vector.
+    let p = gpu.pack2x16snorm(gpu.v2(0.7071, -0.7071))
+    let q = gpu.unpack2x16snorm(p)
+    assert near2(q, gpu.v2(0.7071, -0.7071), 2e-5)
+    assert near1(gpu.len2(q), 1.0, 5e-5)
+}
+
+test "CPU derivative stubs are zero" {
+    assert gpu.fwidth(3.5) == 0.0
+    assert near2(gpu.fwidth2(gpu.v2(1.0, 2.0)), gpu.v2s(0.0), 0.0)
+    assert near3(gpu.fwidth3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3s(0.0), 0.0)
+    assert near2(gpu.dpdx(gpu.v2(4.0, 5.0)), gpu.v2s(0.0), 0.0)
+    assert near2(gpu.dpdy(gpu.v2(4.0, 5.0)), gpu.v2s(0.0), 0.0)
+    assert gpu.dpdx_f32(4.0) == 0.0 && gpu.dpdy_f32(4.0) == 0.0
+    assert near3(gpu.dpdx3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3s(0.0), 0.0)
+    assert near3(gpu.dpdy3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3s(0.0), 0.0)
+}
+
+// ── Atomics & barriers ───────────────────────────────────────────────────────
+
+test "AtomicU32: load, store, add, sub, wrap, min, max, bitwise, exchange, cas" {
+    let a = gpu.AtomicU32.new(10u32)
+    assert a.load() == 10u32
+    a.store(20u32)
+    assert a.load() == 20u32
+
+    // Atomics return the value held before the operation.
+    assert a.add(5u32) == 20u32
+    assert a.load() == 25u32
+    assert a.sub(3u32) == 25u32
+    assert a.load() == 22u32
+
+    a.store(0xFu32)
+    assert a.or(0xF0u32) == 0x0Fu32
+    assert a.load() == 0xFFu32
+    assert a.and(0x3Cu32) == 0xFFu32
+    assert a.load() == 0x3Cu32
+    assert a.xor(0x0Fu32) == 0x3Cu32
+    assert a.load() == 0x33u32
+    assert a.exchange(0x55u32) == 0x33u32
+    assert a.load() == 0x55u32
+
+    // Compare-and-swap returns the old value and only stores on equality.
+    let c = gpu.AtomicU32.new(5u32)
+    assert c.cas(4u32, 9u32) == 5u32
+    assert c.load() == 5u32
+    assert c.cas(5u32, 9u32) == 5u32
+    assert c.load() == 9u32
+    assert c.cas(9u32, 1u32) == 9u32
+    assert c.load() == 1u32
+
+    // min / max return the old value and only change direction one way.
+    let m = gpu.AtomicU32.new(50u32)
+    assert m.max(30u32) == 50u32 && m.load() == 50u32
+    assert m.max(70u32) == 50u32 && m.load() == 70u32
+    assert m.min(99u32) == 70u32 && m.load() == 70u32
+    assert m.min(12u32) == 70u32 && m.load() == 12u32
+
+    // Wrapping 32-bit arithmetic.
+    let w = gpu.AtomicU32.new(0xFFFF_FFFFu32)
+    assert w.add(2u32) == 0xFFFF_FFFFu32
+    assert w.load() == 1u32
+    assert w.sub(2u32) == 1u32
+    assert w.load() == 0xFFFF_FFFFu32
+    assert w.add(1u32) == 0xFFFF_FFFFu32
+    assert w.load() == 0u32
+}
+
+test "AtomicI32: signed ops, wrap, ordering, cas" {
+    let a = gpu.AtomicI32.new(-10i32)
+    assert a.load() == -10i32
+    a.store(5i32)
+    assert a.load() == 5i32
+    assert a.add(-8i32) == 5i32
+    assert a.load() == -3i32
+    assert a.sub(-7i32) == -3i32
+    assert a.load() == 4i32
+
+    let m = gpu.AtomicI32.new(-5i32)
+    assert m.min(2i32) == -5i32 && m.load() == -5i32
+    assert m.max(-1i32) == -5i32 && m.load() == -1i32
+    assert m.min(-9i32) == -1i32 && m.load() == -9i32
+    assert m.max(3i32) == -9i32 && m.load() == 3i32
+
+    a.store(0x0Fi32)
+    assert a.and(0x33i32) == 0x0Fi32 && a.load() == 0x03i32
+    assert a.or(0x30i32) == 0x03i32 && a.load() == 0x33i32
+    assert a.xor(0x0Fi32) == 0x33i32 && a.load() == 0x3Ci32
+    assert a.exchange(-2i32) == 0x3Ci32 && a.load() == -2i32
+
+    let c = gpu.AtomicI32.new(7i32)
+    assert c.cas(7i32, -7i32) == 7i32 && c.load() == -7i32
+    assert c.cas(7i32, 1i32) == -7i32 && c.load() == -7i32
+
+    // Signed two's-complement wrapping at both ends.
+    let hi = gpu.AtomicI32.new(2147483647i32)
+    assert hi.add(1i32) == 2147483647i32
+    assert hi.load() == -2147483648i32
+    assert hi.sub(1i32) == -2147483648i32
+    assert hi.load() == 2147483647i32
+    let lo = gpu.AtomicI32.new(-2147483648i32)
+    assert lo.sub(1i32) == -2147483648i32
+    assert lo.load() == 2147483647i32
+}
+
+test "barriers are CPU no-ops and GPU intrinsics" {
+    gpu.workgroup_barrier()
+    gpu.storage_barrier()
+    let a = gpu.AtomicU32.new(1u32)
+    a.add(1u32)
+    gpu.workgroup_barrier()
+    gpu.storage_barrier()
+    assert a.load() == 2u32
+}
+
+// ── Resource handles & texture stubs ─────────────────────────────────────────
+
+test "sampler, texture and depth CPU stubs" {
+    let edge = gpu.Sampler.edge()
+    let round = gpu.Sampler.round()
+    assert !edge.repeat && round.repeat
+    assert gpu.Sampler {}.repeat == false
+
+    let uv = gpu.v2(0.25, 0.75)
+    let t = gpu.Tex2D.new(64u32, 32u32, [0.25, 0.5, 0.75, 1.0])
+    let dims = gpu.tex_dims(t)
+    assert dims[0u64] == 64u32 && dims[1u64] == 32u32
+    let want = gpu.v4(0.25, 0.5, 0.75, 1.0)
+    assert near4(gpu.sample(t, edge, uv), want, 0.0)
+    assert near4(gpu.sample_level(t, round, uv, 3.0), want, 0.0)
+    assert near4(gpu.sample_bias(t, round, uv, 1.5), want, 0.0)
+    assert near4(gpu.sample_grad(t, edge, uv, gpu.v2(0.01, 0.0), gpu.v2(0.0, 0.01)), want, 0.0)
+
+    let white = gpu.Tex2D.white()
+    assert near4(gpu.sample(white, edge, uv), gpu.v4s(1.0), 0.0)
+    let filled = gpu.Tex2D.filled(4u32, 8u32, gpu.v4(0.0, 1.0, 0.0, 0.5))
+    assert gpu.tex_dims(filled)[0u64] == 4u32
+    assert near4(gpu.sample(filled, round, uv), gpu.v4(0.0, 1.0, 0.0, 0.5), 0.0)
+
+    let arr = gpu.Tex2DArray.new(16u32, 16u32, 4u32, [0.1, 0.2, 0.3, 0.4])
+    let adims = gpu.tex_dims_array(arr)
+    assert adims[0u64] == 16u32 && adims[1u64] == 16u32
+    let awant = gpu.v4(0.1, 0.2, 0.3, 0.4)
+    assert near4(gpu.sample_layer(arr, round, uv, 2i32), awant, 0.0)
+    assert near4(gpu.sample_level_layer(arr, round, uv, 0i32, 2.0), awant, 0.0)
+    assert near4(gpu.sample_bias_layer(arr, round, uv, 3i32, -1.0), awant, 0.0)
+    assert near4(gpu.sample_grad_layer(arr, round, uv, 1i32, gpu.v2s(0.0), gpu.v2s(0.0)), awant, 0.0)
+    // Aliases spell the array texture out.
+    assert near4(gpu.sample_array(arr, round, uv, 0i32), awant, 0.0)
+    assert near4(gpu.sample_level_array(arr, round, uv, 0i32, 0.0), awant, 0.0)
+    assert near4(gpu.sample_bias_array(arr, round, uv, 0i32, 0.0), awant, 0.0)
+    assert near4(gpu.sample_grad_array(arr, round, uv, 0i32, gpu.v2s(0.0), gpu.v2s(0.0)), awant, 0.0)
+    // Layers clamp to the array, and an empty array samples as zero.
+    assert near4(gpu.sample_layer(arr, round, uv, 99i32), awant, 0.0)
+    assert near4(gpu.sample_layer(arr, round, uv, -5i32), awant, 0.0)
+    let empty = gpu.Tex2DArray.new(4u32, 4u32, 0u32, [1.0, 1.0, 1.0, 1.0])
+    assert near4(gpu.sample_layer(empty, round, uv, 0i32), gpu.v4s(0.0), 0.0)
+    assert gpu.Tex2DArray.white(2u32).layers == 2u32
+
+    let depth = gpu.DepthTex2D.new(8u32, 8u32, 0.35)
+    let ddims = gpu.tex_dims_depth(depth)
+    assert ddims[0u64] == 8u32 && ddims[1u64] == 8u32
+    assert near1(gpu.sample_depth(depth, uv), 0.35, 1e-7)
+    assert near1(gpu.sample_depth_level(depth, uv, 1.0), 0.35, 1e-7)
+    assert gpu.DepthTex2D {}.depth == 1.0
+}
+
+// ── Door uniform & helpers ───────────────────────────────────────────────────
+
+test "Door uniform is 112 bytes and test_default is centred" {
+    assert gpu.DOOR_BYTES == 112u64
+    assert std.mem.size_of<gpu.Door>() == 112u64
+
+    let d = gpu.Door.test_default()
+    assert near2(d.view, gpu.v2(1280.0, 720.0), 0.0)
+    assert d.scale == 2.0 && d.time == 0.0 && d.zoom == 1.0 && d.opacity == 1.0
+    assert near2(d.origin, gpu.v2(640.0, 360.0), 0.0)
+    assert near4(d.box_rect, gpu.v4(0.0, 0.0, 1280.0, 720.0), 0.0)
+    assert near4(d.clip, gpu.v4(0.0, 0.0, 1280.0, 720.0), 0.0)
+    assert near4(d.radii, gpu.v4s(0.0), 0.0)
+    assert near4(d.turn, gpu.v4(1.0, 0.0, 0.0, 0.0), 0.0)
+    assert near4(d.orbit, gpu.v4(1.0, 0.0, 0.0, 1.0), 0.0)
+
+    // All 28 floats are distinct fields: struct-update override works on a Copy uniform.
+    let d2 = gpu.Door { opacity: 0.25, time: 12.5, ..d }
+    assert d2.opacity == 0.25 && d2.time == 12.5 && d.opacity == 1.0 && d.time == 0.0
+}
+
+test "door_place: screen points to clip space (centre, corners, turn, offset, zero view)" {
+    let d = gpu.Door.test_default()
+
+    // Centre of the screen is NDC (0, 0); z is 0 (nearest) and w is 1.
+    assert near4(gpu.door_place(d, gpu.v2(640.0, 360.0)), gpu.v4(0.0, 0.0, 0.0, 1.0), 1e-6)
+    // Top-left is (-1, +1); bottom-right is (+1, -1); y is flipped for clip space.
+    assert near4(gpu.door_place(d, gpu.v2(0.0, 0.0)), gpu.v4(-1.0, 1.0, 0.0, 1.0), 1e-6)
+    assert near4(gpu.door_place(d, gpu.v2(1280.0, 720.0)), gpu.v4(1.0, -1.0, 0.0, 1.0), 1e-6)
+
+    // Turning by 90 degrees: turn = (cos, sin, x, y) = (0, 1, 0, 0).
+    let turned = gpu.Door { turn: gpu.v4(0.0, 1.0, 0.0, 0.0), ..d }
+    let p = gpu.door_place(turned, gpu.v2(650.0, 360.0))
+    assert near4(p, gpu.v4(-1.5625, -0.8055556, 0.0, 1.0), 1e-5)
+    // Turning by 90 degrees maps (x, y) -> (-y, x): (640, 460) -> (-460, 640) on screen.
+    let q = gpu.door_place(turned, gpu.v2(640.0, 460.0))
+    assert near1(gpu.x(q), -1.71875, 1e-5)
+    assert near1(gpu.y(q), -0.7777778, 1e-5)
+
+    // Translation part turn.zw shifts screen points before the viewport mapping.
+    let shifted = gpu.Door { turn: gpu.v4(1.0, 0.0, 100.0, -50.0), ..d }
+    assert near4(gpu.door_place(shifted, gpu.v2(640.0, 360.0)), gpu.v4(0.15625, 0.1388889, 0.0, 1.0), 1e-5)
+
+    // max(view, vec2(1.0)) keeps a zero-sized view from dividing by zero.
+    let tiny = gpu.Door { view: gpu.v2(0.0, 0.0), origin: gpu.v2(0.0, 0.0), ..d }
+    assert near4(gpu.door_place(tiny, gpu.v2(0.5, 0.5)), gpu.v4(0.0, 0.0, 0.0, 1.0), 1e-6)
+    let tiny_neg = gpu.Door { view: gpu.v2(-10.0, -5.0), origin: gpu.v2(0.0, 0.0), ..d }
+    assert near4(gpu.door_place(tiny_neg, gpu.v2(1.0, 0.0)), gpu.v4(1.0, 1.0, 0.0, 1.0), 1e-6)
+}
+
+test "door_on_screen: origin, zoom, ground rotation and tilt" {
+    let d = gpu.Door.test_default()
+    // Untilited (orbit.zw = (0, 1)): z counts for nothing, x/y map 1:1 around origin.
+    assert near2(gpu.door_on_screen(d, gpu.v3(100.0, -50.0, 7.0)), gpu.v2(740.0, 310.0), 1e-5)
+    assert near2(gpu.door_on_screen(d, gpu.v3(0.0, 0.0, 0.0)), d.origin, 1e-6)
+
+    // Flat tilt (orbit = (1, 0, 0, 0)): up = 1 so z lifts straight up on screen.
+    let flat = gpu.Door { origin: gpu.v2(10.0, 20.0), zoom: 2.0, orbit: gpu.v4(1.0, 0.0, 0.0, 0.0), ..d }
+    assert near2(gpu.door_on_screen(flat, gpu.v3(0.0, 0.0, 5.0)), gpu.v2(10.0, 10.0), 1e-5)
+
+    // Rotated ground: orbit.xy = (0.8, 0.6) scales the ground row, orbit.zw = (0, 0) gives up = 1.
+    let rot = gpu.Door { origin: gpu.v2(0.0, 0.0), zoom: 1.0, orbit: gpu.v4(0.8, 0.6, 0.0, 0.0), ..d }
+    assert near2(gpu.door_on_screen(rot, gpu.v3(3.0, 4.0, 2.0)), gpu.v2(4.8, -2.0), 1e-5)
+
+    // Partial tilt: orbit = (0.8, 0.6, 0, 0.5) => up = sqrt(1 - 0.25) = 0.8660254.
+    let tilted = gpu.Door { origin: gpu.v2(0.0, 0.0), zoom: 1.0, orbit: gpu.v4(0.8, 0.6, 0.0, 0.5), ..d }
+    assert near2(gpu.door_on_screen(tilted, gpu.v3(0.0, 0.0, 2.0)), gpu.v2(0.0, -1.7320508), 1e-5)
+    // Extreme tilt clamps under the square root instead of producing NaN: up becomes 0, so
+    // height no longer projects (ground is seen edge-on) and only the ground rows remain.
+    let extreme = gpu.Door { origin: gpu.v2(0.0, 0.0), zoom: 1.0, orbit: gpu.v4(0.0, 0.0, 1.0, 1.0), ..d }
+    let e = gpu.door_on_screen(extreme, gpu.v3(0.0, 0.0, 3.0))
+    assert near2(e, gpu.v2(0.0, 0.0), 1e-5)
+}
+
+test "door_cover: inside, outside, edges, opacity and disabled clip" {
+    let base = gpu.Door.test_default()
+    let clipped = gpu.Door {
+        clip: gpu.v4(100.0, 100.0, 200.0, 100.0)
+        radii: gpu.v4(40.0, 40.0, 40.0, 40.0)
+        scale: 1.0
+        opacity: 1.0
+        ..base
+    }
+
+    // Deep inside: fully covered; far outside: zero.
+    assert gpu.door_cover(clipped, gpu.v2(200.0, 150.0)) == 1.0
+    assert gpu.door_cover(clipped, gpu.v2(500.0, 500.0)) == 0.0
+    assert gpu.door_cover(clipped, gpu.v2(99.0, 150.0)) == 0.0
+    assert gpu.door_cover(clipped, gpu.v2(301.0, 150.0)) == 0.0
+
+    // Straight edges are antialiased over half a pixel (scale >= 1): exactly 0.5 at the boundary.
+    assert near1(gpu.door_cover(clipped, gpu.v2(100.0, 150.0)), 0.5, 1e-5)
+    assert near1(gpu.door_cover(clipped, gpu.v2(300.0, 150.0)), 0.5, 1e-5)
+    assert near1(gpu.door_cover(clipped, gpu.v2(200.0, 100.0)), 0.5, 1e-5)
+    assert near1(gpu.door_cover(clipped, gpu.v2(200.0, 200.0)), 0.5, 1e-5)
+
+    // Rounded corner SDF: radius 40 at top-left => circle centre (140, 140).
+    let s = 40.0 / std.f32.sqrt(2.0)
+    // On the quarter-circle arc d == 0, so coverage is exactly 0.5.
+    assert near1(gpu.door_cover(clipped, gpu.v2(140.0 - s, 140.0 - s)), 0.5, 1e-4)
+    // Just outside the arc (square corner region) is cut.
+    assert gpu.door_cover(clipped, gpu.v2(105.0, 105.0)) == 0.0
+    // Just inside the arc is fully covered.
+    assert gpu.door_cover(clipped, gpu.v2(140.0 - s + 1.0, 140.0 - s + 1.0)) == 1.0
+    // The other three corners are symmetric with uniform radii.
+    assert gpu.door_cover(clipped, gpu.v2(295.0, 105.0)) == 0.0
+    assert gpu.door_cover(clipped, gpu.v2(295.0, 195.0)) == 0.0
+    assert gpu.door_cover(clipped, gpu.v2(105.0, 195.0)) == 0.0
+    assert near1(gpu.door_cover(clipped, gpu.v2(300.0 - 40.0 + s, 140.0 - s)), 0.5, 1e-4)
+
+    // Per-corner radii (radii.xw = left corners, radii.yz = right corners):
+    // top-right radius 0 keeps that corner square while top-left stays rounded.
+    let asym = gpu.Door { radii: gpu.v4(40.0, 0.0, 0.0, 40.0), ..clipped }
+    assert gpu.door_cover(asym, gpu.v2(105.0, 105.0)) == 0.0       // top-left rounded (r = radii.x)
+    assert gpu.door_cover(asym, gpu.v2(295.0, 105.0)) == 1.0       // top-right square (r = radii.y)
+    assert gpu.door_cover(asym, gpu.v2(295.0, 195.0)) == 1.0       // bottom-right square (r = radii.z)
+    assert gpu.door_cover(asym, gpu.v2(105.0, 195.0)) == 0.0       // bottom-left rounded (r = radii.w)
+    // Negative radii clamp to 0; radii larger than half the clip clamp to min(h.x, h.y) = 50.
+    let neg = gpu.Door { radii: gpu.v4(-10.0, -10.0, -10.0, -10.0), ..clipped }
+    assert gpu.door_cover(neg, gpu.v2(105.0, 105.0)) == 1.0
+    let huge = gpu.Door { radii: gpu.v4(500.0, 500.0, 500.0, 500.0), ..clipped }
+    // Clamped radius is 50 (height / 2), so the clip becomes a stadium; (105, 105) is still outside the arc.
+    assert gpu.door_cover(huge, gpu.v2(105.0, 105.0)) == 0.0
+    assert near1(gpu.door_cover(huge, gpu.v2(200.0, 100.0)), 0.5, 1e-5)
+
+    // Opacity multiplies cover, including on edges.
+    let faded = gpu.Door { opacity: 0.6, ..clipped }
+    assert near1(gpu.door_cover(faded, gpu.v2(200.0, 150.0)), 0.6, 1e-6)
+    assert near1(gpu.door_cover(faded, gpu.v2(100.0, 150.0)), 0.3, 1e-5)
+
+    // scale is clamped to at least 1 for the antialias width; scale 2 snaps at half a pixel,
+    // while scale 0.25 behaves like scale 1.
+    let sharp = gpu.Door { scale: 2.0, ..clipped }
+    assert gpu.door_cover(sharp, gpu.v2(100.25, 150.0)) == 1.0
+    let soft = gpu.Door { scale: 0.25, ..clipped }
+    assert near1(gpu.door_cover(soft, gpu.v2(100.25, 150.0)), 0.75, 1e-5)
+
+    // clip.z < 0 disables the clip entirely: only opacity remains, even far outside.
+    let disabled = gpu.Door { clip: gpu.v4(0.0, 0.0, -1.0, 0.0), opacity: 0.6, ..base }
+    assert gpu.door_cover(disabled, gpu.v2(5000.0, 5000.0)) == 0.6
+    assert gpu.door_cover(disabled, gpu.v2(0.0, 0.0)) == 0.6
+
+    // Default door covers the whole screen at opacity 1: half at the exact clip border, full
+    // one point inside.
+    assert near1(gpu.door_cover(base, gpu.v2(0.0, 0.0)), 0.5, 1e-5)
+    assert near1(gpu.door_cover(base, gpu.v2(1280.0, 720.0)), 0.5, 1e-5)
+    assert gpu.door_cover(base, gpu.v2(1.0, 1.0)) == 1.0
+    assert gpu.door_cover(base, gpu.v2(1279.0, 719.0)) == 1.0
+}
+
+// ── End-to-end CPU shader: minimap (vertex + fragment) ───────────────────────
+
+@derive(Copy)
+struct MiniCell {
+    pub x: u32
+    pub y: u32
+    pub colour: simd<f32, 4>
+    pub known: u32
+    pub watched: u32
+}
+
+fn mini_cell(x: u32, y: u32, colour: simd<f32, 4>, known: u32, watched: u32) -> MiniCell {
+    MiniCell { x, y, colour, known, watched }
+}
+
+@derive(Copy)
+pub struct MinimapVarying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.location(1) pub local: simd<f32, 2>
+    @gpu.location(2) pub at: simd<f32, 2>
+    @gpu.location(3) @gpu.interpolate(flat) pub known: f32
+    @gpu.location(4) @gpu.interpolate(flat) pub watched: f32
+    @gpu.location(5) @gpu.interpolate(flat) pub cell: simd<f32, 2>
+}
+
+const MINI_MIST_DEEP: simd<f32, 4> = gpu.v4(0.105, 0.135, 0.185, 1.0)
+const MINI_MIST_LIT: simd<f32, 4> = gpu.v4(0.270, 0.330, 0.420, 1.0)
+const MINI_MIST_EDGE: f32 = 0.55
+const MINI_NOISE: f32 = 0.34
+const MINI_DRIFT: simd<f32, 2> = gpu.v2(0.030, 0.010)
+const MINI_TEAR: f32 = 0.50
+const MINI_RIM: f32 = 0.40
+const MINI_RIM_COLOR: simd<f32, 4> = gpu.v4(0.72, 0.82, 0.96, 1.0)
+const MINI_KNOWN_CLEAR: f32 = 0.85
+const MINI_MEMORY: f32 = 0.45
+const MINI_MEMORY_DIM: simd<f32, 4> = gpu.v4(0.62, 0.72, 0.84, 1.0)
+
+/// @vertex
+pub fn minimap_vs(door: gpu.Door, c: MiniCell, @gpu.builtin(vertex_index) i: u32) -> MinimapVarying {
+    let u = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { 0.0 }
+    let v = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { 0.0 }
+    let gx = c.x.to_f32() + u
+    let gy = c.y.to_f32() + v
+    let at = door.origin + gpu.v2(96.0 + (gx - gy) * 1.5, (gx + gy) * 0.75) * door.zoom
+    MinimapVarying {
+        position: gpu.door_place(door, at)
+        colour: c.colour
+        local: gpu.v2(u, v)
+        at
+        known: c.known.to_f32() / 255.0
+        watched: c.watched.to_f32() / 255.0
+        cell: gpu.v2(c.x.to_f32(), c.y.to_f32())
+    }
+}
+
+fn mini_dice(p: simd<f32, 2>) -> f32 {
+    // fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453)
+    gpu.fract(std.f32.sin(gpu.dot2(p, gpu.v2(12.9898, 78.233))) * 43758.5453)
+}
+
+fn mini_soft(p: simd<f32, 2>) -> f32 {
+    let i = gpu.floor2(p)
+    let f = p - i
+    let u = f * f * (3.0 - 2.0 * f)
+    let a = gpu.mix(mini_dice(i), mini_dice(i + gpu.v2(1.0, 0.0)), lo2(u))
+    let b = gpu.mix(mini_dice(i + gpu.v2(0.0, 1.0)), mini_dice(i + gpu.v2(1.0, 1.0)), lo2(u))
+    gpu.mix(a, b, hi2(u))
+}
+
+/// @fragment
+pub fn minimap_fs(door: gpu.Door, v: MinimapVarying) -> simd<f32, 4> {
+    let q = v.cell * MINI_NOISE
+    let roll = mini_soft(q + gpu.v2s(door.time) * MINI_DRIFT)
+    let wisp = mini_soft(q * 2.4 + gpu.v2(-door.time * hi2(MINI_DRIFT), door.time * lo2(MINI_DRIFT)) * 1.8 + gpu.v2(13.7, 4.1))
+    let r = 1.0 - v.known
+    let burn = r * (1.0 - r) * 4.0
+    let tear = ((roll - 0.5) * 0.7 + (wisp - 0.5) * 0.5) * MINI_TEAR * (0.3 + 0.7 * burn) * gpu.smoothstep_safe(0.0, 0.12, r)
+    let cover = gpu.smoothstep_safe(0.34, 0.64, r + tear) * gpu.smoothstep_safe(0.0, 0.06, r)
+    let thin = 1.0 - gpu.smoothstep_safe(0.40, 1.0, r)
+    let lit = std.f32.min(std.f32.max((roll - 0.38) * 1.2 + thin * MINI_MIST_EDGE, 0.0), 1.0)
+    let mist = gpu.mix4(MINI_MIST_DEEP, MINI_MIST_LIT, lit)
+    let band = gpu.smoothstep_safe(0.04, 0.20, r) * (1.0 - gpu.smoothstep_safe(0.48, 0.92, r))
+    let rim = MINI_RIM * band * (0.4 + 0.8 * wisp)
+
+    let luma = gpu.rgb(v.colour).dot(gpu.v3(0.30, 0.59, 0.11))
+    let cold = gpu.mix4(gpu.v4s(luma), v.colour, 1.0 - MINI_MEMORY) * MINI_MEMORY_DIM
+    let remembered = (1.0 - v.watched) * gpu.smoothstep_safe(0.25, 0.95, v.known)
+    let rgb1 = gpu.mix4(v.colour * MINI_KNOWN_CLEAR, cold, remembered)
+    let rgb2 = gpu.mix4(rgb1, mist, cover)
+    let rgb3 = rgb2 + MINI_RIM_COLOR * (rim * (1.0 - remembered * 0.5))
+    let clamped = gpu.min4(gpu.v4(gpu.x(rgb3), gpu.y(rgb3), gpu.z(rgb3), 1.0), gpu.v4s(1.0))
+    clamped * gpu.door_cover(door, v.at)
+}
+
+test "minimap shader CPU: vertex places cells, fragment clears watched land and mists unknown land" {
+    let door = gpu.Door.test_default()
+    let colour = gpu.v4(0.4, 0.6, 0.2, 1.0)
+    let known_cell = mini_cell(10u32, 20u32, colour, 255u32, 255u32)
+
+    // Vertex: corner 0 of cell (10, 20) is at window point (721, 382.5).
+    let v = minimap_vs(door, known_cell, 0u32)
+    assert near2(v.at, gpu.v2(721.0, 382.5), 1e-4)
+    assert near2(v.local, gpu.v2(0.0, 0.0), 0.0)
+    assert near2(v.cell, gpu.v2(10.0, 20.0), 0.0)
+    assert near1(v.known, 1.0, 0.0) && near1(v.watched, 1.0, 0.0)
+    assert near2(gpu.xy(v.position), gpu.v2(0.1265625, -0.0625), 1e-5)
+    // position = door_place(at) must agree with door_place exactly.
+    assert near4(v.position, gpu.door_place(door, v.at), 1e-6)
+
+    // The quad's (u, v) corners follow the triangle strip: 0=(0,0), 1=(1,0), 2=(1,1), 4=(1,0), 5=(0,1).
+    let v1 = minimap_vs(door, known_cell, 1u32)
+    let v2 = minimap_vs(door, known_cell, 2u32)
+    let v5 = minimap_vs(door, known_cell, 5u32)
+    assert near2(v1.local, gpu.v2(1.0, 0.0), 0.0)
+    assert near2(v2.local, gpu.v2(1.0, 1.0), 0.0)
+    assert near2(v5.local, gpu.v2(0.0, 1.0), 0.0)
+    assert lo2(v2.at) < lo2(v1.at) && hi2(v2.at) > hi2(v1.at)
+
+    // Fragments: watched + known land is clear at 0.85 brightness, alpha 1, covered by the door.
+    let out = minimap_fs(door, v)
+    assert near1(gpu.w(out), 1.0, 1e-5)
+    assert near3(gpu.rgb(out), gpu.rgb(colour).scale(MINI_KNOWN_CLEAR), 1e-4)
+
+    // Unknown, unwatched land is covered by mist (blue-grey: blue channel above red).
+    let dark_cell = mini_cell(10u32, 20u32, colour, 0u32, 0u32)
+    let vd = minimap_vs(door, dark_cell, 0u32)
+    let od = minimap_fs(door, vd)
+    assert near1(gpu.w(od), 1.0, 1e-5)
+    assert gpu.z(od) > gpu.x(od)
+    assert gpu.z(od) > 0.15 && gpu.x(od) < 0.45
+    // Known-but-unwatched land is dimmer and cooler than watched land.
+    let remembered_cell = mini_cell(10u32, 20u32, colour, 255u32, 128u32)
+    let or_ = minimap_fs(door, minimap_vs(door, remembered_cell, 0u32))
+    assert gpu.x(or_) < gpu.x(out) && gpu.w(or_) == 1.0
+
+    // Time drifts the mist: the same unknown cell gets a different noise pattern.
+    let later = gpu.Door { time: 4.0, ..door }
+    let od2 = minimap_fs(later, minimap_vs(later, dark_cell, 0u32))
+    assert gpu.x(od2) != gpu.x(od) || gpu.y(od2) != gpu.y(od)
+
+    // Off-screen cell is clipped by door_cover to zero (alpha 0).
+    let off = gpu.Door { origin: gpu.v2(5000.0, 5000.0), ..door }
+    let oo = minimap_fs(off, minimap_vs(off, dark_cell, 0u32))
+    assert gpu.w(oo) == 0.0 && gpu.x(oo) == 0.0
+    // Half-opacity door scales the fragment alpha.
+    let half = gpu.Door { opacity: 0.5, ..door }
+    let oh = minimap_fs(half, minimap_vs(half, known_cell, 0u32))
+    assert gpu.w(oh) == 0.5
+}
+
+// ── End-to-end CPU shader: figures (skeletal Bender + cut/discard) ───────────
+
+pub const BONES: u64 = 20u64
+
+/// Per-invocation skeletal pose: a 20-bone rotation table plus the root displacement.
+/// This is the Blood rewrite of `bones.part.wgsl`'s `var<private> turn: array<vec3, 20>`:
+/// mutable state lives in an explicit value passed as `mut`, so it is testable on the CPU and
+/// maps directly to a `thread Bender&` helper parameter in MSL.
+@derive(Copy)
+struct Bender {
+    pub turn: [simd<f32, 4>; 20]
+    pub root: gpu.Vec3
+}
+
+fn bender_zero() -> Bender {
+    Bender { turn: [gpu.v4s(0.0); 20], root: gpu.v3s(0.0) }
+}
+
+fn bender_pivot(i: i32) -> gpu.Vec3 {
+    if i <= 0i32 { return gpu.v3s(0.0) }
+    let k = i.to_f32()
+    gpu.v3(std.f32.sin(k * 0.7) * 0.25, k * 0.18, std.f32.cos(k * 0.5) * 0.12)
+}
+
+fn bender_parent(i: i32) -> i32 {
+    if i <= 0i32 { -1i32 } else { i - 1i32 }
+}
+
+fn bender_about_x(v: gpu.Vec3, a: f32) -> gpu.Vec3 {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    gpu.v3(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+}
+
+fn bender_about_y(v: gpu.Vec3, a: f32) -> gpu.Vec3 {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    gpu.v3(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+}
+
+fn bender_about_z(v: gpu.Vec3, a: f32) -> gpu.Vec3 {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    gpu.v3(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
+}
+
+fn bender_bent(v: gpu.Vec3, r: gpu.Vec3) -> gpu.Vec3 {
+    bender_about_y(bender_about_x(bender_about_z(v, r.z), r.x), r.y)
+}
+
+fn bender_ease(x: f32) -> f32 {
+    let t = std.f32.min(std.f32.max(x, 0.0), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Poses the body at `phase` (0..1 of a walk cycle) with a swinging stride and a small bob.
+fn bender_pose(mut b: Bender, phase: f32) {
+    let p = gpu.fract(phase)
+    let swing = std.f32.sin(p * 6.2831853)
+    let stance = if p < 0.5 { 0.0 } else { 1.0 }
+    b.root = gpu.v3(
+        std.f32.sin(p * 6.2831853) * 0.12,
+        0.02 * std.f32.abs(std.f32.sin(p * 12.5663706)),
+        std.f32.cos(p * 6.2831853) * 0.06
+    )
+    let i = 0u64
+    while i < BONES {
+        b.turn[i] = gpu.v4s(0.0)
+        i += 1u64
+    }
+    // Eight driven bones: alternating arms and legs, the rest stay at rest.
+    let k = 0u64
+    while k < 8u64 {
+        let t = k.to_f32() / 7.0
+        let side = if k % 2u64 == 0u64 { 1.0 } else { -0.6 }
+        let a = swing * (0.35 + 0.40 * t) * side
+        b.turn[k] = gpu.v4(a, a * 0.25, gpu.mix(0.0, 0.35, stance), 1.0)
+        k += 1u64
+    }
+}
+
+/// Carries a mesh point (`w == 1`) or direction (`w == 0`) by bone `k` and all it hangs from.
+fn bender_carried(b: Bender, v: simd<f32, 4>, k: i32) -> gpu.Vec3 {
+    let p = gpu.xyz(v)
+    let w = gpu.w(v)
+    let i = k
+    let n = 0u64
+    while n < 7u64 && i >= 0i32 {
+        let bi = i.to_u64()
+        let c = bender_pivot(i).scale(w)
+        let r = gpu.xyz(b.turn[bi])
+        p = bender_bent(p.sub(c), r).add(c)
+        i = bender_parent(i)
+        n += 1u64
+    }
+    p.add(b.root.scale(w))
+}
+
+/// Stands the body as it was `ago` seconds back, blending the copied pose table toward now.
+/// Demonstrates copying the whole `[simd<f32, 4>; 20]` array by value (`kept = b.turn`).
+fn bender_stand(mut b: Bender, phase_now: f32, gone: f32) {
+    let kept = b.turn
+    let at = b.root
+    bender_pose(mut b, phase_now)
+    let i = 0u64
+    while i < BONES {
+        b.turn[i] = gpu.mix4(kept[i], b.turn[i], gone)
+        i += 1u64
+    }
+    b.root = at.add(b.root.sub(at).scale(gone))
+}
+
+@derive(Copy)
+pub struct FigureVarying {
+    @gpu.builtin(position) pub position: simd<f32, 4>
+    @gpu.location(0) pub uv: simd<f32, 2>
+    @gpu.location(1) pub n: gpu.Vec3
+    @gpu.location(2) pub at: gpu.Vec3
+    @gpu.location(3) pub screen: simd<f32, 2>
+    @gpu.location(4) pub shade: f32
+    @gpu.location(5) pub dark: f32
+    @gpu.location(6) pub tint: simd<f32, 4>
+    @gpu.location(7) pub toward: gpu.Vec3
+    @gpu.location(8) pub half_: gpu.Vec3
+}
+
+/// Fragment output with a discard flag: `@gpu.discard` lowers to `discard;` on the GPU and can
+/// be asserted directly in CPU tests.
+@derive(Copy)
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>
+    @gpu.discard pub cut: bool
+}
+
+/// @vertex
+fn figure_vs(door: gpu.Door, mut b: Bender, local: gpu.Vec3, n: gpu.Vec3, uv: simd<f32, 2>, bone: i32,
+    @gpu.builtin(vertex_index) nth: u32) -> FigureVarying {
+    bender_stand(mut b, 0.30, 0.5)
+    let p = bender_carried(b, local.to4(1.0), bone)
+    let turned_n = bender_carried(b, n.to4(0.0), bone).normalize()
+    let screen = gpu.door_on_screen(door, p)
+    let placed = gpu.door_place(door, screen)
+    let depth = std.f32.min(std.f32.max(0.5 - p.y / 30.0, 0.001), 0.999)
+    let tint = gpu.v4(0.82, 0.30, 0.22, 1.0)
+    let shadow = false
+    let dark = gpu.select_f32(0.0, 0.25, false) + gpu.select_f32(0.0, 0.6, shadow)
+    let shade = gpu.select_f32(1.0, 0.2, false) * (0.8 + 0.2 * nth.to_f32() / 65536.0) * gpu.select_f32(1.0, 0.2, false)
+    let lit_way = gpu.v3(0.3, 0.8, 0.5).normalize()
+    FigureVarying {
+        position: gpu.v4(gpu.x(placed), gpu.y(placed), depth, 1.0)
+        uv
+        n: turned_n
+        at: p
+        screen
+        shade
+        dark
+        tint
+        toward: lit_way
+        half_: lit_way.add(gpu.v3(0.0, 0.5, 0.8660254)).normalize()
+    }
+}
+
+/// @fragment
+fn figure_cut_fs(door: gpu.Door, paint: gpu.Tex2D, v: FigureVarying, @gpu.builtin(front_facing) front: bool) -> FragOut {
+    let s = gpu.sample(paint, gpu.Sampler.round(), v.uv)
+    let rough = gpu.fwidth3(v.n).length()
+    let edge = std.f32.min(std.f32.max((gpu.w(s) - 0.10) / std.f32.max(gpu.fwidth(gpu.w(s)), 0.004) + 0.5, 0.0), 1.0)
+    let cut_tex = edge < 0.25
+    // Half-gone figures are cut in a fine mist pattern: fract(52.98 * fract(dot(floor(screen * scale), ...))) > tint.a.
+    let pattern = gpu.fract(52.98 * gpu.fract(gpu.dot2(gpu.floor2(v.screen * door.scale), gpu.v2(0.0671, 0.00584))))
+    let cut_fade = v.dark < 0.5 && gpu.w(v.tint) < 0.99 && pattern > gpu.w(v.tint)
+    let cut_back = v.dark > 0.5 && v.dark < 0.7 && !front
+
+    let eye = gpu.v3(0.0, 0.5, 0.8660254)
+    let n = v.n.normalize()
+    let facing_eye = n.dot(eye)
+    let outward = if facing_eye < 0.0 && (!front || v.dark > 0.1) { n.neg() } else { n }
+    let calm = 1.0 / (1.0 + 5.0 * rough)
+    let lit = std.f32.min(std.f32.max(outward.dot(v.toward) * 0.72 + 0.28, 0.0), 1.0)
+    let turned = std.f32.min(std.f32.max(1.0 - outward.dot(eye), 0.0), 1.0)
+    let rim = std.f32.pow(turned, 2.6) * gpu.smoothstep_safe(-0.15, 0.75, outward.dot(v.toward) + 0.45 * outward.y) * gpu.w(v.tint)
+    let spec = std.f32.pow(std.f32.max(outward.dot(v.half_), 0.0), 26.0) * (1.0 - 0.5 * rough) * (0.25 + 0.4 * lit)
+    let base = gpu.rgb(v.tint)
+    let c0 = base.scale((0.72 + 0.28 * outward.y) * v.shade + lit * lit + rim * std.f32.sqrt(calm) + spec)
+    let c = gpu.v3(
+        std.f32.min(std.f32.max(c0.x, 0.0), 1.0),
+        std.f32.min(std.f32.max(c0.y, 0.0), 1.0),
+        std.f32.min(std.f32.max(c0.z, 0.0), 1.0)
+    )
+    let k = gpu.door_cover(door, v.screen) * edge
+    FragOut { colour: gpu.v4(c.x, c.y, c.z, 1.0) * k, cut: cut_tex || cut_fade || cut_back }
+}
+
+test "figures shader CPU: mutable 20-bone Bender, carried mesh and cut/discard flags" {
+    let door = gpu.Door.test_default()
+
+    // ── Bender bone table ──
+    let b = bender_zero()
+    assert near4(b.turn[0u64], gpu.v4s(0.0), 0.0) && near4(b.turn[19u64], gpu.v4s(0.0), 0.0)
+    assert near3(b.root, gpu.v3s(0.0), 0.0)
+
+    bender_pose(mut b, 0.25)
+    // phase 0.25: swing = sin(pi/2) = 1, stance = 0.
+    assert near1(gpu.x(b.turn[0u64]), 0.35, 1e-5)
+    assert near1(gpu.y(b.turn[0u64]), 0.0875, 1e-5)
+    assert near1(gpu.z(b.turn[0u64]), 0.0, 1e-6)
+    assert near1(gpu.x(b.turn[7u64]), 0.75 * -0.6, 1e-5)
+    assert near4(b.turn[8u64], gpu.v4s(0.0), 0.0)
+    assert near1(b.root.x, 0.12, 1e-5)
+    // Double-frequency bob is sin(pi) = 0 at phase 0.25; it peaks at phase 0.125.
+    assert near1(b.root.y, 0.0, 1e-5)
+    assert near1(b.root.z, 0.0, 1e-5)
+
+    // A bone at the rest pose with zero rotation: carried(pivot, 0) == pivot + root.
+    let rest = bender_zero()
+    let at_pivot = bender_carried(rest, bender_pivot(3i32).to4(1.0), 3i32)
+    assert near3(at_pivot, bender_pivot(3i32), 1e-5)
+    // A direction (w = 0) is not translated by root.
+    let dir = bender_carried(rest, gpu.v4(1.0, 0.0, 0.0, 0.0), 3i32)
+    assert near3(dir, gpu.v3(1.0, 0.0, 0.0), 1e-5)
+
+    // Rotating bone 0 about x by 90 degrees sends (0, 1, 0) -> (0, 0, 1) (chain carries it).
+    let posed = bender_zero()
+    posed.turn[0u64] = gpu.v4(1.5707964, 0.0, 0.0, 0.0)
+    let rotated = bender_carried(posed, gpu.v4(0.0, 1.0, 0.0, 0.0), 0i32)
+    assert near3(rotated, gpu.v3(0.0, 0.0, 1.0), 1e-5)
+
+    // Whole-array copy by value + blend: kept table is untouched by later poses.
+    let b2 = bender_zero()
+    bender_pose(mut b2, 0.25)
+    let kept = b2.turn
+    let kept0 = kept[0u64]
+    bender_stand(mut b2, 0.75, 0.5)
+    assert gpu.x(b2.turn[0u64]) != gpu.x(kept0)
+    assert gpu.x(kept[0u64]) == gpu.x(kept0)
+    // Blend at gone = 0.5 between phase .25 (x = .35) and .75 (x = -.35) gives 0.
+    assert near1(gpu.x(b2.turn[0u64]), 0.0, 1e-5)
+
+    // ── Vertex stage ──
+    let rest2 = bender_zero()
+    let vs = figure_vs(door, mut rest2, gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 1.0, 0.0), gpu.v2(0.25, 0.75), 0i32, 1000u32)
+    let expected_b = bender_zero()
+    bender_stand(mut expected_b, 0.30, 0.5)
+    let expected_p = bender_carried(expected_b, gpu.v3(0.0, 1.0, 0.0).to4(1.0), 0i32)
+    let expected_screen = gpu.door_on_screen(door, expected_p)
+    assert gpu.z(vs.position) > 0.001 && gpu.z(vs.position) < 0.999
+    assert gpu.w(vs.position) == 1.0
+    assert near3(vs.at, expected_p, 1e-5)
+    assert near2(vs.screen, expected_screen, 1e-5)
+    assert near2(gpu.xy(vs.position), gpu.xy(gpu.door_place(door, expected_screen)), 1e-5)
+    assert near1(vs.shade, 0.8 + 0.2 * 1000.0 / 65536.0, 1e-6)
+    assert vs.dark == 0.0
+    assert near1(vs.n.length(), 1.0, 1e-5)
+    assert near1(vs.half_.length(), 1.0, 1e-5)
+    assert gpu.w(vs.tint) == 1.0
+
+    // ── Fragment stage ──
+    let white = gpu.Tex2D.white()
+    // Fully opaque paint, lit front face, not faded: no discard and a positive covered colour.
+    let out = figure_cut_fs(door, white, vs, true)
+    assert !out.cut
+    assert gpu.w(out.colour) == 1.0
+    assert gpu.x(out.colour) > 0.0 && gpu.y(out.colour) > 0.0 && gpu.z(out.colour) > 0.0
+    assert gpu.x(out.colour) <= gpu.w(out.colour) && gpu.y(out.colour) <= gpu.w(out.colour) && gpu.z(out.colour) <= gpu.w(out.colour)
+
+    // Texture alpha below 0.10: edge goes to 0 < 0.25 => discard (cut = true, colour alpha 0).
+    let sparse = gpu.Tex2D.new(16u32, 16u32, [0.8, 0.2, 0.2, 0.0])
+    let cut_out = figure_cut_fs(door, sparse, vs, true)
+    assert cut_out.cut
+    assert gpu.w(cut_out.colour) == 0.0
+    // Texture alpha 0.10 is exactly on the threshold: edge = 0.5 >= 0.25, kept.
+    let edge_tex = gpu.Tex2D.new(16u32, 16u32, [0.8, 0.2, 0.2, 0.10])
+    assert !figure_cut_fs(door, edge_tex, vs, true).cut
+
+    // Back-face culling of closed shadow bodies: dark in (0.5, 0.7) and !front.
+    let shadow_v = FigureVarying { dark: 0.6, ..vs }
+    assert figure_cut_fs(door, white, shadow_v, false).cut
+    assert !figure_cut_fs(door, white, shadow_v, true).cut
+    // Outside the dark band, back faces are kept.
+    let open_v = FigureVarying { dark: 0.8, ..vs }
+    assert !figure_cut_fs(door, white, open_v, false).cut
+    let solid_v = FigureVarying { dark: 0.2, ..vs }
+    assert !figure_cut_fs(door, white, solid_v, false).cut
+
+    // Half-gone fade: with tint alpha 0.5 the fine mist pattern discards some pixels and keeps others.
+    let fade_v = FigureVarying { tint: gpu.v4(0.82, 0.30, 0.22, 0.5), ..vs }
+    let cut_count = 0u32
+    let keep_count = 0u32
+    let i = 0u64
+    while i < 64u64 {
+        let probe = FigureVarying { screen: gpu.v2(100.0 + i.to_f32(), 200.0), ..fade_v }
+        if figure_cut_fs(door, white, probe, true).cut { cut_count += 1u32 } else { keep_count += 1u32 }
+        i += 1u64
+    }
+    assert cut_count > 0u32 && keep_count > 0u32
+    // With opaque tint (alpha 1), the fade pattern never discards.
+    let i2 = 0u64
+    while i2 < 64u64 {
+        let probe = FigureVarying { screen: gpu.v2(100.0 + i2.to_f32(), 200.0), ..vs }
+        assert !figure_cut_fs(door, white, probe, true).cut
+        i2 += 1u64
+    }
+
+    // Off-screen figure: door_cover is zero, so the output colour is fully transparent but kept.
+    let off = gpu.Door { origin: gpu.v2(9000.0, 9000.0), ..door }
+    let off_v = FigureVarying { screen: gpu.v2(9000.0, 9000.0), ..vs }
+    let off_out = figure_cut_fs(off, white, off_v, true)
+    assert !off_out.cut && gpu.w(off_out.colour) == 0.0
+}
+
+// ── End-to-end CPU compute helper: clustered lighting with AtomicU32 ─────────
+
+const CLUSTER_SIDE: f32 = 4.0
+const CLUSTER_CAP: u64 = 4u64
+const CLUSTER_TOTAL: u64 = 16u64
+const LAMP_COUNT: u64 = 8u64
+
+@derive(Copy)
+struct Lamp {
+    pub at: gpu.Vec3
+    pub radius: f32
+    pub colour: gpu.Vec3
+}
+
+fn lamp(at: gpu.Vec3, radius: f32, colour: gpu.Vec3) -> Lamp {
+    Lamp { at, radius, colour }
+}
+
+/// 4 × 4 screen-space cluster index for a world point, clamped at the far edges.
+fn cluster_of(p: gpu.Vec3) -> u32 {
+    let ix = std.f32.min(std.f32.max(std.f32.floor(p.x / CLUSTER_SIDE), 0.0), 3.0).to_u32()
+    let iz = std.f32.min(std.f32.max(std.f32.floor(p.z / CLUSTER_SIDE), 0.0), 3.0).to_u32()
+    ix + iz * 4u32
+}
+
+/// Scatter one lamp into its cluster list: the atomic `add` returns the slot it claimed.
+/// Lamps past `CLUSTER_CAP` still count in the atomic but are not listed (returns false).
+fn cluster_add(mut counts: [gpu.AtomicU32; 16], mut lists: [u32; 64], lamp_index: u32, lamp_at: gpu.Vec3) -> bool {
+    let c = cluster_of(lamp_at).to_u64()
+    let slot = counts[c].add(1u32)
+    if slot >= CLUSTER_CAP.to_u32() { return false }
+    lists[c * CLUSTER_CAP + slot.to_u64()] = lamp_index
+    true
+}
+
+/// Compute pass body: one invocation per lamp, scattering into per-cluster atomic counters
+/// and index lists. Returns how many lamps overflowed `CLUSTER_CAP`.
+fn build_clusters(mut counts: [gpu.AtomicU32; 16], mut lists: [u32; 64], lamps: [Lamp; 8]) -> u32 {
+    let overflow = 0u32
+    let i = 0u64
+    while i < LAMP_COUNT {
+        if !cluster_add(mut counts, mut lists, i.to_u32(), lamps[i].at) {
+            overflow += 1u32
+        }
+        i += 1u64
+    }
+    overflow
+}
+
+/// Lighting helper: sums the lamps listed for the cluster containing `p`, with quadratic
+/// falloff to zero at each lamp's radius.
+fn light_cluster(counts: [gpu.AtomicU32; 16], lists: [u32; 64], lamps: [Lamp; 8], p: gpu.Vec3) -> gpu.Vec3 {
+    let c = cluster_of(p).to_u64()
+    let raw = counts[c].load()
+    let n = (if raw > CLUSTER_CAP.to_u32() { CLUSTER_CAP.to_u32() } else { raw }).to_u64()
+    let sum = gpu.v3s(0.0)
+    let k = 0u64
+    while k < n {
+        let li = lists[c * CLUSTER_CAP + k].to_u64()
+        let l = lamps[li]
+        let d = l.at.distance(p)
+        if d <= l.radius {
+            let w = 1.0 - d / l.radius
+            sum = sum.add(l.colour.scale(w * w))
+        }
+        k += 1u64
+    }
+    sum
+}
+
+fn empty_counts() -> [gpu.AtomicU32; 16] {
+    [gpu.AtomicU32.new(0u32); 16]
+}
+
+fn empty_lists() -> [u32; 64] {
+    [0u32; 64]
+}
+
+fn test_lamps() -> [Lamp; 8] {
+    [
+        lamp(gpu.v3(0.5, 0.0, 0.5), 2.0, gpu.v3(1.0, 0.2, 0.1)),
+        lamp(gpu.v3(1.0, 0.0, 1.0), 2.0, gpu.v3(0.1, 1.0, 0.2)),
+        lamp(gpu.v3(5.0, 0.0, 0.5), 2.0, gpu.v3(0.2, 0.2, 1.0)),
+        lamp(gpu.v3(9.0, 0.0, 0.5), 2.0, gpu.v3(1.0, 1.0, 0.0)),
+        lamp(gpu.v3(13.0, 0.0, 0.5), 2.0, gpu.v3(1.0, 0.0, 1.0)),
+        lamp(gpu.v3(0.5, 0.0, 5.0), 2.0, gpu.v3(0.0, 1.0, 1.0)),
+        lamp(gpu.v3(5.0, 0.0, 5.0), 2.0, gpu.v3(0.5, 0.5, 0.5)),
+        lamp(gpu.v3(13.0, 0.0, 13.0), 3.0, gpu.v3(0.9, 0.9, 0.9))
+    ]
+}
+
+test "clustered lighting compute helper with AtomicU32 counters and index lists" {
+    assert cluster_of(gpu.v3(-100.0, 0.0, -100.0)) == 0u32
+    assert cluster_of(gpu.v3(0.5, 0.0, 0.5)) == 0u32
+    assert cluster_of(gpu.v3(5.0, 0.0, 0.5)) == 1u32
+    assert cluster_of(gpu.v3(13.0, 0.0, 13.0)) == 15u32
+    assert cluster_of(gpu.v3(1e9, 0.0, 1e9)) == 15u32
+
+    let lamps = test_lamps()
+    let counts = empty_counts()
+    let lists = empty_lists()
+    let overflow = build_clusters(mut counts, mut lists, lamps)
+    assert overflow == 0u32
+
+    // Cluster 0 holds lamps 0 and 1, cluster 1 holds 2, ... cluster 15 holds 7.
+    assert counts[0u64].load() == 2u32
+    assert counts[1u64].load() == 1u32
+    assert counts[3u64].load() == 1u32
+    assert counts[4u64].load() == 1u32
+    assert counts[5u64].load() == 1u32
+    assert counts[15u64].load() == 1u32
+    let total = 0u32
+    for i in 0..16u64 { total += counts[i].load() }
+    assert total == 8u32
+
+    assert lists[0u64] == 0u32 && lists[1u64] == 1u32
+    assert lists[4u64] == 2u32
+    assert lists[8u64] == 3u32
+    assert lists[12u64] == 4u32
+    assert lists[16u64] == 5u32
+    assert lists[20u64] == 6u32
+    assert lists[60u64] == 7u32
+    // Untouched slots stay zero.
+    assert lists[2u64] == 0u32 && lists[5u64] == 0u32
+
+    // Lighting at lamp 0's own position: lamp 0 contributes fully; lamp 1 adds a partial falloff.
+    let at0 = light_cluster(counts, lists, lamps, gpu.v3(0.5, 0.0, 0.5))
+    let c0 = lamps[0u64].colour
+    let d01 = gpu.v3(1.0, 0.0, 1.0).distance(gpu.v3(0.5, 0.0, 0.5))
+    let w01 = 1.0 - d01 / 2.0
+    let expected = c0.add(lamps[1u64].colour.scale(w01 * w01))
+    assert near3(at0, expected, 1e-5)
+    assert at0.x > c0.x && at0.y > c0.y
+
+    // At lamp 7's position (cluster 15): only lamp 7, full strength.
+    let at7 = light_cluster(counts, lists, lamps, gpu.v3(13.0, 0.0, 13.0))
+    assert near3(at7, lamps[7u64].colour, 1e-6)
+    // Far corner of cluster 15 (30, 0, 30) is out of lamp 7's radius: zero light.
+    let far = light_cluster(counts, lists, lamps, gpu.v3(30.0, 0.0, 30.0))
+    assert near3(far, gpu.v3s(0.0), 1e-6)
+
+    // Empty cluster 10 (grid cell x=2, z=2): zero light even with lamps everywhere else.
+    assert counts[10u64].load() == 0u32
+    assert near3(light_cluster(counts, lists, lamps, gpu.v3(9.0, 0.0, 9.0)), gpu.v3s(0.0), 1e-6)
+
+    // Overflow: six lamps in cluster 0 — atomic count is 6, only the first four are listed.
+    let crowd: [Lamp; 8] = [
+        lamp(gpu.v3(0.1, 0.0, 0.1), 2.0, gpu.v3(1.0, 0.0, 0.0)),
+        lamp(gpu.v3(0.2, 0.0, 0.2), 2.0, gpu.v3(0.0, 1.0, 0.0)),
+        lamp(gpu.v3(0.3, 0.0, 0.3), 2.0, gpu.v3(0.0, 0.0, 1.0)),
+        lamp(gpu.v3(0.4, 0.0, 0.4), 2.0, gpu.v3(1.0, 1.0, 1.0)),
+        lamp(gpu.v3(0.5, 0.0, 0.5), 2.0, gpu.v3(0.5, 0.0, 0.0)),
+        lamp(gpu.v3(0.6, 0.0, 0.6), 2.0, gpu.v3(0.0, 0.5, 0.0)),
+        lamp(gpu.v3(5.0, 0.0, 0.5), 2.0, gpu.v3(0.0, 0.0, 0.5)),
+        lamp(gpu.v3(5.0, 0.0, 1.5), 2.0, gpu.v3(0.5, 0.5, 0.0))
+    ]
+    let counts2 = empty_counts()
+    let lists2 = empty_lists()
+    let over2 = build_clusters(mut counts2, mut lists2, crowd)
+    assert over2 == 2u32
+    assert counts2[0u64].load() == 6u32
+    assert counts2[1u64].load() == 2u32
+    assert lists2[0u64] == 0u32 && lists2[1u64] == 1u32 && lists2[2u64] == 2u32 && lists2[3u64] == 3u32
+    // Overflowing lamps 4 and 5 are not stored in cluster 0's list; cluster 1 starts at index 4.
+    assert lists2[4u64] == 6u32 && lists2[5u64] == 7u32
+    // light_cluster clamps the loop to CLUSTER_CAP, so it never reads past the four listed slots.
+    let lit0 = light_cluster(counts2, lists2, crowd, gpu.v3(0.4, 0.0, 0.4))
+    assert lit0.x > 0.0 && lit0.y > 0.0 && lit0.z > 0.0
+}
+
+// ── Mat3 (column-major) ──────────────────────────────────────────────────────
+
+test "Mat3 identity, cols (column-major) and new" {
+    let id = gpu.Mat3.identity()
+    let v = gpu.v3(3.0, -2.0, 5.0)
+    assert near3(id.mul_vec3(v), v, 0.0)
+    assert near3(id.c0, gpu.v3(1.0, 0.0, 0.0), 0.0)
+    assert near3(id.c1, gpu.v3(0.0, 1.0, 0.0), 0.0)
+    assert near3(id.c2, gpu.v3(0.0, 0.0, 1.0), 0.0)
+
+    // cols is column-major: the first three scalars are c0, the next three c1, then c2.
+    let m = gpu.Mat3.cols(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+    assert near3(m.c0, gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert near3(m.c1, gpu.v3(4.0, 5.0, 6.0), 0.0)
+    assert near3(m.c2, gpu.v3(7.0, 8.0, 9.0), 0.0)
+    // Basis vectors pick out whole columns.
+    assert near3(m.mul_vec3(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert near3(m.mul_vec3(gpu.v3(0.0, 1.0, 0.0)), gpu.v3(4.0, 5.0, 6.0), 0.0)
+    assert near3(m.mul_vec3(gpu.v3(0.0, 0.0, 1.0)), gpu.v3(7.0, 8.0, 9.0), 0.0)
+    // c0 * 1 + c1 * 2 + c2 * 3 = (1 + 8 + 21, 2 + 10 + 24, 3 + 12 + 27).
+    assert near3(m.mul_vec3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3(30.0, 36.0, 42.0), 1e-6)
+    assert near3(m.mul_vec3(gpu.v3s(0.0)), gpu.v3s(0.0), 0.0)
+
+    let n = gpu.Mat3.new(gpu.v3(1.0, 0.0, 0.0), gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0))
+    assert near3(n.mul_vec3(v), v, 0.0)
+    // Identity is a left and right neutral element for mul.
+    assert near3(id.mul(m).mul_vec3(v), m.mul_vec3(v), 1e-6)
+    assert near3(m.mul(id).mul_vec3(v), m.mul_vec3(v), 1e-6)
+}
+
+test "Mat3 mul_vec4 copies w through, free mul_vec3 alias, mul non-commutativity and transpose" {
+    let m = gpu.Mat3.cols(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+
+    // mul_vec4: xyz via mul_vec3, w untouched — including negative / fractional w.
+    assert near4(m.mul_vec4(gpu.v4(1.0, 2.0, 3.0, -7.5)), gpu.v4(30.0, 36.0, 42.0, -7.5), 1e-6)
+    assert near4(m.mul_vec4(gpu.v4(0.0, 1.0, 0.0, 0.0)), gpu.v4(4.0, 5.0, 6.0, 0.0), 0.0)
+
+    // Free alias mirrors the method (Mat2 style).
+    let v = gpu.v3(1.0, 2.0, 3.0)
+    assert near3(gpu.mul_vec3(m, v), m.mul_vec3(v), 0.0)
+
+    // mul applies its right operand first and is not commutative:
+    // S = diag(2, 3, 4), R swaps x and y. For (1, 2, 3):
+    //   S∘R sends (1,2,3) -> (2,1,3) -> (4,3,12);  R∘S sends (1,2,3) -> (2,6,12) -> (6,2,12).
+    let s = gpu.Mat3.cols(2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 4.0)
+    let r = gpu.Mat3.cols(0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert near3(s.mul(r).mul_vec3(v), gpu.v3(4.0, 3.0, 12.0), 1e-6)
+    assert near3(r.mul(s).mul_vec3(v), gpu.v3(6.0, 2.0, 12.0), 1e-6)
+    // Composition agrees with applying the factors in sequence, associatively.
+    assert near3(s.mul(r).mul_vec3(v), s.mul_vec3(r.mul_vec3(v)), 1e-6)
+    assert near3(s.mul(r).mul(m).mul_vec3(v), s.mul(r.mul(m)).mul_vec3(v), 1e-5)
+    assert near3(s.mul(r).mul(m).mul_vec3(v), s.mul(r).mul_vec3(m.mul_vec3(v)), 1e-5)
+
+    // transpose swaps rows and columns: columns of mᵀ are the rows of m.
+    let t = m.transpose()
+    assert near3(t.c0, gpu.v3(1.0, 4.0, 7.0), 0.0)
+    assert near3(t.c1, gpu.v3(2.0, 5.0, 8.0), 0.0)
+    assert near3(t.c2, gpu.v3(3.0, 6.0, 9.0), 0.0)
+    assert near3(t.mul_vec3(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(1.0, 4.0, 7.0), 0.0)
+    // Double transpose is the identity map on entries.
+    let tt = t.transpose()
+    assert near3(tt.c0, m.c0, 0.0) && near3(tt.c1, m.c1, 0.0) && near3(tt.c2, m.c2, 0.0)
+    assert near3(gpu.Mat3.identity().transpose().mul_vec3(v), v, 0.0)
+    // (Mᵀ v) · u == v · (M u) for two vectors (transpose adjoint identity).
+    let u = gpu.v3(-1.0, 2.0, 0.5)
+    assert near1(t.mul_vec3(v).dot(u), v.dot(m.mul_vec3(u)), 1e-5)
+}
+
+// ── Mat4 (column-major) ──────────────────────────────────────────────────────
+
+test "Mat4 identity, cols (column-major) and new" {
+    let id = gpu.Mat4.identity()
+    let v = gpu.v4(3.0, -2.0, 5.0, 7.0)
+    assert near4(id.mul_vec4(v), v, 0.0)
+    assert near4(id.c0, gpu.v4(1.0, 0.0, 0.0, 0.0), 0.0)
+    assert near4(id.c1, gpu.v4(0.0, 1.0, 0.0, 0.0), 0.0)
+    assert near4(id.c2, gpu.v4(0.0, 0.0, 1.0, 0.0), 0.0)
+    assert near4(id.c3, gpu.v4(0.0, 0.0, 0.0, 1.0), 0.0)
+
+    // cols is column-major: groups of four scalars are c0 .. c3 in order.
+    let m = gpu.Mat4.cols(
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+        13.0, 14.0, 15.0, 16.0
+    )
+    assert near4(m.c0, gpu.v4(1.0, 2.0, 3.0, 4.0), 0.0)
+    assert near4(m.c1, gpu.v4(5.0, 6.0, 7.0, 8.0), 0.0)
+    assert near4(m.c2, gpu.v4(9.0, 10.0, 11.0, 12.0), 0.0)
+    assert near4(m.c3, gpu.v4(13.0, 14.0, 15.0, 16.0), 0.0)
+    // Basis vectors pick out whole columns (w column included).
+    assert near4(m.mul_vec4(gpu.v4(1.0, 0.0, 0.0, 0.0)), gpu.v4(1.0, 2.0, 3.0, 4.0), 0.0)
+    assert near4(m.mul_vec4(gpu.v4(0.0, 0.0, 0.0, 1.0)), gpu.v4(13.0, 14.0, 15.0, 16.0), 0.0)
+    // c0 + c1 + c2 + c3 component-wise.
+    assert near4(m.mul_vec4(gpu.v4(1.0, 1.0, 1.0, 1.0)), gpu.v4(28.0, 32.0, 36.0, 40.0), 1e-6)
+    assert near4(m.mul_vec4(gpu.v4s(0.0)), gpu.v4s(0.0), 0.0)
+
+    let n = gpu.Mat4.new(gpu.v4s(1.0), gpu.v4s(2.0), gpu.v4s(3.0), gpu.v4s(4.0))
+    assert near4(n.mul_vec4(gpu.v4(1.0, 0.0, 0.0, 0.0)), gpu.v4s(1.0), 0.0)
+    assert near4(n.mul_vec4(gpu.v4(0.0, 0.0, 0.0, 1.0)), gpu.v4s(4.0), 0.0)
+    // Identity is neutral for mul on both sides.
+    assert near4(id.mul(m).mul_vec4(v), m.mul_vec4(v), 1e-6)
+    assert near4(m.mul(id).mul_vec4(v), m.mul_vec4(v), 1e-6)
+}
+
+test "Mat4 mul_vec3 (w=1, no divide) vs mul_vec3_projective (divide, w==0 undivided)" {
+    let m = gpu.Mat4.cols(
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+        13.0, 14.0, 15.0, 16.0
+    )
+    let p = gpu.v3(1.0, 1.0, 1.0)
+    // mul_vec3 appends w = 1 and does NOT divide: xyz = (28, 32, 36) even though w' = 40.
+    assert near3(m.mul_vec3(p), gpu.v3(28.0, 32.0, 36.0), 1e-6)
+    // mul_vec3_projective divides xyz by w' = 40.
+    assert near3(m.mul_vec3_projective(p), gpu.v3(0.7, 0.8, 0.9), 1e-6)
+    // They agree when the resulting w is 1 (identity, translation).
+    let id = gpu.Mat4.identity()
+    assert near3(id.mul_vec3_projective(p), p, 0.0)
+    assert near3(id.mul_vec3(p), id.mul_vec3_projective(p), 0.0)
+
+    // Translation lives in c3.xyz: points (w=1) move, directions (w=0) do not.
+    let tr = gpu.Mat4.cols(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        10.0, 20.0, 30.0, 1.0
+    )
+    assert near3(tr.mul_vec3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3(11.0, 22.0, 33.0), 1e-6)
+    assert near3(tr.mul_vec3_projective(gpu.v3(1.0, 2.0, 3.0)), gpu.v3(11.0, 22.0, 33.0), 1e-6)
+    assert near4(tr.mul_vec4(gpu.v4(1.0, 2.0, 3.0, 0.0)), gpu.v4(1.0, 2.0, 3.0, 0.0), 0.0)
+    assert near4(tr.mul_vec4(gpu.v4(1.0, 2.0, 3.0, 1.0)), gpu.v4(11.0, 22.0, 33.0, 1.0), 1e-6)
+
+    // Uniform scale by 2 in xyz (w column untouched): projective and plain agree here
+    // because w stays 1.
+    let sc = gpu.Mat4.cols(
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    )
+    assert near3(sc.mul_vec3(p), gpu.v3(2.0, 2.0, 2.0), 0.0)
+    assert near3(sc.mul_vec3_projective(p), gpu.v3(2.0, 2.0, 2.0), 0.0)
+
+    // w' == 0: projective returns the undivided xyz instead of dividing by zero.
+    let singular = gpu.Mat4.cols(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0
+    )
+    let q = gpu.v3(3.0, 4.0, 5.0)
+    assert near4(singular.mul_vec4(q.to4(1.0)), gpu.v4(3.0, 4.0, 5.0, 0.0), 0.0)
+    assert near3(singular.mul_vec3_projective(q), q, 0.0)
+    assert near3(singular.mul_vec3(q), q, 0.0)
+    // A genuinely singular third row also lands on w' == 0 only if the point is on the plane;
+    // here z' = 0 and w' = 0 for (0, 0, 0) under m's c2-free row mix — exact (0, 0, 0) stays finite.
+    let origin_proj = m.mul_vec3_projective(gpu.v3s(0.0))
+    assert origin_proj.x == origin_proj.x && origin_proj.y == origin_proj.y
+    assert near3(origin_proj, gpu.v3(13.0, 14.0, 15.0).scale(1.0 / 16.0), 1e-6)
+}
+
+test "Mat4 mul non-commutativity, associativity and transpose" {
+    let p = gpu.v3(1.0, 1.0, 1.0)
+    // T translates by (10, 0, 0); S scales xyz by 2.
+    let t = gpu.Mat4.cols(
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        10.0, 0.0, 0.0, 1.0
+    )
+    let s = gpu.Mat4.cols(
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    )
+    // T∘S: scale first, then translate. S∘T: translate first, then the translation is scaled.
+    assert near3(t.mul(s).mul_vec3(p), gpu.v3(12.0, 2.0, 2.0), 1e-6)
+    assert near3(s.mul(t).mul_vec3(p), gpu.v3(22.0, 2.0, 2.0), 1e-6)
+    assert near3(t.mul(s).mul_vec3(p), t.mul_vec3(s.mul_vec3(p)), 1e-6)
+    // Associativity on a third factor (the 1..16 matrix).
+    let m = gpu.Mat4.cols(
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+        13.0, 14.0, 15.0, 16.0
+    )
+    let v4p = gpu.v4(1.0, -1.0, 2.0, 1.0)
+    assert near4(t.mul(s).mul(m).mul_vec4(v4p), t.mul(s).mul_vec4(m.mul_vec4(v4p)), 1e-5)
+    assert near4(t.mul(s).mul(m).mul_vec4(v4p), t.mul(s.mul(m)).mul_vec4(v4p), 1e-5)
+
+    // Transpose: columns of mᵀ are the rows of m.
+    let mt = m.transpose()
+    assert near4(mt.c0, gpu.v4(1.0, 5.0, 9.0, 13.0), 0.0)
+    assert near4(mt.c1, gpu.v4(2.0, 6.0, 10.0, 14.0), 0.0)
+    assert near4(mt.c2, gpu.v4(3.0, 7.0, 11.0, 15.0), 0.0)
+    assert near4(mt.c3, gpu.v4(4.0, 8.0, 12.0, 16.0), 0.0)
+    assert near4(mt.mul_vec4(gpu.v4(1.0, 0.0, 0.0, 0.0)), gpu.v4(1.0, 5.0, 9.0, 13.0), 0.0)
+    // Double transpose restores every column; identity is symmetric.
+    let mtt = mt.transpose()
+    assert near4(mtt.c0, m.c0, 0.0) && near4(mtt.c1, m.c1, 0.0)
+    assert near4(mtt.c2, m.c2, 0.0) && near4(mtt.c3, m.c3, 0.0)
+    let idt = gpu.Mat4.identity().transpose()
+    assert near4(idt.mul_vec4(v4p), v4p, 0.0)
+    // Translation column moves to the bottom row under transpose.
+    assert near4(t.transpose().c3, gpu.v4(0.0, 0.0, 0.0, 1.0), 0.0)
+    assert near4(t.transpose().mul_vec4(gpu.v4(1.0, 1.0, 1.0, 0.0)), gpu.v4(1.0, 1.0, 1.0, 10.0), 1e-6)
+}
+
+// ── DepthSampler + depth-compare sampling ────────────────────────────────────
+
+test "DepthSampler.depth and sample_depth_compare(_level): 1.0 iff ref_depth <= depth" {
+    let ds = gpu.DepthSampler.depth()
+    assert ds.comparison
+    assert gpu.DepthSampler {}.comparison
+    let explicit = gpu.DepthSampler { comparison: true }
+    assert explicit.comparison
+
+    let uv = gpu.v2(0.25, 0.75)
+    let t = gpu.DepthTex2D.new(512u32, 512u32, 0.5)
+    assert t.wide == 512u32 && t.high == 512u32 && near1(t.depth, 0.5, 0.0)
+
+    // Closer (smaller ref depth) and exactly equal: visible -> 1.0.
+    assert gpu.sample_depth_compare(t, ds, uv, 0.25) == 1.0
+    assert gpu.sample_depth_compare(t, ds, uv, 0.5) == 1.0
+    assert gpu.sample_depth_compare(t, ds, uv, 0.0) == 1.0
+    assert gpu.sample_depth_compare(t, ds, uv, -1.0) == 1.0
+    // Farther than the stored depth: occluded -> 0.0.
+    assert gpu.sample_depth_compare(t, ds, uv, 0.75) == 0.0
+    assert gpu.sample_depth_compare(t, ds, uv, 1.0) == 0.0
+    // uv and sampler identity do not change the constant-depth CPU stub.
+    assert gpu.sample_depth_compare(t, explicit, gpu.v2(9.0, -9.0), 0.25) == 1.0
+    assert gpu.sample_depth_compare(t, gpu.DepthSampler {}, gpu.v2s(0.0), 0.75) == 0.0
+
+    // Level variant: identical compare, level ignored by the stub.
+    assert gpu.sample_depth_compare_level(t, ds, uv, 0.25, 0.0) == 1.0
+    assert gpu.sample_depth_compare_level(t, ds, uv, 0.5, 3.0) == 1.0
+    assert gpu.sample_depth_compare_level(t, ds, uv, 0.75, 0.0) == 0.0
+    assert gpu.sample_depth_compare_level(t, ds, uv, 0.75, 7.5) == 0.0
+
+    // Default depth (1.0): every in-range ref depth compares visible.
+    let full = gpu.DepthTex2D {}
+    assert gpu.sample_depth_compare(full, ds, uv, 1.0) == 1.0
+    assert gpu.sample_depth_compare(full, ds, uv, 1.5) == 0.0
+    // Zero-depth texture: only ref_depth <= 0 is visible.
+    let zero = gpu.DepthTex2D.new(4u32, 4u32, 0.0)
+    assert gpu.sample_depth_compare(zero, ds, uv, 0.0) == 1.0
+    assert gpu.sample_depth_compare(zero, ds, uv, 0.001) == 0.0
+}
+
+// ── TexCube + cube sampling ──────────────────────────────────────────────────
+
+test "TexCube.new/white/defaults and sample_cube(_level) return the fill colour" {
+    let uv_dir = gpu.v3(1.0, 0.0, 0.0)
+    let s = gpu.Sampler.edge()
+
+    let white = gpu.TexCube.white()
+    assert white.wide == 256u32 && white.high == 256u32
+    assert near4(gpu.sample_cube(white, s, uv_dir), gpu.v4s(1.0), 0.0)
+    let def = gpu.TexCube {}
+    assert def.wide == 256u32 && def.high == 256u32
+    assert near4(gpu.sample_cube(def, s, gpu.v3(-1.0, 2.0, -3.0)), gpu.v4s(1.0), 0.0)
+
+    let t = gpu.TexCube.new(64u32, 32u32, [0.25, 0.5, 0.75, 1.0])
+    assert t.wide == 64u32 && t.high == 32u32
+    let want = gpu.v4(0.25, 0.5, 0.75, 1.0)
+    // Every direction samples the same constant fill on the CPU stub.
+    assert near4(gpu.sample_cube(t, s, gpu.v3(1.0, 0.0, 0.0)), want, 0.0)
+    assert near4(gpu.sample_cube(t, gpu.Sampler.round(), gpu.v3(0.0, -1.0, 0.0)), want, 0.0)
+    assert near4(gpu.sample_cube(t, s, gpu.v3s(0.0)), want, 0.0)
+    assert near4(gpu.sample_cube(t, s, gpu.v3(0.577, 0.577, 0.577)), want, 0.0)
+    // Level variant: same fill, level ignored.
+    assert near4(gpu.sample_cube_level(t, s, uv_dir, 0.0), want, 0.0)
+    assert near4(gpu.sample_cube_level(t, s, uv_dir, 4.5), want, 0.0)
+    assert near4(gpu.sample_cube_level(white, s, uv_dir, 2.0), gpu.v4s(1.0), 0.0)
+    // Zero fill samples as zero.
+    let black = gpu.TexCube.new(8u32, 8u32, [0.0, 0.0, 0.0, 0.0])
+    assert near4(gpu.sample_cube(black, s, uv_dir), gpu.v4s(0.0), 0.0)
+}
+
+// ── inversesqrt / inversesqrt3 ───────────────────────────────────────────────
+
+test "inversesqrt and inversesqrt3: positive, unit, zero and negative inputs" {
+    assert near1(gpu.inversesqrt(1.0), 1.0, 1e-7)
+    assert near1(gpu.inversesqrt(4.0), 0.5, 1e-7)
+    assert near1(gpu.inversesqrt(0.25), 2.0, 1e-7)
+    assert near1(gpu.inversesqrt(9.0), 1.0 / 3.0, 1e-6)
+    assert near1(gpu.inversesqrt(2.0), 0.70710678, 1e-6)
+    // Non-positive inputs return 0.0 on the CPU stub (never NaN/inf).
+    assert gpu.inversesqrt(0.0) == 0.0
+    assert gpu.inversesqrt(-1.0) == 0.0
+    assert gpu.inversesqrt(-100.0) == 0.0
+    // Round-trip: inversesqrt(x)^-2 == x for positive x.
+    let r = gpu.inversesqrt(5.0)
+    assert near1(1.0 / (r * r), 5.0, 1e-4)
+
+    // Component-wise on Vec3, including a zero lane and a negative lane.
+    assert near3(gpu.inversesqrt3(gpu.v3(4.0, 1.0, 0.25)), gpu.v3(0.5, 1.0, 2.0), 1e-7)
+    assert near3(gpu.inversesqrt3(gpu.v3(9.0, 16.0, 0.0)), gpu.v3(1.0 / 3.0, 0.25, 0.0), 1e-6)
+    assert near3(gpu.inversesqrt3(gpu.v3(-4.0, 4.0, -1.0)), gpu.v3(0.0, 0.5, 0.0), 0.0)
+    assert near3(gpu.inversesqrt3(gpu.v3s(0.0)), gpu.v3s(0.0), 0.0)
+    // Component-wise: v * inversesqrt3(v) == (sqrt(3), sqrt(4), 0) = (1.732…, 2, 0).
+    let v = gpu.v3(3.0, 4.0, 0.0)
+    let inv = gpu.inversesqrt3(v)
+    assert near3(v.mul(inv), gpu.v3(1.7320508, 2.0, 0.0), 1e-6)
+}
+
+// ── all / any / all2 / any2 ──────────────────────────────────────────────────
+
+test "all/any on simd<f32,4> and all2/any2 on simd<f32,2>: every lane must be != 0.0" {
+    // all: true iff no lane is zero. Negative lanes count as non-zero.
+    assert gpu.all(gpu.v4(1.0, 2.0, 3.0, 4.0))
+    assert gpu.all(gpu.v4(-1.0, -2.0, -3.0, -4.0))
+    assert gpu.all(gpu.v4(0.001, -0.001, 1e30, -1e-30))
+    assert !gpu.all(gpu.v4(1.0, 2.0, 3.0, 0.0))
+    assert !gpu.all(gpu.v4(0.0, 2.0, 3.0, 4.0))
+    assert !gpu.all(gpu.v4(1.0, 0.0, 3.0, 4.0))
+    assert !gpu.all(gpu.v4(1.0, 2.0, 0.0, 4.0))
+    assert !gpu.all(gpu.v4s(0.0))
+
+    // any: true iff at least one lane is non-zero.
+    assert !gpu.any(gpu.v4s(0.0))
+    assert gpu.any(gpu.v4(0.0, 0.0, 0.0, 1.0))
+    assert gpu.any(gpu.v4(1.0, 0.0, 0.0, 0.0))
+    assert gpu.any(gpu.v4(0.0, -5.0, 0.0, 0.0))
+    assert gpu.any(gpu.v4(1.0, 2.0, 3.0, 4.0))
+    // all implies any; not-all is not the same as not-any (mixed vectors).
+    assert gpu.all(gpu.v4(1.0, 1.0, 1.0, 1.0)) && gpu.any(gpu.v4(1.0, 1.0, 1.0, 1.0))
+    assert !gpu.all(gpu.v4(1.0, 0.0, 1.0, 1.0)) && gpu.any(gpu.v4(1.0, 0.0, 1.0, 1.0))
+
+    // all2 / any2 on 2-vectors.
+    assert gpu.all2(gpu.v2(1.0, 2.0))
+    assert gpu.all2(gpu.v2(-1.0, -2.0))
+    assert !gpu.all2(gpu.v2(1.0, 0.0))
+    assert !gpu.all2(gpu.v2(0.0, 2.0))
+    assert !gpu.all2(gpu.v2s(0.0))
+    assert !gpu.any2(gpu.v2s(0.0))
+    assert gpu.any2(gpu.v2(0.0, 3.0))
+    assert gpu.any2(gpu.v2(-3.0, 0.0))
+    assert gpu.any2(gpu.v2(1.0, 2.0))
+    assert !gpu.all2(gpu.v2(0.0, 3.0)) && gpu.any2(gpu.v2(0.0, 3.0))
+}
+
+// ── x2 / y2 swizzle semantics (pinned for the shader front-end) ──────────────
+
+test "x2/y2 are .xy/.zw swizzles on simd<f32,4> (not scalar lane getters on simd<f32,2>)" {
+    // Distinct lane values pin down the exact lane order: x2 takes lanes (0, 1) as a
+    // 2-vector and y2 takes lanes (2, 3) — the `.xy` / `.zw` swizzle semantics.
+    let a = gpu.v4(10.0, 20.0, 30.0, 40.0)
+    assert near2(gpu.x2(a), gpu.v2(10.0, 20.0), 0.0)
+    assert near2(gpu.y2(a), gpu.v2(30.0, 40.0), 0.0)
+    assert near2(gpu.x2(a), gpu.xy(a), 0.0)
+    assert near2(gpu.y2(a), gpu.zw(a), 0.0)
+    // Recombining the halves rebuilds the original 4-vector.
+    let lo = gpu.x2(a)
+    let hi = gpu.y2(a)
+    assert near4(gpu.v4(lo2(lo), hi2(lo), lo2(hi), hi2(hi)), a, 0.0)
+    // Negative / zero lanes pass through untouched (no clamping or reordering).
+    let b = gpu.v4(-1.0, 0.0, 2.5, -3.5)
+    assert near2(gpu.x2(b), gpu.v2(-1.0, 0.0), 0.0)
+    assert near2(gpu.y2(b), gpu.v2(2.5, -3.5), 0.0)
+}

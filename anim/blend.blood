@@ -1,0 +1,438 @@
+namespace anim
+
+/// Any GPU-friendly value that can be smoothly interpolated: scalars, vectors,
+/// shader material payloads, bone-pose tables, morph weights.
+///
+/// `blend(a, b, 0.0)` must return `a` and `blend(a, b, 1.0)` must return `b`
+/// (for unit-quat `BonePose` operands). Most implementations are plain
+/// component-wise linear blends (extrapolating when `t` lies outside
+/// `[0, 1]`), so GPU shaders can run the identical arithmetic; `BonePose`
+/// bones use quaternion nlerp with `t` clamped inside (root still lerps).
+pub trait Blend {
+    fn blend(a: Self, b: Self, t: f32) -> Self
+}
+
+/// Builds `simd<f32, 4>` from four lanes.
+@inline
+pub fn v4(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([x, y, z, w])
+}
+
+/// Component-wise linear blend of two 4-vectors.
+@inline
+pub fn mix4(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    a + (b - a) * std.simd.f32x4.splat(t)
+}
+
+/// Component-wise linear blend of two 2-vectors.
+@inline
+pub fn mix2(a: simd<f32, 2>, b: simd<f32, 2>, t: f32) -> simd<f32, 2> {
+    a + (b - a) * std.simd.f32x2.splat(t)
+}
+
+impl Blend for f32 {
+    @inline
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        a + (b - a) * t
+    }
+}
+
+/// `Blend`-able newtype wrapper for a raw `simd<f32, 2>`.
+///
+/// Blood 0.0.25 refuses `impl Trait for simd<f32, N>` outright
+/// (`unsupported_type: impl target cannot be a simd vector type`), so raw
+/// vectors blend through [[mix2]] / [[mix4]] or these zero-cost wrappers.
+@derive(Copy)
+pub struct Vec2 {
+    pub v: simd<f32, 2>,
+}
+
+/// `Blend`-able newtype wrapper for a raw `simd<f32, 4>`.
+@derive(Copy)
+pub struct Vec4 {
+    pub v: simd<f32, 4>,
+}
+
+impl Blend for Vec2 {
+    @inline
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        Vec2 { v: mix2(a.v, b.v, t) }
+    }
+}
+
+impl Blend for Vec4 {
+    @inline
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        Vec4 { v: mix4(a.v, b.v, t) }
+    }
+}
+
+/// `Blend`-style blend for raw `simd<f32, 2>` values (same as [[mix2]]).
+@inline
+pub fn blend2(a: simd<f32, 2>, b: simd<f32, 2>, t: f32) -> simd<f32, 2> {
+    mix2(a, b, t)
+}
+
+/// `Blend`-style blend for raw `simd<f32, 4>` values (same as [[mix4]]).
+@inline
+pub fn blend4(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    mix4(a, b, t)
+}
+
+// ---------------------------------------------------------------------------
+// SurfaceFx — 48-byte GPU material payload (fits a uniform / instance record).
+// ---------------------------------------------------------------------------
+
+/// Byte stride of `SurfaceFx` (48 bytes = 12 `f32` words).
+pub const SURFACE_FX_BYTES: u64 = 48
+/// Number of `f32` words in `SurfaceFx.to_f32_array()`.
+pub const SURFACE_FX_FLOATS: u64 = 12
+/// Byte stride of `MorphWeights` (one `simd<f32, 4>`).
+pub const MORPH_WEIGHTS_BYTES: u64 = 16
+
+/// Shared surface / material FX payload. Exactly 48 bytes, 16-byte aligned,
+/// directly uploadable as 12 consecutive `f32` uniform words via
+/// `SurfaceFx.to_f32_array()`.
+///
+/// * `tint` — rgb albedo tint, a = blood coverage.
+/// * `fx`   — x = wetness, y = roughness_shift, z = heat_glow, w = dissolve.
+/// * `rim`  — rgb rim / curse colour, a = intensity.
+@repr(C, nopad) @derive(Copy)
+pub struct SurfaceFx {
+    pub tint: simd<f32, 4>,
+    pub fx: simd<f32, 4>,
+    pub rim: simd<f32, 4>,
+}
+
+impl Blend for SurfaceFx {
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        SurfaceFx { tint: mix4(a.tint, b.tint, t), fx: mix4(a.fx, b.fx, t), rim: mix4(a.rim, b.rim, t) }
+    }
+}
+
+/// Dry, untouched surface.
+pub fn SurfaceFx.clean() -> SurfaceFx {
+    SurfaceFx { tint: v4(1.0, 1.0, 1.0, 0.0), fx: v4(0.0, 0.0, 0.0, 0.0), rim: v4(0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Rain / river-soaked surface: glossy, cool-shifted, faint sky sheen.
+pub fn SurfaceFx.wet() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(0.82, 0.86, 0.92, 0.0),
+        fx: v4(1.0, -0.35, 0.0, 0.0),
+        rim: v4(0.35, 0.50, 0.70, 0.20),
+    }
+}
+
+/// Fresh blood: deep red albedo, full coverage, damp and slightly roughened.
+pub fn SurfaceFx.bloodied() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(0.72, 0.10, 0.08, 1.0),
+        fx: v4(0.55, -0.15, 0.0, 0.0),
+        rim: v4(0.45, 0.03, 0.02, 0.35),
+    }
+}
+
+/// Burnt / ember-lit surface: charcoal albedo with hot orange rim glow.
+pub fn SurfaceFx.scorched() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(0.20, 0.17, 0.15, 0.0),
+        fx: v4(0.0, 0.45, 1.0, 0.0),
+        rim: v4(1.0, 0.35, 0.08, 1.0),
+    }
+}
+
+/// Hexed surface: violet tint, unnatural roughness, strong purple rim.
+pub fn SurfaceFx.cursed() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(0.42, 0.25, 0.62, 0.0),
+        fx: v4(0.15, -0.20, 0.30, 0.0),
+        rim: v4(0.55, 0.20, 1.0, 0.80),
+    }
+}
+
+/// Fully dissolved / phased-out surface (`fx.w = 1.0`).
+pub fn SurfaceFx.dissolved() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(0.78, 0.85, 0.90, 0.0),
+        fx: v4(0.0, 0.10, 0.0, 1.0),
+        rim: v4(0.30, 0.65, 0.90, 0.45),
+    }
+}
+
+/// Additive hit-flash overlay: over-bright albedo and a white-hot rim.
+/// Blend onto any base with a weight that fades from 1 to 0.
+pub fn SurfaceFx.flash() -> SurfaceFx {
+    SurfaceFx {
+        tint: v4(1.80, 1.75, 1.60, 0.0),
+        fx: v4(0.0, 0.0, 0.60, 0.0),
+        rim: v4(1.0, 0.95, 0.85, 1.0),
+    }
+}
+
+/// Packed uniform upload: `[tint.rgb, tint.a, fx.xyzw, rim.rgb, rim.a]`.
+pub fn SurfaceFx.to_f32_array(fx: SurfaceFx) -> [f32; 12] {
+    let t = std.simd.f32x4.to_array(fx.tint)
+    let f = std.simd.f32x4.to_array(fx.fx)
+    let r = std.simd.f32x4.to_array(fx.rim)
+    [t[0], t[1], t[2], t[3], f[0], f[1], f[2], f[3], r[0], r[1], r[2], r[3]]
+}
+
+// ---------------------------------------------------------------------------
+// BonePose — compact fixed 8-bone skeletal pose (quaternion per bone + root).
+// ---------------------------------------------------------------------------
+
+/// Number of bones in a `BonePose`.
+pub const BONE_COUNT: u64 = 8
+
+/// Mask bits for bones 0..3 (lower body / legs).
+pub const BONE_MASK_LOWER: u32 = 0x0Fu32
+/// Mask bits for bones 4..7 (upper body / spine, arms, head).
+pub const BONE_MASK_UPPER: u32 = 0xF0u32
+/// Mask bits for all 8 bones.
+pub const BONE_MASK_ALL: u32 = 0xFFu32
+/// Optional bit 8: when set, `blend_masked` also blends `root`.
+pub const BONE_MASK_ROOT: u32 = 0x100u32
+
+// ---------------------------------------------------------------------------
+// Private quaternion helpers over `simd<f32, 4>` lanes `(x, y, z, w)`.
+// `anim` stays standalone: no cross-batch import, lane math only (PLAN §1 DAG).
+// ---------------------------------------------------------------------------
+
+/// Squared-length degeneracy threshold for quaternion lanes.
+priv const Q_DEGEN_LEN2: f32 = 1.0e-12
+
+@inline
+priv fn q_dot(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    aa[0] * bb[0] + aa[1] * bb[1] + aa[2] * bb[2] + aa[3] * bb[3]
+}
+
+@inline
+priv fn q_neg(q: simd<f32, 4>) -> simd<f32, 4> {
+    v4(0.0, 0.0, 0.0, 0.0) - q
+}
+
+/// Renormalizes a quaternion; degenerate lanes (squared length `< 1e-12`,
+/// including NaN) fall back to the identity `(0, 0, 0, 1)`.
+priv fn q_norm(q: simd<f32, 4>) -> simd<f32, 4> {
+    let len2 = q_dot(q, q)
+    if !(len2 >= Q_DEGEN_LEN2) { return v4(0.0, 0.0, 0.0, 1.0) }
+    q * std.simd.f32x4.splat(1.0 / std.f32.sqrt(len2))
+}
+
+/// Hamilton product `a ⊗ b` for w-last quaternions `(x, y, z, w)`: the
+/// composite rotation applies `b` first, then `a`.
+priv fn q_mul(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    let ax = aa[0]
+    let ay = aa[1]
+    let az = aa[2]
+    let aw = aa[3]
+    let bx = bb[0]
+    let by = bb[1]
+    let bz = bb[2]
+    let bw = bb[3]
+    v4(
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+}
+
+/// Normalized lerp with shortest-path handling: `t` is clamped to `[0, 1]`,
+/// `b` is flipped to the `a` hemisphere when `dot(a, b) < 0` (so `q` and
+/// `-q` — the same rotation — blend through unit quats, never the zero
+/// quat), then the lerp is renormalized. A degenerate operand (squared
+/// length `< 1e-12`) falls back to the other operand; both degenerate
+/// yields the identity.
+priv fn q_nlerp(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    let tt = clamp01(t)
+    let la = q_dot(a, a)
+    let lb = q_dot(b, b)
+    let a_degen = !(la >= Q_DEGEN_LEN2)
+    let b_degen = !(lb >= Q_DEGEN_LEN2)
+    if a_degen && b_degen { return v4(0.0, 0.0, 0.0, 1.0) }
+    if a_degen { return q_norm(b) }
+    if b_degen { return q_norm(a) }
+    let bb = if q_dot(a, b) < 0.0 { q_neg(b) } else { b }
+    q_norm(mix4(a, bb, tt))
+}
+
+/// Exact `slerp(identity, q, w)` for unclamped `w`: the axis-angle scale
+/// `exp(w * log(q))`. `q` is normalized and flipped to the `w >= 0`
+/// hemisphere (same rotation, principal angle in `[0, π]`); with
+/// `half = atan2(|xyz|, w)` the scaled vector part is
+/// `xyz * sin(w * half) / |xyz|` and the scalar part `cos(w * half)`, so
+/// `w = 2` doubles the rotation angle instead of extrapolating lanes.
+priv fn q_slerp_from_id(q: simd<f32, 4>, w: f32) -> simd<f32, 4> {
+    let n0 = q_norm(q)
+    let n = if std.simd.f32x4.lane(n0, 3u64) < 0.0 { q_neg(n0) } else { n0 }
+    let aa = std.simd.f32x4.to_array(n)
+    let vx = aa[0]
+    let vy = aa[1]
+    let vz = aa[2]
+    let qw = aa[3]
+    let sv = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+    let half = std.f32.atan2(sv, qw)
+    let scaled = w * half
+    if sv < 1.0e-12 { return v4(0.0, 0.0, 0.0, std.f32.cos(scaled)) }
+    let ratio = std.f32.sin(scaled) / sv
+    q_norm(v4(vx * ratio, vy * ratio, vz * ratio, std.f32.cos(scaled)))
+}
+
+/// Ideal rest pose: every bone is the identity quaternion `(0, 0, 0, 1)` and the
+/// root translation is zero.
+pub fn BonePose.identity() -> BonePose {
+    let q = v4(0.0, 0.0, 0.0, 1.0)
+    BonePose { rot: [q; 8], root: v4(0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Neutral *additive delta*: every bone quat is the identity `(0, 0, 0, 1)`
+/// and the root is `(0, 0, 0, 0)`, so `BonePose.add_delta(base,
+/// BonePose.zero(), w)` returns (renormalized) `base` for any `w`. This is
+/// the additive-neutral meaning of `zero()` (PLAN §5.3 breaking fix); bone
+/// lanes are never the degenerate all-zero quat in a well-formed pose.
+pub fn BonePose.zero() -> BonePose {
+    let q = v4(0.0, 0.0, 0.0, 1.0)
+    BonePose { rot: [q; 8], root: v4(0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Alias for `BonePose.zero()`: the neutral additive delta pose.
+pub fn BonePose.neutral_delta() -> BonePose {
+    BonePose.zero()
+}
+
+/// Bit mask for a single bone index (`0..8`).
+pub fn bone_bit(index: u64) -> u32 {
+    if index >= BONE_COUNT { 0u32 } else { 1u32 << index.to_u32() }
+}
+
+/// Quaternion-correct blend: per-bone `q_nlerp` (t clamped inside, shortest
+/// path, renormalized); the root stays a component-wise lerp at `t`.
+@inline
+priv fn lerp_bone_pose(a: BonePose, b: BonePose, t: f32) -> BonePose {
+    let r = [a.rot[0]; 8]
+    for i in 0..8u64 {
+        r[i] = q_nlerp(a.rot[i], b.rot[i], t)
+    }
+    BonePose { rot: r, root: mix4(a.root, b.root, t) }
+}
+
+impl Blend for BonePose {
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        lerp_bone_pose(a, b, t)
+    }
+}
+
+/// A fixed 8-bone pose: `rot[i]` is bone `i`'s (x, y, z, w) quaternion and
+/// `root` is the (x, y, z, scale) root transform. 144 bytes, `Copy`, zero heap.
+@derive(Copy)
+pub struct BonePose {
+    pub rot: [simd<f32, 4>; 8],
+    pub root: simd<f32, 4>,
+}
+
+/// Blends every bone (per-bone `q_nlerp`, `t` clamped inside) and the root
+/// (component lerp) from `a` to `b` by `t`.
+pub fn BonePose.blend(a: BonePose, b: BonePose, t: f32) -> BonePose {
+    lerp_bone_pose(a, b, t)
+}
+
+/// Blends only the bones whose bit is set in `mask` (`bone_bit(i)`), keeping
+/// `a`'s value for every other bone. The root stays `a.root` unless
+/// `BONE_MASK_ROOT` (bit 8) is also set, so upper-body overlays inherit the
+/// base layer's root motion untouched.
+///
+/// `t` is clamped to `[0, 1]` (a mask weight is a blend fraction, never an
+/// extrapolation).
+pub fn BonePose.blend_masked(a: BonePose, b: BonePose, t: f32, mask: u32) -> BonePose {
+    let r = a.rot
+    for i in 0..8u64 {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            r[i] = q_nlerp(a.rot[i], b.rot[i], t)
+        }
+    }
+    let root = if (mask & BONE_MASK_ROOT) != 0u32 { mix4(a.root, b.root, clamp01(t)) } else { a.root }
+    BonePose { rot: r, root }
+}
+
+/// Additive layering in quaternion space: per bone
+/// `normalize(base_q ⊗ slerp(identity, delta_q, weight))` (Hamilton product,
+/// `weight` unclamped so callers can amplify or invert deltas); the root is
+/// `base.root + delta.root * weight`. The `delta` operand is a *delta pose*
+/// (`BonePose.zero()` / `neutral_delta()` is neutral), not an absolute pose.
+pub fn BonePose.add_delta(base: BonePose, delta: BonePose, weight: f32) -> BonePose {
+    let r = [base.rot[0]; 8]
+    for i in 0..8u64 {
+        r[i] = q_norm(q_mul(base.rot[i], q_slerp_from_id(delta.rot[i], weight)))
+    }
+    BonePose { rot: r, root: base.root + delta.root * std.simd.f32x4.splat(weight) }
+}
+
+/// Adds `b` (a delta pose) onto `a`: exactly `add_delta(a, b, 1.0)`.
+pub fn BonePose.add(a: BonePose, b: BonePose) -> BonePose {
+    BonePose.add_delta(a, b, 1.0)
+}
+
+/// Scales an additive delta by `weight`: per bone
+/// `slerp(identity, delta_q, weight)` (rotation angle scaled, unclamped);
+/// the root is scaled component-wise.
+pub fn BonePose.scale(delta: BonePose, weight: f32) -> BonePose {
+    let r = [delta.rot[0]; 8]
+    for i in 0..8u64 {
+        r[i] = q_slerp_from_id(delta.rot[i], weight)
+    }
+    BonePose { rot: r, root: delta.root * std.simd.f32x4.splat(weight) }
+}
+
+// ---------------------------------------------------------------------------
+// MorphWeights — 16-byte, 4-target mesh morph payload.
+// ---------------------------------------------------------------------------
+
+/// Weights for up to four morph targets, stored as one `simd<f32, 4>`:
+/// `x` = crack/cracks opening, `y` = ruin/collapse, `z` = swell/breath,
+/// `w` = dissolve. Exactly 16 bytes, `@repr(C, nopad)`.
+@repr(C, nopad) @derive(Copy)
+pub struct MorphWeights {
+    pub w: simd<f32, 4>,
+}
+
+impl Blend for MorphWeights {
+    fn blend(a: Self, b: Self, t: f32) -> Self {
+        MorphWeights { w: mix4(a.w, b.w, t) }
+    }
+}
+
+/// All targets at zero.
+pub fn MorphWeights.zero() -> MorphWeights {
+    MorphWeights { w: v4(0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Explicit target weights `(crack, ruin, swell, dissolve)`.
+pub fn MorphWeights.new(crack: f32, ruin: f32, swell: f32, dissolve: f32) -> MorphWeights {
+    MorphWeights { w: v4(crack, ruin, swell, dissolve) }
+}
+
+/// Pristine mesh: `(0, 0, 0, 0)`.
+pub fn MorphWeights.intact() -> MorphWeights {
+    MorphWeights.zero()
+}
+
+/// Hairline cracks only: `(1, 0, 0, 0)`.
+pub fn MorphWeights.cracked() -> MorphWeights {
+    MorphWeights.new(1.0, 0.0, 0.0, 0.0)
+}
+
+/// Cracked and collapsed: `(1, 1, 0, 0)`.
+pub fn MorphWeights.ruined() -> MorphWeights {
+    MorphWeights.new(1.0, 1.0, 0.0, 0.0)
+}
+
+/// Packed upload form `[crack, ruin, swell, dissolve]`.
+pub fn MorphWeights.to_f32_array(mw: MorphWeights) -> [f32; 4] {
+    std.simd.f32x4.to_array(mw.w)
+}

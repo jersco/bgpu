@@ -1,0 +1,390 @@
+/// CPU tests + shader-compiler smoke tests for the Wave-3 shaders
+/// (`bgpu_shaders.*`, PLAN.md §5.9).
+///
+/// Dual-life: the CPU tests call every shader entry with `gpu.*` stubs; the
+/// smoke test reads the shader sources back from disk and runs them through
+/// `shader_front.parse_and_lower` + `shader_check.validate_module_with`
+/// (generic ABI) + all five emitters (GLSL/MSL/WGSL/SPIR-V/HLSL) so a shader
+/// that only typechecks on the CPU still fails here loudly. The host-only
+/// `surface_fx_uniform` bridge lives here (not in `common.blood`) so the
+/// front-end never sees the host-only `anim.SurfaceFx` type.
+namespace bgpu_shaders.tests
+
+/// Host-only bridge: `anim.SurfaceFx` (48 B, 12 f32) -> the shader-side
+/// `SurfaceFxUniform` with identical field order and values.
+pub fn surface_fx_uniform(fx: anim.SurfaceFx) -> bgpu_shaders.common.SurfaceFxUniform {
+    let a = fx.to_f32_array()
+    bgpu_shaders.common.SurfaceFxUniform {
+        tint: gpu.v4(a[0], a[1], a[2], a[3])
+        fx: gpu.v4(a[4], a[5], a[6], a[7])
+        rim: gpu.v4(a[8], a[9], a[10], a[11])
+    }
+}
+
+fn any_error(diags: Vec<shader_ir.Diagnostic>) -> bool {
+    for i in 0..diags.len() {
+        let d = diags[i].clone()
+        if d.severity == .Error {
+            dbg(d.message.clone())
+            return true
+        }
+    }
+    false
+}
+
+fn read_shader(rel: str) -> str needs { std.sys.Fs } {
+    let candidates = [
+        "shaders/${rel}"
+        "./shaders/${rel}"
+    ]
+    let out = ""
+    let i = 0u64
+    while i < candidates.len() {
+        if out == "" {
+            let p = candidates[i].clone()
+            let ok = try {
+                if std.sys.Fs.exists(p.clone())? {
+                    out = std.sys.Fs.read_text(p)?
+                }
+                true
+            } catch { _ => false }
+            let _ = ok
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn smoke_shader(name: str) -> bool needs { std.sys.Fs } {
+    let common_text = read_shader("common.blood")
+    let text = read_shader(name)
+    assert common_text != ""
+    assert text != ""
+    let files = Vec.new<shader_front.SourceFile>()
+    files.push(shader_front.SourceFile { name: "common.blood".clone(), text: common_text })
+    files.push(shader_front.SourceFile { name: name.clone(), text })
+    let abi = shader_ir.HostAbi.generic()
+    let res = shader_front.parse_and_lower(files)
+    let m = res.0
+    if any_error(res.1.clone()) {
+        return false
+    }
+    let vres = shader_check.validate_module_with(m, abi)
+    if any_error(vres.1.clone()) {
+        return false
+    }
+    let ok = true
+    let stage_i = 0u64
+    while stage_i < 2u64 {
+        let stage = if stage_i == 0u64 { shader_ir.Stage.Vertex } else { shader_ir.Stage.Fragment }
+        let g = shader_emit.emit_glsl_with(m, stage, abi)
+        if any_error(g.1.clone()) || g.0 == "" {
+            ok = false
+        }
+        let h = shader_emit.emit_hlsl(m, stage, abi)
+        if any_error(h.1.clone()) || h.0 == "" {
+            ok = false
+        }
+        let s = shader_emit.emit_spirv(m, stage, abi)
+        if any_error(s.1.clone()) || s.0.len() < 5u64 {
+            ok = false
+        }
+        stage_i += 1u64
+    }
+    let ms = shader_emit.emit_msl_with(m, abi)
+    if any_error(ms.1.clone()) || ms.0 == "" {
+        ok = false
+    }
+    let wg = shader_emit.emit_wgsl(m)
+    if any_error(wg.1.clone()) || wg.0 == "" {
+        ok = false
+    }
+    ok
+}
+
+fn test_frame() -> bgpu_shaders.common.FrameUbo {
+    bgpu_shaders.common.FrameUbo {
+        sun_dir: gpu.v3(0.25, 0.75, 0.61)
+        cam_pos: gpu.v3(0.0, 0.0, 5.0)
+        ..bgpu_shaders.common.FrameUbo.identity()
+    }
+}
+
+fn sky_varying(dir: gpu.Vec3) -> bgpu_shaders.skybox.Varying {
+    bgpu_shaders.skybox.Varying { position: gpu.v4s(0.0), dir }
+}
+
+fn test_varying() -> bgpu_shaders.pbr_lit.Varying {
+    bgpu_shaders.pbr_lit.Varying {
+        position: gpu.v4s(0.0)
+        world_pos: gpu.v3s(0.0)
+        normal: gpu.v3(0.0, 0.0, 1.0)
+        tangent: gpu.v3(1.0, 0.0, 0.0)
+        uv: gpu.v2(0.5, 0.5)
+    }
+}
+
+test "bgpu_shaders: pbr_lit clean vs bloodied vs dissolved on CPU" {
+    let frame = test_frame()
+    let albedo = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(1.0, 1.0, 1.0, 1.0))
+    let mr = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(0.0, 0.6, 0.0, 1.0))
+    let samp = gpu.Sampler.edge()
+    let lit_shadow = gpu.DepthTex2D { depth: 1.0 }
+    let dark_shadow = gpu.DepthTex2D { depth: 0.0 }
+    let dsamp = gpu.DepthSampler.depth()
+    let v = test_varying()
+
+    let clean = bgpu_shaders.pbr_lit.fs(
+        frame, albedo, samp, mr, lit_shadow, dsamp,
+        surface_fx_uniform(anim.SurfaceFx.clean()), v
+    )
+    assert !clean.cut
+    assert gpu.x(clean.colour) > 0.1
+
+    let bloodied = bgpu_shaders.pbr_lit.fs(
+        frame, albedo, samp, mr, lit_shadow, dsamp,
+        surface_fx_uniform(anim.SurfaceFx.bloodied()), v
+    )
+    assert !bloodied.cut
+    assert gpu.z(bloodied.colour) < gpu.z(clean.colour) * 0.5
+    assert gpu.x(bloodied.colour) < gpu.x(clean.colour)
+
+    let dissolved = bgpu_shaders.pbr_lit.fs(
+        frame, albedo, samp, mr, lit_shadow, dsamp,
+        surface_fx_uniform(anim.SurfaceFx.dissolved()), v
+    )
+    assert dissolved.cut == true
+
+    let shadowed = bgpu_shaders.pbr_lit.fs(
+        frame, albedo, samp, mr, dark_shadow, dsamp,
+        surface_fx_uniform(anim.SurfaceFx.clean()), v
+    )
+    assert !shadowed.cut
+    assert gpu.x(shadowed.colour) < gpu.x(clean.colour)
+}
+
+test "bgpu_shaders: surface_fx_uniform bridge matches anim.SurfaceFx lanes" {
+    let fx = anim.SurfaceFx.scorched()
+    let u = surface_fx_uniform(fx)
+    let a = fx.to_f32_array()
+    assert gpu.x(u.tint) == a[0] && gpu.y(u.tint) == a[1] && gpu.z(u.tint) == a[2] && gpu.w(u.tint) == a[3]
+    assert gpu.x(u.fx) == a[4] && gpu.y(u.fx) == a[5] && gpu.z(u.fx) == a[6] && gpu.w(u.fx) == a[7]
+    assert gpu.x(u.rim) == a[8] && gpu.y(u.rim) == a[9] && gpu.z(u.rim) == a[10] && gpu.w(u.rim) == a[11]
+}
+
+test "bgpu_shaders: pbr_lit compiles through front/check/all emitters" {
+    provide { std.sys.Host } {
+        assert smoke_shader("pbr_lit.blood")
+    }
+}
+
+test "bgpu_shaders: common fog/joints/skin/GGX helpers on CPU" {
+    assert bgpu_shaders.common.fog_factor(0.0, 0.1) == 0.0
+    assert bgpu_shaders.common.fog_factor(10.0, 0.0) == 0.0
+    let ff = bgpu_shaders.common.fog_factor(100.0, 0.1)
+    assert ff > 0.9 && ff < 1.0
+    let fogged = bgpu_shaders.common.apply_fog(gpu.v4s(0.0), gpu.v4s(1.0), 0.5)
+    assert gpu.x(fogged) > 0.49 && gpu.x(fogged) < 0.51
+
+    let js = bgpu_shaders.common.unpack_joints(mesh.pack_joints4(1u32, 2u32, 3u32, 4u32))
+    assert js[0] == 1u32 && js[1] == 2u32 && js[2] == 3u32 && js[3] == 4u32
+
+    let ident = bgpu_shaders.common.skin_vertex(
+        gpu.v3(1.0, 2.0, 3.0), gpu.v3(0.0, 1.0, 0.0), gpu.v3(1.0, 0.0, 0.0),
+        mesh.pack_joints4(0u32, 0u32, 0u32, 0u32), gpu.v4(1.0, 0.0, 0.0, 0.0),
+        bgpu_shaders.common.BonePalette.identity()
+    )
+    assert ident.pos.near(gpu.v3(1.0, 2.0, 3.0), 1e-6)
+    assert ident.normal.near(gpu.v3(0.0, 1.0, 0.0), 1e-6)
+    assert ident.tangent.near(gpu.v3(1.0, 0.0, 0.0), 1e-6)
+
+    let pal = bgpu_shaders.common.BonePalette.identity()
+    pal.bones[0] = gpu.Mat4.cols(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0)
+    let moved = bgpu_shaders.common.skin_vertex(
+        gpu.v3(1.0, 2.0, 3.0), gpu.v3(0.0, 1.0, 0.0), gpu.v3(1.0, 0.0, 0.0),
+        mesh.pack_joints4(0u32, 1u32, 2u32, 3u32), gpu.v4(1.0, 0.0, 0.0, 0.0), pal
+    )
+    assert moved.pos.near(gpu.v3(11.0, 22.0, 33.0), 1e-5)
+
+    let d = bgpu_shaders.common.ggx_d(1.0, 1.0)
+    assert d > 0.31 && d < 0.33
+    assert bgpu_shaders.common.schlick_fresnel(1.0, 0.04) > 0.039 && bgpu_shaders.common.schlick_fresnel(1.0, 0.04) < 0.041
+    assert bgpu_shaders.common.schlick_fresnel(0.0, 0.04) > 0.99
+    let g = bgpu_shaders.common.smith_g(1.0, 1.0, 0.5)
+    assert g > 0.99 && g < 1.01
+    let shadowed = bgpu_shaders.common.pbr_direct_sun(
+        gpu.v3s(1.0), gpu.v3(0.0, 0.0, 1.0), gpu.v3(0.0, 0.0, 1.0), gpu.v3(0.0, 0.0, 1.0),
+        gpu.v3s(1.0), 0.0, 0.5, 0.0
+    )
+    assert shadowed.near(gpu.v3s(0.0), 1e-9)
+}
+
+test "bgpu_shaders: pbr_lit vs identity transform on CPU" {
+    let vtx = bgpu_shaders.pbr_lit.Vertex {
+        position: gpu.v3(1.0, 2.0, 3.0)
+        normal: gpu.v3(0.0, 1.0, 0.0)
+        tangent: gpu.v3(1.0, 0.0, 0.0)
+        uv: gpu.v2(0.25, 0.75)
+    }
+    let out = bgpu_shaders.pbr_lit.vs(vtx, test_frame())
+    assert gpu.x(out.position) == 1.0 && gpu.y(out.position) == 2.0 && gpu.z(out.position) == 3.0 && gpu.w(out.position) == 1.0
+    assert out.world_pos.near(gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert out.normal.near(gpu.v3(0.0, 1.0, 0.0), 0.0)
+}
+
+test "bgpu_shaders: skinned_pbr identity skinning and dissolve on CPU" {
+    let frame = test_frame()
+    let sv = bgpu_shaders.skinned_pbr.SkinVertex {
+        position: gpu.v3(1.0, 2.0, 3.0)
+        normal: gpu.v3(0.0, 1.0, 0.0)
+        tangent: gpu.v3(1.0, 0.0, 0.0)
+        uv: gpu.v2(0.5, 0.5)
+        joints: mesh.pack_joints4(0u32, 0u32, 0u32, 0u32)
+        weights: gpu.v4(1.0, 0.0, 0.0, 0.0)
+    }
+    let out = bgpu_shaders.skinned_pbr.vs(
+        sv, frame, bgpu_shaders.common.BonePalette.identity()
+    )
+    assert out.world_pos.near(gpu.v3(1.0, 2.0, 3.0), 1e-6)
+    assert gpu.w(out.position) == 1.0
+
+    let pal = bgpu_shaders.common.BonePalette.identity()
+    pal.bones[0] = gpu.Mat4.cols(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0)
+    let moved = bgpu_shaders.skinned_pbr.vs(sv, frame, pal)
+    assert moved.world_pos.near(gpu.v3(11.0, 22.0, 33.0), 1e-5)
+
+    let albedo = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(1.0, 1.0, 1.0, 1.0))
+    let mr = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(0.0, 0.6, 0.0, 1.0))
+    let v = bgpu_shaders.skinned_pbr.Varying {
+        position: gpu.v4s(0.0)
+        world_pos: gpu.v3s(0.0)
+        normal: gpu.v3(0.0, 0.0, 1.0)
+        tangent: gpu.v3(1.0, 0.0, 0.0)
+        uv: gpu.v2(0.5, 0.5)
+    }
+    let clean = bgpu_shaders.skinned_pbr.fs(
+        frame, albedo, gpu.Sampler.edge(), mr,
+        gpu.DepthTex2D { depth: 1.0 }, gpu.DepthSampler.depth(),
+        surface_fx_uniform(anim.SurfaceFx.clean()), v
+    )
+    assert !clean.cut && gpu.x(clean.colour) > 0.1
+    let dissolved = bgpu_shaders.skinned_pbr.fs(
+        frame, albedo, gpu.Sampler.edge(), mr,
+        gpu.DepthTex2D { depth: 1.0 }, gpu.DepthSampler.depth(),
+        surface_fx_uniform(anim.SurfaceFx.dissolved()), v
+    )
+    assert dissolved.cut == true
+}
+
+test "bgpu_shaders: shadow_depth clip transform on CPU" {
+    let light = bgpu_shaders.shadow_depth.LightUbo { light_view_proj: gpu.Mat4.identity() }
+    let vtx = bgpu_shaders.shadow_depth.PosVertex { position: gpu.v3(1.0, 2.0, 3.0) }
+    let out = bgpu_shaders.shadow_depth.vs(vtx, light)
+    assert gpu.x(out.position) == 1.0 && gpu.y(out.position) == 2.0 && gpu.z(out.position) == 3.0 && gpu.w(out.position) == 1.0
+    let shifted = bgpu_shaders.shadow_depth.LightUbo {
+        light_view_proj: gpu.Mat4.cols(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0)
+    }
+    let out2 = bgpu_shaders.shadow_depth.vs(vtx, shifted)
+    assert gpu.x(out2.position) == 11.0
+    let fin = bgpu_shaders.shadow_depth.fs(
+        bgpu_shaders.shadow_depth.Varying { position: gpu.v4(0.0, 0.0, 0.25, 1.0) }
+    )
+    assert gpu.x(fin.colour) > 0.24 && gpu.x(fin.colour) < 0.26
+    assert gpu.w(fin.colour) == 1.0
+}
+
+test "bgpu_shaders: tonemap_post endpoints and exposure on CPU" {
+    let v0 = bgpu_shaders.tonemap_post.vs(0u32)
+    assert gpu.x(v0.position) == -1.0 && gpu.y(v0.position) == -1.0
+    let v1 = bgpu_shaders.tonemap_post.vs(1u32)
+    assert gpu.x(v1.position) == 3.0 && gpu.y(v1.position) == -1.0
+    let v2 = bgpu_shaders.tonemap_post.vs(2u32)
+    assert gpu.x(v2.position) == -1.0 && gpu.y(v2.position) == 3.0
+
+    let samp = gpu.Sampler.edge()
+    let centre = bgpu_shaders.tonemap_post.Varying {
+        position: gpu.v4(0.0, 0.0, 0.0, 1.0)
+        uv: gpu.v2(0.5, 0.5)
+    }
+    let black = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(0.0, 0.0, 0.0, 1.0))
+    let white = gpu.Tex2D.filled(256u32, 256u32, gpu.v4(1.0, 1.0, 1.0, 1.0))
+    let p1 = bgpu_shaders.tonemap_post.PostParams { exposure: 1.0, bloom: 0.0, vignette: 0.0, pad: 0.0 }
+    let on_black = bgpu_shaders.tonemap_post.fs(black, samp, p1, centre)
+    assert gpu.x(on_black.colour) < 0.000001 && gpu.y(on_black.colour) < 0.000001 && gpu.z(on_black.colour) < 0.000001
+    assert gpu.w(on_black.colour) == 1.0 && !on_black.cut
+
+    let p0 = bgpu_shaders.tonemap_post.PostParams { exposure: 0.0, bloom: 0.0, vignette: 0.0, pad: 0.0 }
+    let off = bgpu_shaders.tonemap_post.fs(white, samp, p0, centre)
+    assert gpu.x(off.colour) < 0.000001
+
+    let p_half = bgpu_shaders.tonemap_post.PostParams { exposure: 0.5, bloom: 0.0, vignette: 0.0, pad: 0.0 }
+    let p_two = bgpu_shaders.tonemap_post.PostParams { exposure: 2.0, bloom: 0.0, vignette: 0.0, pad: 0.0 }
+    let lo = bgpu_shaders.tonemap_post.fs(white, samp, p_half, centre)
+    let hi = bgpu_shaders.tonemap_post.fs(white, samp, p_two, centre)
+    assert gpu.x(lo.colour) > 0.1
+    assert gpu.x(hi.colour) > gpu.x(lo.colour)
+
+    let corner = bgpu_shaders.tonemap_post.Varying {
+        position: gpu.v4(0.0, 0.0, 0.0, 1.0)
+        uv: gpu.v2(0.0, 0.0)
+    }
+    let pv = bgpu_shaders.tonemap_post.PostParams { exposure: 1.0, bloom: 0.0, vignette: 1.0, pad: 0.0 }
+    let mid = bgpu_shaders.tonemap_post.fs(white, samp, pv, centre)
+    let cor = bgpu_shaders.tonemap_post.fs(white, samp, pv, corner)
+    assert gpu.x(cor.colour) < gpu.x(mid.colour)
+}
+
+test "bgpu_shaders: skybox gradient and sun disc on CPU" {
+    let frame = bgpu_shaders.common.FrameUbo {
+        fog_color: gpu.v4(0.8, 0.85, 0.9, 1.0)
+        ..test_frame()
+    }
+    let sky = bgpu_shaders.skybox.SkyUbo {
+        zenith: gpu.v4(0.1, 0.2, 1.0, 1.0)
+        horizon: gpu.v4(0.8, 0.85, 0.9, 1.0)
+        ground: gpu.v4(0.3, 0.2, 0.1, 1.0)
+        sun_dir: gpu.v3(1.0, 0.0, 0.0)
+        pad: 0.0
+    }
+    let cube = gpu.TexCube.new(256u32, 256u32, [0.0, 0.0, 0.0, 1.0])
+    let samp = gpu.Sampler.edge()
+    let zen = bgpu_shaders.skybox.fs(cube, samp, frame, sky, sky_varying(gpu.v3(0.0, 1.0, 0.0)))
+    assert !zen.cut
+    assert gpu.z(zen.colour) > 0.5 && gpu.z(zen.colour) > gpu.x(zen.colour)
+    let hor = bgpu_shaders.skybox.fs(cube, samp, frame, sky, sky_varying(gpu.v3(0.0, 0.0, 1.0)))
+    assert gpu.x(hor.colour) > gpu.x(zen.colour) * 3.0
+    let grd = bgpu_shaders.skybox.fs(cube, samp, frame, sky, sky_varying(gpu.v3(0.0, -1.0, 0.0)))
+    assert gpu.z(grd.colour) < gpu.z(hor.colour)
+    let sun = bgpu_shaders.skybox.fs(cube, samp, frame, sky, sky_varying(gpu.v3(1.0, 0.0, 0.0)))
+    assert gpu.x(sun.colour) > 2.0
+
+    let vtxo = bgpu_shaders.skybox.vs(
+        bgpu_shaders.skybox.Vertex { position: gpu.v3(0.0, 0.0, -1.0) }, frame
+    )
+    assert vtxo.dir.near(gpu.v3(0.0, 0.0, -1.0), 0.0)
+    assert gpu.z(vtxo.position) == -1.0 && gpu.w(vtxo.position) == 1.0
+}
+
+test "bgpu_shaders: skinned_pbr compiles through front/check/all emitters" {
+    provide { std.sys.Host } {
+        assert smoke_shader("skinned_pbr.blood")
+    }
+}
+
+test "bgpu_shaders: shadow_depth compiles through front/check/all emitters" {
+    provide { std.sys.Host } {
+        assert smoke_shader("shadow_depth.blood")
+    }
+}
+
+test "bgpu_shaders: tonemap_post compiles through front/check/all emitters" {
+    provide { std.sys.Host } {
+        assert smoke_shader("tonemap_post.blood")
+    }
+}
+
+test "bgpu_shaders: skybox compiles through front/check/all emitters" {
+    provide { std.sys.Host } {
+        assert smoke_shader("skybox.blood")
+    }
+}

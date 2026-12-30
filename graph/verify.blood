@@ -1,0 +1,148 @@
+namespace render_graph
+
+/// Independently verifies compiled graph `c` for graph `g`: re-runs hazard
+/// checks on `c.order`, confirms every live pass appears exactly once and
+/// no culled pass appears, confirms the transition list in `c` matches a
+/// freshly built one and forms a continuous per-target chain, then
+/// executes `c` into a fresh [[DriverSim]] and compares its trace against
+/// an independently rebuilt expected trace. Empty result means the
+/// compiled graph executes exactly as specified.
+pub fn verify_sim(g: RenderGraph, c: CompiledGraph) -> Vec<GDiag> {
+    let diags = Vec.new<GDiag>()
+
+    // Order legality: no hazards along the compiled order.
+    for d in hazard_check(g, c.order.clone()) {
+        diags.push(d.clone())
+    }
+
+    // Every live pass exactly once; no culled pass present.
+    let np = g.passes.len()
+    let in_order = Vec.filled<bool>(np, false)
+    for oi in 0..c.order.len() {
+        let pi = c.order[oi]
+        if pi.to_u64() >= np {
+            diags.push(GDiag.error("compiled order references unknown pass #${u32_str(pi)}", pi))
+        } else if in_order[pi] {
+            diags.push(GDiag.error(
+                "live pass `${pass_name(g, pi)}` (#${u32_str(pi)}) appears more than once in compiled order",
+                pi,
+            ))
+        } else {
+            in_order[pi] = true
+        }
+    }
+    for i in 0..np {
+        let was_culled: bool = i < c.culled.len() && c.culled[i]
+        if was_culled && in_order[i] {
+            diags.push(GDiag.error(
+                "culled pass `${pass_name(g, i.to_u32())}` (#${u32_str(i.to_u32())}) ran in compiled order",
+                i.to_u32(),
+            ))
+        }
+        if !was_culled && !in_order[i] {
+            diags.push(GDiag.error(
+                "live pass `${pass_name(g, i.to_u32())}` (#${u32_str(i.to_u32())}) is missing from compiled order",
+                i.to_u32(),
+            ))
+        }
+    }
+
+    // Transition chain continuity per target (each step starts where the
+    // previous one ended; the first step starts at Undefined).
+    let nt = g.targets.len()
+    let chain_to = Vec.filled<TargetState>(nt, .Undefined)
+    for tr in c.transitions {
+        if tr.target.to_u64() >= nt {
+            diags.push(GDiag.error("transition references unknown target #${u32_str(tr.target)}", tr.to_pass))
+        } else if tr.from_state != chain_to[tr.target] {
+            let tnm = target_name(g, tr.target)
+            diags.push(GDiag.error(
+                "transition chain for target `${tnm}` (#${u32_str(tr.target)}) is discontinuous: expected from-state ${state_name(chain_to[tr.target])} but got ${state_name(tr.from_state)}",
+                tr.to_pass,
+            ))
+            chain_to[tr.target] = tr.to_state
+        } else {
+            chain_to[tr.target] = tr.to_state
+        }
+    }
+
+    // The compiled transitions must equal a freshly derived transition list.
+    let expected_tr = build_transitions(g, c.order.clone())
+    if expected_tr.len() != c.transitions.len() {
+        diags.push(GDiag.error(
+            "compiled transition count ${u32_str(c.transitions.len().to_u32())} != independently derived ${u32_str(expected_tr.len().to_u32())}",
+            0u32,
+        ))
+    } else {
+        for i in 0..expected_tr.len() {
+            let a = expected_tr[i]
+            let b = c.transitions[i]
+            if a.target != b.target || a.from_pass != b.from_pass || a.to_pass != b.to_pass || a.from_state != b.from_state || a.to_state != b.to_state {
+                diags.push(GDiag.error(
+                    "transition #${u32_str(i.to_u32())} mismatch: compiled target ${u32_str(b.target)} ${state_name(b.from_state)}->${state_name(b.to_state)} into pass #${u32_str(b.to_pass)}, expected target ${u32_str(a.target)} ${state_name(a.from_state)}->${state_name(a.to_state)} into pass #${u32_str(a.to_pass)}",
+                    b.to_pass,
+                ))
+            }
+        }
+    }
+
+    // Independently rebuild the exact expected DriverSim trace.
+    let expected = Vec.new<str>()
+    expected.push("begin_frame")
+    for oi in 0..c.order.len() {
+        let pi = c.order[oi]
+        if pi.to_u64() >= np { continue }
+        let p = g.passes[pi]
+        for tr in c.transitions {
+            if tr.to_pass == pi {
+                expected.push("transition:${u32_str(tr.target)}:${state_name(tr.from_state)}->${state_name(tr.to_state)}")
+            }
+        }
+        expected.push("pass:${p.name}")
+        let slot: u32 = 0u32
+        for ru in p.reads {
+            expected.push("bind:${u32_str(slot)}:${u32_str(ru.target)}")
+            slot += 1u32
+        }
+        for wu in p.writes {
+            expected.push("bind:${u32_str(slot)}:${u32_str(wu.target)}")
+            slot += 1u32
+        }
+        if p.kind == .Render || p.kind == .ShadowDepth {
+            expected.push("draw:${u32_str(p.mesh)}")
+        } else if p.kind == .Compute {
+            expected.push("dispatch:${u32_str(p.shader)}:${u32_str(p.groups[0u64])},${u32_str(p.groups[1u64])},${u32_str(p.groups[2u64])}")
+        } else if p.kind == .Copy {
+            if p.reads.len() > 0u64 && p.writes.len() > 0u64 {
+                expected.push("copy:${u32_str(p.reads[0u64].target)}->${u32_str(p.writes[0u64].target)}")
+            }
+        } else if p.kind == .Present {
+            if p.reads.len() > 0u64 {
+                let src = p.reads[0u64].target
+                let dst = if p.writes.len() > 0u64 { p.writes[0u64].target } else { src }
+                expected.push("copy:${u32_str(src)}->${u32_str(dst)}")
+            }
+        }
+    }
+    expected.push("end_frame")
+
+    // Execute into a fresh simulator and compare traces exactly.
+    let sim = DriverSim { trace: [] }
+    execute(mut sim, g, c)
+    if sim.trace.len() != expected.len() {
+        diags.push(GDiag.error(
+            "driver trace length ${u32_str(sim.trace.len().to_u32())} != expected ${u32_str(expected.len().to_u32())}",
+            0u32,
+        ))
+    } else {
+        for i in 0..expected.len() {
+            if sim.trace[i] != expected[i] {
+                diags.push(GDiag.error(
+                    "driver trace[${u32_str(i.to_u32())}] = `${sim.trace[i]}` != expected `${expected[i]}`",
+                    0u32,
+                ))
+            }
+        }
+    }
+    diags
+}

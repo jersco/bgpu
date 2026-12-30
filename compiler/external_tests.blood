@@ -1,0 +1,496 @@
+/// External-validator end-to-end tests (Wave 3, W3-B): inline pure-Blood shaders
+/// compiled through `bgpu.compile(..., HostAbi.generic())` must emit all five
+/// backends (GLSL ES, MSL, WGSL, SPIR-V 1.3, HLSL SM6.0) with zero errors, reflect
+/// exact bindings, and pass the real external validators when present:
+/// `xcrun -sdk macosx metal -c`, `glslangValidator -S vert|frag|comp`, and
+/// `spirv-val --target-env vulkan1.1`. A missing tool binary is a logged skip; a
+/// present tool returning non-zero is a hard failure (helpers return `false`).
+namespace bgpu
+
+// ── External validator helpers (skip-if-absent, fail-hard-if-present) ─────────
+
+fn ext_validate_metal(name: str, src: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("/usr/bin/xcrun")? {
+        dbg("xcrun absent at /usr/bin/xcrun; skipping external Metal validation")
+        return true
+    }
+    let base = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/bgpu_ext_${name}"
+    let src_path = "${base}.metal"
+    let out_path = "${base}.air"
+    std.sys.write_text(src_path.clone(), src)?
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, src_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_path.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        dbg("xcrun metal FAILED for ${name}:")
+        dbg(out.stderr.clone())
+        dbg(out.stdout.clone())
+        dbg(src.clone())
+        return false
+    }
+    std.sys.Fs.exists(out_path)?
+}
+
+fn ext_validate_glsl(name: str, src: str, stage: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("/opt/homebrew/bin/glslangValidator")? {
+        dbg("glslangValidator absent at /opt/homebrew/bin/glslangValidator; skipping external GLSL validation")
+        return true
+    }
+    let path = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/bgpu_ext_${name}.${stage}"
+    std.sys.write_text(path.clone(), src)?
+    let cmd = std.sys.command("/opt/homebrew/bin/glslangValidator")
+    std.sys.arg(mut cmd, "-S")
+    std.sys.arg(mut cmd, stage)
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        dbg("glslangValidator FAILED for ${name}:")
+        dbg(out.stderr.clone())
+        dbg(out.stdout.clone())
+        dbg(src.clone())
+        return false
+    }
+    true
+}
+
+fn ext_validate_spirv(name: str, words: Vec<u32>) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("/opt/homebrew/bin/spirv-val")? {
+        dbg("spirv-val absent at /opt/homebrew/bin/spirv-val; skipping external SPIR-V validation")
+        return true
+    }
+    let bytes: Vec<u8> = []
+    for w in words {
+        bytes.push((w & 255u32).to_u8())
+        bytes.push(((w >> 8u32) & 255u32).to_u8())
+        bytes.push(((w >> 16u32) & 255u32).to_u8())
+        bytes.push(((w >> 24u32) & 255u32).to_u8())
+    }
+    let path = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/bgpu_ext_${name}.spv"
+    std.sys.Fs.write(path.clone(), bytes)?
+    let cmd = std.sys.command("/opt/homebrew/bin/spirv-val")
+    std.sys.arg(mut cmd, "--target-env")
+    std.sys.arg(mut cmd, "vulkan1.1")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        dbg("spirv-val FAILED for ${name} (binary at ${path}):")
+        dbg(out.stderr.clone())
+        dbg(out.stdout.clone())
+        return false
+    }
+    true
+}
+
+// ── Small shared assertion / lookup helpers ───────────────────────────────────
+
+fn ext_dump_diags(diags: [shader_ir.Diagnostic]) {
+    for d in diags {
+        if d.severity == .Error {
+            dbg(d.message.clone())
+        }
+    }
+}
+
+/// First entry named `name`, or a sentinel entry (name `missing:<name>`) so the
+/// caller's exact-name assertion fails loudly instead of silently passing.
+fn ext_find_binding(entries: Vec<shader_ir.BindingEntry>, name: str) -> shader_ir.BindingEntry {
+    for e in entries.clone() {
+        if e.name == name {
+            return e.clone()
+        }
+    }
+    shader_ir.BindingEntry {
+        name: "missing:${name}",
+        space: .Uniform,
+        ty: shader_ir.TypeId { index: 0u32 },
+    }
+}
+
+fn ext_find_sub(haystack: str, needle: str, from: u64) -> u64 {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return from
+    }
+    let i = from
+    while i + m <= n {
+        let j = 0u64
+        let matched = true
+        while j < m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+            }
+            j += 1u64
+        }
+        if matched {
+            return i
+        }
+        i += 1u64
+    }
+    n + 1u64
+}
+
+/// Slice of `code` between the end of `start_mark` and the next `end_mark`
+/// (or end of string). Used to split a Door bundle back into its stages.
+fn ext_section(code: str, start_mark: str, end_mark: str) -> str {
+    let s0 = ext_find_sub(code.clone(), start_mark.clone(), 0u64)
+    if s0 > code.len() {
+        return "".clone()
+    }
+    let s = s0 + start_mark.len()
+    let e0 = ext_find_sub(code.clone(), end_mark.clone(), s)
+    let e = if e0 > code.len() { code.len() } else { e0 }
+    if e < s {
+        return "".clone()
+    }
+    code[s..e].clone()
+}
+
+// ── 1. Full 3D PBR + shadow compare + SurfaceFx through all five backends ─────
+
+const T_EXT_PBR: str = """
+namespace ext.pbr
+
+@derive(Copy)
+pub struct Vertex {
+    @gpu.location(0) pub pos: gpu.Vec3,
+    @gpu.location(1) pub normal: gpu.Vec3,
+    @gpu.location(2) pub uv: simd<f32, 2>,
+}
+
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>,
+    @gpu.location(0) pub world_pos: gpu.Vec3,
+    @gpu.location(1) pub normal: gpu.Vec3,
+    @gpu.location(2) pub uv: simd<f32, 2>,
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>,
+    @gpu.discard pub cut: bool,
+}
+
+@derive(Copy)
+pub struct FrameUbo {
+    pub view_proj: gpu.Mat4,
+    pub light_view_proj: gpu.Mat4,
+    pub cam_pos: simd<f32, 4>,
+    pub sun_dir: simd<f32, 4>,
+    pub sun_color: simd<f32, 4>,
+    pub params: simd<f32, 4>,
+}
+
+@derive(Copy)
+pub struct SurfaceFxUniform {
+    pub tint: simd<f32, 4>,
+    pub fx: simd<f32, 4>,
+    pub rim: simd<f32, 4>,
+}
+
+/// @vertex
+pub fn vs(
+    v: Vertex,
+    @gpu.group(0) @gpu.binding(0) frame: FrameUbo,
+) -> Varying {
+    let wp = gpu.v4(v.pos.x, v.pos.y, v.pos.z, 1.0)
+    let clip = gpu.Mat4.mul_vec4(frame.view_proj, wp)
+    Varying { position: clip, world_pos: v.pos, normal: v.normal, uv: v.uv }
+}
+
+/// @fragment
+pub fn fs(
+    @gpu.group(0) @gpu.binding(0) frame: FrameUbo,
+    @gpu.group(0) @gpu.binding(1) albedo_tex: gpu.Tex2D,
+    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
+    @gpu.group(0) @gpu.binding(3) shadow_map: gpu.DepthTex2D,
+    @gpu.group(0) @gpu.binding(4) shadow_samp: gpu.DepthSampler,
+    @gpu.group(0) @gpu.binding(5) surface: SurfaceFxUniform,
+    v: Varying,
+) -> FragOut {
+    if gpu.w(surface.fx) > 0.95 {
+        return FragOut { colour: gpu.v4s(0.0), cut: true }
+    }
+    let base = gpu.sample_level(albedo_tex, samp, v.uv, 0.0)
+    let n = v.normal.normalize()
+    let sun_dir = gpu.xyz(frame.sun_dir).normalize()
+    let ndl = std.f32.max(n.dot(sun_dir), 0.0)
+    let view_dir = gpu.xyz(frame.cam_pos).sub(v.world_pos).normalize()
+    let half_dir = sun_dir.add(view_dir).normalize()
+    let ndh = std.f32.max(n.dot(half_dir), 0.0)
+    let spec = std.f32.pow(ndh, 32.0) * 0.35
+    let wp4 = gpu.v4(v.world_pos.x, v.world_pos.y, v.world_pos.z, 1.0)
+    let light_clip = gpu.Mat4.mul_vec4(frame.light_view_proj, wp4)
+    let lw = gpu.w(light_clip)
+    let suv = gpu.v2(
+        (gpu.x(light_clip) / lw) * 0.5 + 0.5,
+        (gpu.y(light_clip) / lw) * 0.5 + 0.5,
+    )
+    let sref = (gpu.z(light_clip) / lw) * 0.5 + 0.5 - gpu.y(frame.params) * 0.001
+    let texel = 0.0009765625
+    let sh0 = gpu.sample_depth_compare(shadow_map, shadow_samp, suv, sref)
+    let sh1 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x + texel, suv.y), sref)
+    let sh2 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x, suv.y + texel), sref)
+    let sh3 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x - texel, suv.y - texel), sref)
+    let shadow = (sh0 + sh1 + sh2 + sh3) * 0.25
+    let rim_amt = std.f32.pow(1.0 - std.f32.max(n.dot(view_dir), 0.0), 3.0)
+    let lit = base * surface.tint * (0.15 + ndl * shadow)
+        + frame.sun_color * spec * shadow
+        + surface.rim * rim_amt * gpu.w(surface.rim)
+    FragOut { colour: lit, cut: false }
+}
+"""
+
+test "external pbr shadow surfacefx shader emits all five backends and passes real metal glslang spirv-val" {
+    provide { std.sys.Host } {
+        let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "ext_pbr.shader.blood", text: T_EXT_PBR }]
+        let res = compile(files, shader_ir.HostAbi.generic())
+        ext_dump_diags(res.diagnostics.view_of())
+        assert !has_errors(res.diagnostics.view_of())
+
+        // All five backends emitted for both present stages.
+        assert res.glsl_vertex.len() > 0u64
+        assert res.glsl_fragment.len() > 0u64
+        assert res.msl.contains("vertex ")
+        assert res.msl.contains("fragment ")
+        assert res.wgsl.contains("@vertex")
+        assert res.wgsl.contains("@fragment")
+        assert res.spirv_vertex.len() > 5u64
+        assert res.spirv_fragment.len() > 5u64
+        assert shader_emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
+        assert shader_emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
+        assert res.hlsl_vertex.contains("vs_main")
+        assert res.hlsl_fragment.contains("fs_main")
+
+        // Exact generic-ABI reflection (identity Metal slots, no Vein remap).
+        let entries = res.bindings.entries.clone()
+        assert entries.len() == 6u64
+        let frame = ext_find_binding(entries.clone(), "frame")
+        assert frame.space == .Uniform
+        assert frame.group == 0u32 && frame.binding == 0u32
+        assert frame.layout_size == 192u32
+        assert frame.layout_align == 16u32
+        assert frame.msl_buffer == 0u32
+        assert frame.glsl_name == "frame_ubo"
+        let albedo = ext_find_binding(entries.clone(), "albedo_tex")
+        assert albedo.space == .Handle
+        assert albedo.binding == 1u32 && albedo.msl_texture == 1u32
+        assert albedo.layout_size == 0u32
+        let samp = ext_find_binding(entries.clone(), "samp")
+        assert samp.space == .Handle
+        assert samp.binding == 2u32 && samp.msl_sampler == 2u32
+        let shadow = ext_find_binding(entries.clone(), "shadow_map")
+        assert shadow.space == .Handle
+        assert shadow.binding == 3u32 && shadow.msl_texture == 3u32
+        let shadow_samp = ext_find_binding(entries.clone(), "shadow_samp")
+        assert shadow_samp.space == .Handle
+        assert shadow_samp.binding == 4u32 && shadow_samp.msl_sampler == 4u32
+        let fx = ext_find_binding(entries.clone(), "surface")
+        assert fx.space == .Uniform
+        assert fx.binding == 5u32 && fx.msl_buffer == 5u32
+        assert fx.layout_size == 48u32
+        assert fx.layout_align == 16u32
+        assert fx.glsl_name == "surface_ubo"
+        // Sorted by (group, binding, name).
+        assert entries[0u64].name == "frame"
+        assert entries[5u64].name == "surface"
+
+        // Real external validators (fail hard when the tool is present).
+        assert ext_validate_metal("pbr", res.msl.clone())?
+        assert ext_validate_glsl("pbr_vs", res.glsl_vertex.clone(), "vert")?
+        assert ext_validate_glsl("pbr_fs", res.glsl_fragment.clone(), "frag")?
+        assert ext_validate_spirv("pbr_vs", res.spirv_vertex.clone())?
+        assert ext_validate_spirv("pbr_fs", res.spirv_fragment.clone())?
+    }
+}
+
+// ── 2. Compute shader: storage read/write, workgroup, barrier, atomics ────────
+
+const T_EXT_COMPUTE: str = """
+namespace ext.compute.cluster_lights
+
+pub struct Lamp {
+    pub pos: simd<f32, 4>
+    pub colour: simd<f32, 4>
+    pub radius: f32
+}
+
+pub struct ClusterCount {
+    pub count: gpu.AtomicU32
+    pub first: u32
+}
+
+/// @compute @gpu.workgroup_size(64, 1, 1)
+pub fn cs(@gpu.builtin(global_invocation_id) gid: simd<u32, 3>,
+          @gpu.storage(read) @gpu.binding(0) lamps: [Lamp],
+          @gpu.storage(read_write) @gpu.binding(1) clusters: [ClusterCount],
+          @gpu.workgroup mut tile: [f32; 64],
+          @gpu.workgroup mut counter: gpu.AtomicU32) {
+    let idx = gid.x
+    tile[idx] = lamps[idx].radius
+    gpu.workgroup_barrier()
+    let slot = clusters[idx].count.add(1u32)
+    clusters[idx].first = slot
+    gpu.storage_barrier()
+    counter.store(0u32)
+}
+"""
+
+test "external compute shader emits all five backends and passes real metal glslang spirv-val" {
+    provide { std.sys.Host } {
+        let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "ext_compute.shader.blood", text: T_EXT_COMPUTE }]
+        let res = compile(files, shader_ir.HostAbi.generic())
+        ext_dump_diags(res.diagnostics.view_of())
+        assert !has_errors(res.diagnostics.view_of())
+
+        // All five backends emitted for the compute stage.
+        assert res.glsl_compute.len() > 0u64
+        assert res.glsl_compute.contains("workgroup_size") || res.glsl_compute.contains("local_size")
+        assert res.msl.contains("cs_main") || res.msl.contains("kernel void")
+        assert res.wgsl.contains("@compute")
+        assert res.spirv_compute.len() > 5u64
+        assert shader_emit.spirv_verify(res.spirv_compute.clone()).len() == 0u64
+        assert res.hlsl_compute.contains("cs_main")
+
+        // Reflection: only the two storage globals are bindings (workgroup excluded).
+        let entries = res.bindings.entries.clone()
+        assert entries.len() == 2u64
+        let lamps = ext_find_binding(entries.clone(), "lamps")
+        assert lamps.space == .Storage
+        assert lamps.binding == 0u32 && lamps.msl_buffer == 0u32
+        assert lamps.access == .Read
+        let clusters = ext_find_binding(entries.clone(), "clusters")
+        assert clusters.space == .Storage
+        assert clusters.binding == 1u32 && clusters.msl_buffer == 1u32
+        assert clusters.access == .ReadWrite
+
+        // Real external validators (fail hard when the tool is present).
+        assert ext_validate_metal("compute", res.msl.clone())?
+        assert ext_validate_glsl("compute_cs", res.glsl_compute.clone(), "comp")?
+        assert ext_validate_spirv("compute_cs", res.spirv_compute.clone())?
+    }
+}
+
+// ── 3. Vein Door regression: legacy bundle + real metal/glslang validation ────
+
+const T_EXT_DOOR: str = """
+namespace ext.door_demo
+
+@derive(Copy)
+pub struct Rec { @gpu.location(0) pub at: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>,
+    @gpu.location(0) pub uv: simd<f32, 2>,
+}
+
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>,
+    @gpu.discard pub cut: bool,
+}
+
+@repr(C, nopad)
+@derive(Copy)
+pub struct DoorU {
+    pub tint: simd<f32, 4>,
+}
+
+/// @vertex
+pub fn vs(r: Rec, @gpu.group(0) @gpu.binding(0) door: DoorU) -> Varying {
+    Varying { position: r.at * door.tint, uv: gpu.xy(r.at) }
+}
+
+/// @fragment
+pub fn fs(
+    @gpu.group(0) @gpu.binding(4) tiles: gpu.Tex2DArray,
+    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
+    v: Varying,
+) -> FragOut {
+    let c = gpu.sample_level_layer(tiles, samp, v.uv, 2i32, 0.0)
+    FragOut { colour: c, cut: false }
+}
+"""
+
+test "external vein door bundle keeps legacy wire format and passes real metal glslang" {
+    provide { std.sys.Host } {
+        let (bundle, diags) = compile_vein_door([shader_front.SourceFile { name: "ext_door.shader.blood", text: T_EXT_DOOR }])
+        ext_dump_diags(diags.view_of())
+        assert !has_errors(diags.view_of())
+
+        // Legacy Door wire format: layout header, `\n`-separated `--- vertex`,
+        // vein slot/name remapping (`door_vs`, `picture0_fs`, `buffer(2)`).
+        assert bundle.id != 0u64
+        assert bundle.code.contains("record 16")
+        assert bundle.code.contains("\n--- vertex\n#version 300 es\n")
+        assert !bundle.code.contains("\n\n--- vertex")
+        assert bundle.code.contains("door_vs")
+        assert bundle.code.contains("picture0_fs")
+        assert bundle.code.contains("textureLod(picture0_fs, vec3(")
+        assert bundle.code.contains("buffer(2)")
+        assert bundle.code.contains("--- metal\n")
+
+        // Split the bundle back into stages and run the real validators.
+        let vs_glsl = ext_section(bundle.code.clone(), "--- vertex\n", "--- fragment\n")
+        let fs_glsl = ext_section(bundle.code.clone(), "--- fragment\n", "--- metal\n")
+        let msl = ext_section(bundle.code.clone(), "--- metal\n", "\u{1}never\u{1}")
+        assert vs_glsl.len() > 0u64
+        assert fs_glsl.len() > 0u64
+        assert msl.len() > 0u64
+        assert ext_validate_glsl("door_vs", vs_glsl, "vert")?
+        assert ext_validate_glsl("door_fs", fs_glsl, "frag")?
+        assert ext_validate_metal("door", msl)?
+    }
+}
+
+fn ext_read_shader(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(rel)?
+}
+
+test "external all 5 Wave-3 3D shaders compile to all 5 backends and pass metal, glslang, spirv-val" {
+    provide { std.sys.Host } {
+        let common_src = ext_read_shader("shaders/common.blood")?
+        assert common_src.len() > 0u64
+
+        let names: [str; 5] = ["pbr_lit", "skinned_pbr", "shadow_depth", "tonemap_post", "skybox"]
+        for name in names {
+            let shader_src = ext_read_shader("shaders/${name}.blood")?
+            assert shader_src.len() > 0u64
+            let files: Vec<shader_front.SourceFile> = [
+                shader_front.SourceFile { name: "shaders/common.blood", text: common_src.clone() },
+                shader_front.SourceFile { name: "shaders/${name}.blood", text: shader_src },
+            ]
+            let res = compile(files, shader_ir.HostAbi.generic())
+            ext_dump_diags(res.diagnostics.view_of())
+            assert !has_errors(res.diagnostics.view_of())
+
+            // All 5 backends non-empty
+            assert res.glsl_vertex.len() > 0u64
+            assert res.glsl_fragment.len() > 0u64
+            assert res.msl.len() > 0u64
+            assert res.wgsl.len() > 0u64
+            assert res.spirv_vertex.len() >= 5u64
+            assert res.spirv_fragment.len() >= 5u64
+            assert res.hlsl_vertex.contains("vs_main")
+            assert res.hlsl_fragment.contains("fs_main")
+            assert res.bindings.entries.len() > 0u64
+
+            // Built-in SPIR-V structural verifier
+            assert shader_emit.spirv_verify(res.spirv_vertex.view_of()).len() == 0u64
+            assert shader_emit.spirv_verify(res.spirv_fragment.view_of()).len() == 0u64
+
+            // Real external GPU validators (Apple Metal, Khronos glslangValidator, Khronos spirv-val)
+            assert ext_validate_metal("w3_${name}", res.msl.clone())?
+            assert ext_validate_glsl("w3_${name}_vs", res.glsl_vertex.clone(), "vert")?
+            assert ext_validate_glsl("w3_${name}_fs", res.glsl_fragment.clone(), "frag")?
+            assert ext_validate_spirv("w3_${name}_vs", res.spirv_vertex.clone())?
+            assert ext_validate_spirv("w3_${name}_fs", res.spirv_fragment.clone())?
+        }
+    }
+}

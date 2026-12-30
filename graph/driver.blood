@@ -1,0 +1,141 @@
+namespace render_graph
+
+/// Sokol-shaped sink a host GPU backend implements to execute a compiled
+/// render graph. `execute` drives these calls in compiled order; slot
+/// numbering in `bind_target` follows reads-then-writes declaration order.
+/// NOTE: PLAN §5.4 names the blit method `copy`, but Blood 0.0.25 reserves
+/// `copy`/`clone` as trait method names, so it is spelled `copy_target`
+/// here (the DriverSim trace string remains `"copy:<src>-><dst>"`).
+pub trait Driver {
+    fn begin_frame(mut d: Self)
+    fn pass_begin(mut d: Self, pass: u32, name: str, kind: PassKind)
+    fn bind_target(mut d: Self, slot: u32, target: u32)
+    fn transition(mut d: Self, tr: Transition)
+    fn dispatch(mut d: Self, shader: u32, groups: [u32; 3])
+    fn draw(mut d: Self, mesh: u32, first_index: u32, index_count: u32)
+    fn copy_target(mut d: Self, src: u32, dst: u32)
+    fn pass_end(mut d: Self)
+    fn end_frame(mut d: Self)
+}
+
+/// Frozen trace spelling for a [[TargetState]].
+pub fn state_name(s: TargetState) -> str {
+    match s {
+        .Undefined => "Undefined",
+        .ColorWrite => "ColorWrite",
+        .DepthWrite => "DepthWrite",
+        .SampledRead => "SampledRead",
+        .StorageRead => "StorageRead",
+        .StorageWrite => "StorageWrite",
+        .TransferRead => "TransferRead",
+        .Present => "Present",
+    }
+}
+
+/// Frozen trace spelling for a [[PassKind]].
+pub fn kind_name(k: PassKind) -> str {
+    match k {
+        .Render => "Render",
+        .ShadowDepth => "ShadowDepth",
+        .Compute => "Compute",
+        .Copy => "Copy",
+        .Present => "Present",
+    }
+}
+
+/// Executes compiled graph `c` over `g` into driver `d`: `begin_frame`,
+/// then per live pass in order — transitions into the pass, `pass_begin`,
+/// binds (reads then writes, slots `0..`), the kind action (`draw` for
+/// Render/ShadowDepth, `dispatch` for Compute, `copy` of first read ->
+/// first write for Copy/Present), `pass_end` — then `end_frame`.
+pub fn execute<D: Driver>(mut d: D, g: RenderGraph, c: CompiledGraph) {
+    d.begin_frame()
+    for oi in 0..c.order.len() {
+        let pi = c.order[oi]
+        if pi.to_u64() >= g.passes.len() { continue }
+        let p = g.passes[pi]
+        for tr in c.transitions {
+            if tr.to_pass == pi {
+                d.transition(tr)
+            }
+        }
+        d.pass_begin(pi, p.name.clone(), p.kind)
+        let slot: u32 = 0u32
+        for ru in p.reads {
+            d.bind_target(slot, ru.target)
+            slot += 1u32
+        }
+        for wu in p.writes {
+            d.bind_target(slot, wu.target)
+            slot += 1u32
+        }
+        if p.kind == .Render || p.kind == .ShadowDepth {
+            d.draw(p.mesh, 0u32, 0u32)
+        } else if p.kind == .Compute {
+            d.dispatch(p.shader, p.groups)
+        } else if p.kind == .Copy {
+            if p.reads.len() > 0u64 && p.writes.len() > 0u64 {
+                d.copy_target(p.reads[0u64].target, p.writes[0u64].target)
+            }
+        } else if p.kind == .Present {
+            if p.reads.len() > 0u64 {
+                let src = p.reads[0u64].target
+                let dst = if p.writes.len() > 0u64 { p.writes[0u64].target } else { src }
+                d.copy_target(src, dst)
+            }
+        }
+        d.pass_end()
+    }
+    d.end_frame()
+}
+
+/// In-memory [[Driver]] that records the exact execution trace:
+/// `"begin_frame"`, `"transition:<target>:<from>-><to>"`, `"pass:<name>"`,
+/// `"bind:<slot>:<target>"`, `"dispatch:<shader>:<x>,<y>,<z>"`,
+/// `"draw:<mesh>"`, `"copy:<src>-><dst>"`, `"end_frame"` (`pass_end` is
+/// silent).
+pub struct DriverSim {
+    pub trace: Vec<str> = [],
+}
+
+impl Driver for DriverSim {
+    fn begin_frame(mut d: Self) {
+        d.trace.push("begin_frame")
+    }
+
+    fn pass_begin(mut d: Self, pass: u32, name: str, kind: PassKind) {
+        let _ = pass
+        let _ = kind
+        d.trace.push("pass:${name}")
+    }
+
+    fn bind_target(mut d: Self, slot: u32, target: u32) {
+        d.trace.push("bind:${u32_str(slot)}:${u32_str(target)}")
+    }
+
+    fn transition(mut d: Self, tr: Transition) {
+        d.trace.push("transition:${u32_str(tr.target)}:${state_name(tr.from_state)}->${state_name(tr.to_state)}")
+    }
+
+    fn dispatch(mut d: Self, shader: u32, groups: [u32; 3]) {
+        d.trace.push("dispatch:${u32_str(shader)}:${u32_str(groups[0u64])},${u32_str(groups[1u64])},${u32_str(groups[2u64])}")
+    }
+
+    fn draw(mut d: Self, mesh: u32, first_index: u32, index_count: u32) {
+        let _ = first_index
+        let _ = index_count
+        d.trace.push("draw:${u32_str(mesh)}")
+    }
+
+    fn copy_target(mut d: Self, src: u32, dst: u32) {
+        d.trace.push("copy:${u32_str(src)}->${u32_str(dst)}")
+    }
+
+    fn pass_end(mut d: Self) {
+        let _ = d
+    }
+
+    fn end_frame(mut d: Self) {
+        d.trace.push("end_frame")
+    }
+}

@@ -1,0 +1,373 @@
+/// Core mesh types and frozen little-endian vertex layouts (PLAN.md §5.8).
+/// `VertexStatic` is 48 bytes and `VertexSkinned` is 60 bytes, byte-exact:
+/// hosts upload `encode_le` output verbatim as the GPU vertex buffer.
+/// Pure Blood, zero external dependencies (`caps: []`).
+namespace mesh
+
+/// Static vertex (48 B): `pos` f32x3 @0, `normal` f32x3 @12, `tangent` f32x3
+/// @24, `uv` f32x2 @36, `pad` f32 @44. By convention `pad` holds the tangent
+/// handedness sign (+1 / -1) written by `compute_tangents` (builders.blood).
+@derive(Copy)
+pub struct VertexStatic {
+    pub pos: gpu.Vec3
+    pub normal: gpu.Vec3
+    pub tangent: gpu.Vec3
+    pub uv: simd<f32, 2>
+    pub pad: f32
+}
+
+/// Skinned vertex (60 B): `pos` @0, `normal` @12, `tangent` @24, `uv` f32x2
+/// @36, `joints_packed` u32 @44 (bone0 bits 0..8, bone1 bits 8..16, bone2
+/// bits 16..24, bone3 bits 24..32), `weights_packed` u64 @48 (4 x IEEE-754
+/// binary16, lane 0 in the low half), `pad` u32 @56.
+@derive(Copy)
+pub struct VertexSkinned {
+    pub pos: gpu.Vec3
+    pub normal: gpu.Vec3
+    pub tangent: gpu.Vec3
+    pub uv: simd<f32, 2>
+    pub joints_packed: u32
+    pub weights_packed: u64
+    pub pad: u32
+}
+
+/// Saturate one joint index into a byte (values above 255 clamp to 255,
+/// never wrap).
+fn joint_byte(b: u32) -> u32 {
+    if b > 255u32 { 255u32 } else { b }
+}
+
+/// Pack four bone indices, bone0 in bits 0..8, bone1 in 8..16, bone2 in
+/// 16..24, bone3 in 24..32. Each index saturates at 255.
+pub fn pack_joints4(b0: u32, b1: u32, b2: u32, b3: u32) -> u32 {
+    joint_byte(b0) | (joint_byte(b1) << 8u32) | (joint_byte(b2) << 16u32) | (joint_byte(b3) << 24u32)
+}
+
+/// Exact IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even,
+/// handles subnormals, overflow to infinity, NaN payloads). Returns the
+/// 16-bit pattern. The inverse `half_to_f32_bits` is exact, so
+/// `unpack(pack(x))` round-trips every binary16-representable value exactly.
+fn f32_to_half_bits(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    let sign = (bits >> 16u32) & 0x8000u32
+    let exp32 = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x7FFFFFu32
+    if exp32 == 255u32 {
+        // Infinity (frac == 0) or NaN (keep a quiet payload bit).
+        if frac == 0u32 { return sign | 0x7C00u32 }
+        return sign | 0x7C00u32 | 0x0200u32 | (frac >> 13u32)
+    }
+    if exp32 == 0u32 {
+        // Zero or a binary32 subnormal: far below the smallest binary16
+        // subnormal (2^-24), so it rounds to a signed zero.
+        return sign
+    }
+    let e = exp32.to_i32() - 127i32 + 15i32
+    if e >= 31i32 {
+        return sign | 0x7C00u32
+    }
+    if e <= 0i32 {
+        if e < -10i32 { return sign }
+        // Subnormal binary16: shift the 24-bit significand right with
+        // round-to-nearest-even (add bias = 2^(shift-1) - 1 + lsb).
+        let m = frac | 0x800000u32
+        let shift = (14i32 - e).to_u32()
+        let bias = (1u32 << (shift - 1u32)) - 1u32 + ((m >> shift) & 1u32)
+        let rounded = m + bias
+        return sign | (rounded >> shift)
+    }
+    // Normal binary16: round the 23-bit fraction down to 10 bits (RNE).
+    let bias = 0x0FFFu32 + ((frac >> 13u32) & 1u32)
+    let f2 = frac + bias
+    let e2 = e
+    if (f2 & 0x800000u32) != 0u32 {
+        f2 = f2 & 0x7FFFFFu32
+        e2 += 1i32
+    }
+    if e2 >= 31i32 { return sign | 0x7C00u32 }
+    sign | (e2.to_u32() << 10u32) | (f2 >> 13u32)
+}
+
+/// Exact IEEE-754 binary16 -> binary32 conversion (every binary16 value,
+/// including subnormals and infinities, is representable in binary32).
+fn half_bits_to_f32(h: u32) -> f32 {
+    let bits16 = h & 0xFFFFu32
+    let sign = (bits16 & 0x8000u32) << 16u32
+    let exp = (bits16 >> 10u32) & 0x1Fu32
+    let frac = bits16 & 0x03FFu32
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | (0xFFu32 << 23u32) | (frac << 13u32))
+    }
+    if exp == 0u32 {
+        if frac == 0u32 { return std.f32.from_bits(sign) }
+        // Subnormal: normalize the 10-bit fraction into a binary32 normal.
+        let f = frac
+        let e: i32 = -14i32
+        while (f & 0x0400u32) == 0u32 {
+            f = f << 1u32
+            e -= 1i32
+        }
+        f = f & 0x03FFu32
+        let exp32 = (e + 127i32).to_u32()
+        return std.f32.from_bits(sign | (exp32 << 23u32) | (f << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (frac << 13u32))
+}
+
+/// Pack four skin weights as IEEE-754 binary16 lanes (lane 0 = low half).
+/// This is the exact binary16 rounding of each lane; `unpack_weights_half4`
+/// of the result is the nearest binary16 value to the input.
+pub fn pack_weights_half4(w: simd<f32, 4>) -> u64 {
+    let a0 = f32_to_half_bits(gpu.x(w)).to_u64()
+    let a1 = f32_to_half_bits(gpu.y(w)).to_u64()
+    let a2 = f32_to_half_bits(gpu.z(w)).to_u64()
+    let a3 = f32_to_half_bits(gpu.w(w)).to_u64()
+    a0 | (a1 << 16u64) | (a2 << 32u64) | (a3 << 48u64)
+}
+
+/// Unpack four IEEE-754 binary16 lanes (lane 0 = low half) to binary32.
+/// Exact inverse of the binary16 encoding produced by `pack_weights_half4`.
+pub fn unpack_weights_half4(p: u64) -> simd<f32, 4> {
+    gpu.v4(
+        half_bits_to_f32((p & 0xFFFFu64).to_u32()),
+        half_bits_to_f32(((p >> 16u64) & 0xFFFFu64).to_u32()),
+        half_bits_to_f32(((p >> 32u64) & 0xFFFFu64).to_u32()),
+        half_bits_to_f32(((p >> 48u64) & 0xFFFFu64).to_u32())
+    )
+}
+
+fn push_u32_le(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u64_le(mut b: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        b.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+fn push_f32_le(mut b: Vec<u8>, v: f32) {
+    push_u32_le(mut b, std.f32.to_bits(v))
+}
+
+fn push_v3_le(mut b: Vec<u8>, v: gpu.Vec3) {
+    push_f32_le(mut b, v.x)
+    push_f32_le(mut b, v.y)
+    push_f32_le(mut b, v.z)
+}
+
+/// Little-endian 48-byte encoding of a static vertex (frozen layout above).
+pub fn VertexStatic.encode_le(v: VertexStatic) -> [u8; 48] {
+    let buf: Vec<u8> = []
+    push_v3_le(mut buf, v.pos)
+    push_v3_le(mut buf, v.normal)
+    push_v3_le(mut buf, v.tangent)
+    push_f32_le(mut buf, std.simd.f32x2.lane(v.uv, 0u64))
+    push_f32_le(mut buf, std.simd.f32x2.lane(v.uv, 1u64))
+    push_f32_le(mut buf, v.pad)
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48u64 {
+        out[i] = buf[i]
+    }
+    out
+}
+
+/// Little-endian 60-byte encoding of a skinned vertex (frozen layout above;
+/// the joint/weight packing is stored verbatim — see `pack_skinned`).
+pub fn VertexSkinned.encode_le(v: VertexSkinned) -> [u8; 60] {
+    let buf: Vec<u8> = []
+    push_v3_le(mut buf, v.pos)
+    push_v3_le(mut buf, v.normal)
+    push_v3_le(mut buf, v.tangent)
+    push_f32_le(mut buf, std.simd.f32x2.lane(v.uv, 0u64))
+    push_f32_le(mut buf, std.simd.f32x2.lane(v.uv, 1u64))
+    push_u32_le(mut buf, v.joints_packed)
+    push_u64_le(mut buf, v.weights_packed)
+    push_u32_le(mut buf, v.pad)
+    let out: [u8; 60] = [0u8; 60]
+    for i in 0..60u64 {
+        out[i] = buf[i]
+    }
+    out
+}
+
+/// Indexed static mesh. `aabb` is maintained by the builders / loader
+/// (`compute_aabb_static` in builders.blood recomputes it from `verts`).
+pub struct StaticMesh {
+    pub name: str = ""
+    pub verts: Vec<VertexStatic> = []
+    pub indices: Vec<u32> = []
+    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+}
+
+/// One bone of a `SkinnedMesh`: `bone_index` is the joint's position in the
+/// skin's joint list (the value `JOINTS_0` entries reference), and
+/// `inverse_bind` maps mesh space into bone space (column-major glTF
+/// `inverseBindMatrices` as a `scene3d.Mat4`).
+pub struct Joint {
+    pub name: str
+    pub bone_index: u32
+    pub inverse_bind: scene3d.Mat4
+}
+
+/// Indexed skinned mesh (60-byte vertices; see `VertexSkinned`).
+pub struct SkinnedMesh {
+    pub name: str = ""
+    pub verts: Vec<VertexSkinned> = []
+    pub indices: Vec<u32> = []
+    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+    pub joints: Vec<Joint> = []
+}
+
+/// A mesh, static or skinned.
+pub enum Mesh {
+    Static(StaticMesh)
+    Skinned(SkinnedMesh)
+}
+
+/// The mesh's axis-aligned bounds (the stored `aabb` field).
+pub fn Mesh.aabb(m: Mesh) -> scene3d.Aabb {
+    match m {
+        .Static(s) => s.aabb,
+        .Skinned(s) => s.aabb,
+    }
+}
+
+/// Number of indices (3 per triangle).
+pub fn Mesh.index_count(m: Mesh) -> u32 {
+    match m {
+        .Static(s) => s.indices.len().to_u32(),
+        .Skinned(s) => s.indices.len().to_u32(),
+    }
+}
+
+/// True when the mesh carries skinning (`VertexSkinned` + joints).
+pub fn Mesh.is_skinned(m: Mesh) -> bool {
+    match m {
+        .Static(_) => false,
+        .Skinned(_) => true,
+    }
+}
+
+/// A mesh packed for GPU upload: little-endian vertex bytes (stride 48 or
+/// 60) plus little-endian u32 index bytes.
+pub struct PackedMesh {
+    pub vertex_bytes: Vec<u8> = []
+    pub index_bytes: Vec<u8> = []
+    pub stride: u32 = 0u32
+    pub index_count: u32 = 0u32
+    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+    pub skinned: bool = false
+}
+
+fn push_indices_le(mut b: Vec<u8>, idx: Vec<u32>) {
+    for i in 0..idx.len() {
+        push_u32_le(mut b, idx[i])
+    }
+}
+
+/// Pack a static mesh (stride 48).
+pub fn pack_static(m: StaticMesh) -> PackedMesh {
+    let vb: Vec<u8> = []
+    for i in 0..m.verts.len() {
+        let e = m.verts[i].encode_le()
+        for j in 0..48u64 {
+            vb.push(e[j])
+        }
+    }
+    let ib: Vec<u8> = []
+    push_indices_le(mut ib, m.indices)
+    PackedMesh {
+        vertex_bytes: vb
+        index_bytes: ib
+        stride: 48u32
+        index_count: m.indices.len().to_u32()
+        aabb: m.aabb
+        skinned: false
+    }
+}
+
+/// Clamp one packed joint byte to the first 8 bones (0..=7).
+fn joint_clamp8(packed: u32, shift: u32) -> u32 {
+    let b = (packed >> shift) & 0xFFu32
+    let c = if b > 7u32 { 7u32 } else { b }
+    c << shift
+}
+
+/// Pack a skinned mesh (stride 60). Joint bytes above 7 saturate to 7 (the
+/// host supports at most 8 bones per vertex); weights are stored verbatim.
+pub fn pack_skinned(m: SkinnedMesh) -> PackedMesh {
+    let vb: Vec<u8> = []
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        let clamped = VertexSkinned {
+            pos: v.pos
+            normal: v.normal
+            tangent: v.tangent
+            uv: v.uv
+            joints_packed: joint_clamp8(v.joints_packed, 0u32)
+                | joint_clamp8(v.joints_packed, 8u32)
+                | joint_clamp8(v.joints_packed, 16u32)
+                | joint_clamp8(v.joints_packed, 24u32)
+            weights_packed: v.weights_packed
+            pad: v.pad
+        }
+        let e = clamped.encode_le()
+        for j in 0..60u64 {
+            vb.push(e[j])
+        }
+    }
+    let ib: Vec<u8> = []
+    push_indices_le(mut ib, m.indices)
+    PackedMesh {
+        vertex_bytes: vb
+        index_bytes: ib
+        stride: 60u32
+        index_count: m.indices.len().to_u32()
+        aabb: m.aabb
+        skinned: true
+    }
+}
+
+/// Core PBR material (glTF `pbrMetallicRoughness` + normal/emissive).
+/// Texture fields are image indices into the loader's `Vec<GlbImage>`
+/// (-1 = none). `base_color` is linear RGBA; `emissive` is linear RGB with
+/// alpha carried for parity with `base_color`.
+pub struct PbrMaterial {
+    pub base_color: simd<f32, 4>
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    pub base_color_tex: i32 = -1
+    pub metallic_roughness_tex: i32 = -1
+    pub normal_tex: i32 = -1
+    pub emissive: simd<f32, 4>
+    pub emissive_tex: i32 = -1
+    pub alpha_cutoff: f32 = 0.0
+    pub double_sided: bool = false
+}
+
+/// White base color, black emissive, metallic 0, roughness 1, no textures.
+/// The GLB loader overrides each field it finds in the source material.
+pub fn PbrMaterial.default() -> PbrMaterial {
+    PbrMaterial {
+        base_color: gpu.v4(1.0, 1.0, 1.0, 1.0)
+        metallic: 0.0
+        roughness: 1.0
+        base_color_tex: -1
+        metallic_roughness_tex: -1
+        normal_tex: -1
+        emissive: gpu.v4(0.0, 0.0, 0.0, 1.0)
+        emissive_tex: -1
+        alpha_cutoff: 0.0
+        double_sided: false
+    }
+}
+
+/// An embedded glTF image (`bufferView` payload, PNG/JPEG bytes as decoded).
+pub struct GlbImage {
+    pub mime: str
+    pub data: Vec<u8>
+}

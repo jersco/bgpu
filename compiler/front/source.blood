@@ -1,0 +1,154 @@
+/// Source files, per-file line tables, and `file:line:col` diagnostic rendering.
+/// Pure Blood, zero external dependencies.
+namespace shader_front
+
+pub struct SourceFile {
+    pub name: str
+    pub text: str
+}
+
+pub struct SourceMap {
+    pub files: Vec<SourceFile>
+    /// For each file, the byte offset of the start of every line (always starts with 0).
+    pub line_starts: Vec<Vec<u32>>
+}
+
+pub fn SourceMap.new(files: Vec<SourceFile>) -> SourceMap {
+    let owned = files.clone()
+    let starts_all = Vec.new<Vec<u32>>()
+    for i in 0..owned.len() {
+        let ls = Vec.new<u32>()
+        ls.push(0u32)
+        let text = owned[i].text
+        let n = text.len()
+        let j = 0u64
+        while j < n {
+            if text.byte(j) == 10u8 {
+                ls.push((j + 1u64).to_u32())
+            }
+            j += 1u64
+        }
+        starts_all.push(ls)
+    }
+    SourceMap { files: owned, line_starts: starts_all }
+}
+
+/// Returns `(filename, 1-based line, 1-based column)` for a span. Columns are byte columns.
+pub fn SourceMap.location(sm: SourceMap, span: shader_ir.Span) -> (str, u32, u32) {
+    let f = span.file
+    let name = "<unknown>"
+    if f < sm.files.len().to_u32() {
+        name = sm.files[f.to_u64()].name.clone()
+    }
+    if f >= sm.line_starts.len().to_u32() {
+        return (name, 1u32, 1u32)
+    }
+    let ls = sm.line_starts[f.to_u64()]
+    let off = span.start
+    // Largest line index whose start offset is <= off.
+    let lo = 0u64
+    let hi = ls.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if ls[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line = (lo + 1u64).to_u32()
+    let col = (off.to_u64() - ls[lo].to_u64() + 1u64).to_u32()
+    (name, line, col)
+}
+
+/// Byte slice of `file[start..end]` as an owned `str`, clamped to the file bounds.
+pub fn SourceMap.text_slice(sm: SourceMap, file: u32, start: u32, end: u32) -> str {
+    if file >= sm.files.len().to_u32() {
+        return ""
+    }
+    let text = sm.files[file.to_u64()].text
+    let n = text.len()
+    let a = start.to_u64()
+    let b = end.to_u64()
+    if a > n {
+        a = n
+    }
+    if b > n {
+        b = n
+    }
+    if b < a {
+        b = a
+    }
+    text[a..b].clone()
+}
+
+/// The text of a 1-based line without its line terminator.
+pub fn SourceMap.line_text(sm: SourceMap, file: u32, line: u32) -> str {
+    if file >= sm.line_starts.len().to_u32() || line == 0u32 {
+        return ""
+    }
+    let ls = sm.line_starts[file.to_u64()]
+    let idx = (line - 1u32).to_u64()
+    if idx >= ls.len() {
+        return ""
+    }
+    let text = sm.files[file.to_u64()].text
+    let start = ls[idx]
+    let end: u64 = text.len()
+    if idx + 1u64 < ls.len() {
+        end = ls[idx + 1u64].to_u64() - 1u64
+    }
+    if end > text.len() {
+        end = text.len()
+    }
+    let s = start.to_u64()
+    let e = end
+    if e > s && text.byte(e - 1u64) == 13u8 {
+        e -= 1u64
+    }
+    if e < s {
+        e = s
+    }
+    text[s..e].clone()
+}
+
+fn severity_word(sev: shader_ir.Severity) -> str {
+    match sev {
+        .Error => "error"
+        .Warning => "warning"
+    }
+}
+
+/// Renders a diagnostic as:
+///   `file:line:col: error: msg`
+///   `  N | <source line>`
+/// Notes are appended after the source line as `  note: <message>`.
+pub fn render_diagnostic(sm: SourceMap, d: shader_ir.Diagnostic) -> str {
+    let loc = sm.location(d.span)
+    let file = loc.0
+    let line = loc.1
+    let col = loc.2
+    let out = ""
+    out.push(file)
+    out.push(":")
+    out.push_u64(line.to_u64())
+    out.push(":")
+    out.push_u64(col.to_u64())
+    out.push(": ")
+    out.push(severity_word(d.severity))
+    out.push(": ")
+    out.push(d.message)
+    out.push("\n")
+    let src = sm.line_text(d.span.file, line)
+    out.push("  ")
+    out.push_u64(line.to_u64())
+    out.push(" | ")
+    out.push(src)
+    out.push("\n")
+    for note in d.notes {
+        out.push("  note: ")
+        out.push(note.message)
+        out.push("\n")
+    }
+    out
+}

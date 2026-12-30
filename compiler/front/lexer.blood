@@ -1,0 +1,687 @@
+/// Byte-oriented lexer for pure-Blood shader sources.
+/// Handles identifiers, keywords, numeric literals with suffixes, operators, punctuation, strings,
+/// doc pragmas (`/// @vertex`, ...) and skips `test "..." { ... }` blocks so CPU tests inside shader
+/// files are invisible to the GPU compiler.
+namespace shader_front
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Ident
+    IntLit
+    FloatLit
+    StrLit
+    Doc
+    // Keywords
+    KwNamespace
+    KwPub
+    KwPriv
+    KwConst
+    KwStruct
+    KwFn
+    KwLet
+    KwMut
+    KwMove
+    KwIf
+    KwElse
+    KwFor
+    KwIn
+    KwWhile
+    KwMatch
+    KwBreak
+    KwContinue
+    KwReturn
+    KwTrue
+    KwFalse
+    // Operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    AmpAmp
+    PipePipe
+    Bang
+    Amp
+    Pipe
+    Caret
+    LtLt
+    GtGt
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Eq
+    Arrow
+    FatArrow
+    DotDot
+    DotDotEq
+    // Punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Colon
+    Semi
+    Dot
+    At
+    Eof
+}
+
+@derive(Copy, Eq)
+pub enum LitSuffix {
+    None
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+}
+
+@derive(Copy)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u32
+    pub end: u32
+    pub file: u32
+    pub ival: u64
+    pub fval: f32
+    pub suffix: LitSuffix
+}
+
+pub struct LexOutput {
+    pub tokens: Vec<Token>
+    pub diags: Vec<shader_ir.Diagnostic>
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ident_start(b: u8) -> bool {
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 95u8
+}
+
+fn is_ident_char(b: u8) -> bool {
+    if is_ident_start(b) { return true }
+    is_digit(b)
+}
+
+fn hex_value(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+fn push_tok(mut out: LexOutput, file: u32, kind: TokenKind, start: u64, end: u64) {
+    out.tokens.push(Token {
+        kind
+        start: start.to_u32()
+        end: end.to_u32()
+        file
+        ival: 0u64
+        fval: 0.0
+        suffix: .None
+    })
+}
+
+fn keyword_kind(word: str) -> TokenKind {
+    if word == "namespace" { return .KwNamespace }
+    if word == "pub" { return .KwPub }
+    if word == "priv" { return .KwPriv }
+    if word == "const" { return .KwConst }
+    if word == "struct" { return .KwStruct }
+    if word == "fn" { return .KwFn }
+    if word == "let" { return .KwLet }
+    if word == "mut" { return .KwMut }
+    if word == "move" { return .KwMove }
+    if word == "if" { return .KwIf }
+    if word == "else" { return .KwElse }
+    if word == "for" { return .KwFor }
+    if word == "in" { return .KwIn }
+    if word == "while" { return .KwWhile }
+    if word == "match" { return .KwMatch }
+    if word == "break" { return .KwBreak }
+    if word == "continue" { return .KwContinue }
+    if word == "return" { return .KwReturn }
+    if word == "true" { return .KwTrue }
+    if word == "false" { return .KwFalse }
+    .Ident
+}
+
+pub fn token_kind_name(kind: TokenKind) -> str {
+    match kind {
+        .Ident => "identifier"
+        .IntLit => "integer literal"
+        .FloatLit => "float literal"
+        .StrLit => "string literal"
+        .Doc => "doc comment"
+        .KwNamespace => "namespace"
+        .KwPub => "pub"
+        .KwPriv => "priv"
+        .KwConst => "const"
+        .KwStruct => "struct"
+        .KwFn => "fn"
+        .KwLet => "let"
+        .KwMut => "mut"
+        .KwMove => "move"
+        .KwIf => "if"
+        .KwElse => "else"
+        .KwFor => "for"
+        .KwIn => "in"
+        .KwWhile => "while"
+        .KwMatch => "match"
+        .KwBreak => "break"
+        .KwContinue => "continue"
+        .KwReturn => "return"
+        .KwTrue => "true"
+        .KwFalse => "false"
+        .Plus => "+"
+        .Minus => "-"
+        .Star => "*"
+        .Slash => "/"
+        .Percent => "%"
+        .EqEq => "=="
+        .BangEq => "!="
+        .Lt => "<"
+        .LtEq => "<="
+        .Gt => ">"
+        .GtEq => ">="
+        .AmpAmp => "&&"
+        .PipePipe => "||"
+        .Bang => "!"
+        .Amp => "&"
+        .Pipe => "|"
+        .Caret => "^"
+        .LtLt => "<<"
+        .GtGt => ">>"
+        .PlusEq => "+="
+        .MinusEq => "-="
+        .StarEq => "*="
+        .SlashEq => "/="
+        .PercentEq => "%="
+        .AmpEq => "&="
+        .PipeEq => "|="
+        .CaretEq => "^="
+        .ShlEq => "<<="
+        .ShrEq => ">>="
+        .Eq => "="
+        .Arrow => "->"
+        .FatArrow => "=>"
+        .DotDot => ".."
+        .DotDotEq => "..="
+        .LParen => "("
+        .RParen => ")"
+        .LBrace => "{"
+        .RBrace => "}"
+        .LBracket => "["
+        .RBracket => "]"
+        .Comma => ","
+        .Colon => ":"
+        .Semi => ";"
+        .Dot => "."
+        .At => "@"
+        .Eof => "end of file"
+    }
+}
+
+/// `start` points at the opening `"`. Returns the index just past the closing quote (or the
+/// newline / end of text when unterminated).
+fn skip_string(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start + 1u64
+    while i < n {
+        let c = text.byte(i)
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c == 34u8 {
+            return i + 1u64
+        }
+        if c == 10u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+fn skip_char_lit(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start + 1u64
+    if i < n && text.byte(i) == 92u8 {
+        i += 2u64
+    } else if i < n {
+        i += 1u64
+    }
+    if i < n && text.byte(i) == 39u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// `start` points at `{`. Skips a balanced brace block, ignoring braces inside strings, char
+/// literals, raw strings and line comments.
+fn skip_braced(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start + 1u64
+    let depth = 1u64
+    while i < n && depth > 0u64 {
+        let c = text.byte(i)
+        if c == 123u8 {
+            depth += 1u64
+            i += 1u64
+        } else if c == 125u8 {
+            depth -= 1u64
+            i += 1u64
+        } else if c == 34u8 {
+            i = skip_string(text, i)
+        } else if c == 39u8 {
+            i = skip_char_lit(text, i)
+        } else if c == 114u8 && i + 1u64 < n && text.byte(i + 1u64) == 34u8 {
+            // raw string r"..."
+            i = skip_string(text, i + 1u64)
+        } else if c == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            while i < n && text.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+/// `after` points just past the `test` keyword. Skips the test name, optional parameter list and
+/// the balanced body block. Returns the index after the block.
+fn skip_test_block(text: str, after: u64) -> u64 {
+    let n = text.len()
+    let i = after
+    while i < n && is_space(text.byte(i)) {
+        i += 1u64
+    }
+    if i < n && text.byte(i) == 34u8 {
+        i = skip_string(text, i)
+    }
+    // Skip `(seed: u64)`-style parameters or attributes up to the body's `{`.
+    while i < n {
+        let c = text.byte(i)
+        if c == 123u8 {
+            return skip_braced(text, i)
+        }
+        if c == 34u8 {
+            i = skip_string(text, i)
+        } else if c == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            while i < n && text.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if c == 10u8 {
+            // A newline before `{` means this was not a test block after all.
+            return i
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+fn parse_suffix(text: str, a: u64, b: u64) -> LitSuffix {
+    if a >= b {
+        return .None
+    }
+    let s = text[a..b]
+    if s == "u32" || s == "u" { return .U32 }
+    if s == "i32" || s == "i" { return .I32 }
+    if s == "u64" { return .U64 }
+    if s == "i64" { return .I64 }
+    if s == "f32" { return .F32 }
+    if s == "f64" { return .F64 }
+    .None
+}
+
+/// Scans a numeric literal starting at `start`.
+/// Returns `(end, kind, integer_value, float_value, suffix)`.
+fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
+    let n = text.len()
+    let i = start
+    if text.byte(i) == 48u8 && i + 1u64 < n && (text.byte(i + 1u64) == 120u8 || text.byte(i + 1u64) == 88u8) {
+        i += 2u64
+        let val = 0u64
+        while i < n {
+            let hb = text.byte(i)
+            if hb == 95u8 {
+                i += 1u64
+                continue
+            }
+            let d = hex_value(hb)
+            if d < 0i32 {
+                break
+            }
+            val = val * 16u64 + d.to_u64()
+            i += 1u64
+        }
+        let suf_start = i
+        while i < n && is_ident_char(text.byte(i)) {
+            i += 1u64
+        }
+        let suffix = parse_suffix(text, suf_start, i)
+        return (i, .IntLit, val, 0.0, suffix)
+    }
+    let int_val = 0u64
+    let frac_val = 0u64
+    let frac_digits = 0u64
+    let is_float = false
+    let has_exp = false
+    let exp = 0i32
+    while i < n {
+        let c = text.byte(i)
+        if c == 95u8 {
+            i += 1u64
+            continue
+        }
+        if !is_digit(c) {
+            break
+        }
+        int_val = int_val * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if i < n && text.byte(i) == 46u8 && i + 1u64 < n && is_digit(text.byte(i + 1u64)) {
+        is_float = true
+        i += 1u64
+        while i < n {
+            let c = text.byte(i)
+            if c == 95u8 {
+                i += 1u64
+                continue
+            }
+            if !is_digit(c) {
+                break
+            }
+            frac_val = frac_val * 10u64 + (c - 48u8).to_u64()
+            frac_digits += 1u64
+            i += 1u64
+        }
+    }
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        let j = i + 1u64
+        let neg = false
+        if j < n && (text.byte(j) == 43u8 || text.byte(j) == 45u8) {
+            if text.byte(j) == 45u8 {
+                neg = true
+            }
+            j += 1u64
+        }
+        if j < n && is_digit(text.byte(j)) {
+            let ev = 0i32
+            while j < n && is_digit(text.byte(j)) {
+                ev = ev * 10i32 + (text.byte(j) - 48u8).to_i32()
+                if ev > 100i32 {
+                    ev = 100i32
+                }
+                j += 1u64
+            }
+            exp = if neg { 0i32 - ev } else { ev }
+            has_exp = true
+            i = j
+        }
+    }
+    let suf_start = i
+    while i < n && is_ident_char(text.byte(i)) {
+        i += 1u64
+    }
+    let suffix = parse_suffix(text, suf_start, i)
+    if is_float || has_exp {
+        let scale = 1.0f32
+        let k = 0u64
+        while k < frac_digits {
+            scale = scale * 10.0f32
+            k += 1u64
+        }
+        let f = int_val.to_f32() + frac_val.to_f32() / scale
+        let e = exp
+        if e > 38i32 {
+            e = 38i32
+        }
+        if e < 0i32 {
+            e = 0i32 - e
+            if e > 45i32 {
+                e = 45i32
+            }
+            let d = 0i32
+            while d < e {
+                f = f / 10.0f32
+                d += 1i32
+            }
+        } else {
+            let d = 0i32
+            while d < e {
+                f = f * 10.0f32
+                d += 1i32
+            }
+        }
+        let fsuf = match suffix {
+            .F64 => LitSuffix.F64
+            _ => LitSuffix.F32
+        }
+        return (i, .FloatLit, 0u64, f, fsuf)
+    }
+    match suffix {
+        .F32 => (i, .FloatLit, 0u64, int_val.to_f32(), .F32),
+        .F64 => (i, .FloatLit, 0u64, int_val.to_f32(), .F64),
+        _ => (i, .IntLit, int_val, 0.0, suffix),
+    }
+}
+
+fn lex_punct(text: str, start: u64, file: u32, mut out: LexOutput) -> u64 {
+    let n = text.len()
+    let c = text.byte(start)
+    let c2 = if start + 1u64 < n { text.byte(start + 1u64) } else { 0u8 }
+    let c3 = if start + 2u64 < n { text.byte(start + 2u64) } else { 0u8 }
+    // Three-character operators
+    if c == 60u8 && c2 == 60u8 && c3 == 61u8 { push_tok(mut out, file, .ShlEq, start, start + 3u64); return start + 3u64 }
+    if c == 62u8 && c2 == 62u8 && c3 == 61u8 { push_tok(mut out, file, .ShrEq, start, start + 3u64); return start + 3u64 }
+    if c == 46u8 && c2 == 46u8 && c3 == 61u8 { push_tok(mut out, file, .DotDotEq, start, start + 3u64); return start + 3u64 }
+    // Two-character operators
+    if c == 61u8 && c2 == 61u8 { push_tok(mut out, file, .EqEq, start, start + 2u64); return start + 2u64 }
+    if c == 33u8 && c2 == 61u8 { push_tok(mut out, file, .BangEq, start, start + 2u64); return start + 2u64 }
+    if c == 60u8 && c2 == 61u8 { push_tok(mut out, file, .LtEq, start, start + 2u64); return start + 2u64 }
+    if c == 62u8 && c2 == 61u8 { push_tok(mut out, file, .GtEq, start, start + 2u64); return start + 2u64 }
+    if c == 38u8 && c2 == 38u8 { push_tok(mut out, file, .AmpAmp, start, start + 2u64); return start + 2u64 }
+    if c == 124u8 && c2 == 124u8 { push_tok(mut out, file, .PipePipe, start, start + 2u64); return start + 2u64 }
+    if c == 60u8 && c2 == 60u8 { push_tok(mut out, file, .LtLt, start, start + 2u64); return start + 2u64 }
+    if c == 62u8 && c2 == 62u8 { push_tok(mut out, file, .GtGt, start, start + 2u64); return start + 2u64 }
+    if c == 43u8 && c2 == 61u8 { push_tok(mut out, file, .PlusEq, start, start + 2u64); return start + 2u64 }
+    if c == 45u8 && c2 == 61u8 { push_tok(mut out, file, .MinusEq, start, start + 2u64); return start + 2u64 }
+    if c == 42u8 && c2 == 61u8 { push_tok(mut out, file, .StarEq, start, start + 2u64); return start + 2u64 }
+    if c == 47u8 && c2 == 61u8 { push_tok(mut out, file, .SlashEq, start, start + 2u64); return start + 2u64 }
+    if c == 37u8 && c2 == 61u8 { push_tok(mut out, file, .PercentEq, start, start + 2u64); return start + 2u64 }
+    if c == 38u8 && c2 == 61u8 { push_tok(mut out, file, .AmpEq, start, start + 2u64); return start + 2u64 }
+    if c == 124u8 && c2 == 61u8 { push_tok(mut out, file, .PipeEq, start, start + 2u64); return start + 2u64 }
+    if c == 94u8 && c2 == 61u8 { push_tok(mut out, file, .CaretEq, start, start + 2u64); return start + 2u64 }
+    if c == 45u8 && c2 == 62u8 { push_tok(mut out, file, .Arrow, start, start + 2u64); return start + 2u64 }
+    if c == 61u8 && c2 == 62u8 { push_tok(mut out, file, .FatArrow, start, start + 2u64); return start + 2u64 }
+    if c == 46u8 && c2 == 46u8 { push_tok(mut out, file, .DotDot, start, start + 2u64); return start + 2u64 }
+    // One-character operators and punctuation
+    let kind = TokenKind.Eof
+    let known = true
+    if c == 43u8 { kind = .Plus }
+    else if c == 45u8 { kind = .Minus }
+    else if c == 42u8 { kind = .Star }
+    else if c == 47u8 { kind = .Slash }
+    else if c == 37u8 { kind = .Percent }
+    else if c == 33u8 { kind = .Bang }
+    else if c == 38u8 { kind = .Amp }
+    else if c == 124u8 { kind = .Pipe }
+    else if c == 94u8 { kind = .Caret }
+    else if c == 60u8 { kind = .Lt }
+    else if c == 62u8 { kind = .Gt }
+    else if c == 61u8 { kind = .Eq }
+    else if c == 40u8 { kind = .LParen }
+    else if c == 41u8 { kind = .RParen }
+    else if c == 123u8 { kind = .LBrace }
+    else if c == 125u8 { kind = .RBrace }
+    else if c == 91u8 { kind = .LBracket }
+    else if c == 93u8 { kind = .RBracket }
+    else if c == 44u8 { kind = .Comma }
+    else if c == 58u8 { kind = .Colon }
+    else if c == 59u8 { kind = .Semi }
+    else if c == 46u8 { kind = .Dot }
+    else if c == 64u8 { kind = .At }
+    else { known = false }
+    if known {
+        push_tok(mut out, file, kind, start, start + 1u64)
+        return start + 1u64
+    }
+    if c == 39u8 {
+        let sp = shader_ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
+        out.diags.push(shader_ir.diag_err("character literals are not supported in GPU shaders", sp))
+        let e = skip_char_lit(text, start)
+        if e > start { return e }
+        return start + 1u64
+    }
+    let sp = shader_ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
+    let msg = "unexpected character (byte $c) in shader source"
+    out.diags.push(shader_ir.diag_err(msg, sp))
+    start + 1u64
+}
+
+fn lex_file(sm: SourceMap, file: u32, mut out: LexOutput) {
+    let text = sm.files[file.to_u64()].text
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let c = text.byte(i)
+        if is_space(c) {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            if i + 2u64 < n && text.byte(i + 2u64) == 47u8 {
+                // Doc comment: captured as a Doc token only when it starts with `@` (a pragma).
+                let j = i + 3u64
+                while j < n && (text.byte(j) == 32u8 || text.byte(j) == 9u8) {
+                    j += 1u64
+                }
+                if j < n && text.byte(j) == 64u8 {
+                    let e = j
+                    while e < n && text.byte(e) != 10u8 {
+                        e += 1u64
+                    }
+                    let ee = e
+                    if ee > i && text.byte(ee - 1u64) == 13u8 {
+                        ee -= 1u64
+                    }
+                    push_tok(mut out, file, .Doc, i, ee)
+                    i = e
+                    continue
+                }
+            }
+            while i < n && text.byte(i) != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if c == 34u8 {
+            let e = skip_string(text, i)
+            let closed = false
+            if e > i + 1u64 && text.byte(e - 1u64) == 34u8 {
+                closed = true
+            }
+            if closed {
+                push_tok(mut out, file, .StrLit, i, e)
+                i = e
+            } else {
+                let sp = shader_ir.Span { file, start: i.to_u32(), end: e.to_u32() }
+                out.diags.push(shader_ir.diag_err("unterminated string literal", sp))
+                i = e
+            }
+            continue
+        }
+        if is_digit(c) {
+            let num = scan_number(text, i)
+            let e = num.0
+            let kind = num.1
+            out.tokens.push(Token {
+                kind
+                start: i.to_u32()
+                end: e.to_u32()
+                file
+                ival: num.2
+                fval: num.3
+                suffix: num.4
+            })
+            i = e
+            continue
+        }
+        if is_ident_start(c) {
+            let e = i + 1u64
+            while e < n && is_ident_char(text.byte(e)) {
+                e += 1u64
+            }
+            let word = text[i..e]
+            if word == "test" {
+                let j = e
+                while j < n && is_space(text.byte(j)) {
+                    j += 1u64
+                }
+                if j < n && text.byte(j) == 34u8 {
+                    let after = skip_test_block(text, e)
+                    if after > i {
+                        i = after
+                        continue
+                    }
+                }
+            }
+            let kind = keyword_kind(word)
+            push_tok(mut out, file, kind, i, e)
+            i = e
+            continue
+        }
+        i = lex_punct(text, i, file, mut out)
+    }
+}
+
+pub fn lex(sm: SourceMap) -> LexOutput {
+    let out = LexOutput { tokens: Vec.new<Token>(), diags: Vec.new<shader_ir.Diagnostic>() }
+    for fi in 0..sm.files.len() {
+        lex_file(sm, fi.to_u32(), mut out)
+    }
+    let last_file = if sm.files.len() > 0u64 { (sm.files.len() - 1u64).to_u32() } else { 0u32 }
+    let last_len = 0u64
+    if sm.files.len() > 0u64 {
+        last_len = sm.files[sm.files.len() - 1u64].text.len()
+    }
+    out.tokens.push(Token {
+        kind: .Eof
+        start: last_len.to_u32()
+        end: last_len.to_u32()
+        file: last_file
+        ival: 0u64
+        fval: 0.0
+        suffix: .None
+    })
+    out
+}

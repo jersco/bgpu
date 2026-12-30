@@ -1,0 +1,72 @@
+namespace anim
+
+// Zero-allocation exponential smoothing ("inertialization") for pose / FX
+// streams: each update blends the previous output toward the new target by
+// `alpha = 1 - exp(-dt * ln2 / half_life)`, so a stream keeps gliding toward
+// its target even while the source pose jumps (transition pops, teleports).
+
+/// ln(2), for half-life exponentials.
+priv const LN2: f32 = 0.6931472
+
+/// Blend factor for one inertialization step; a non-positive half-life or
+/// step snaps straight to the target (`alpha = 1`).
+@inline
+priv fn inertial_alpha(half_life_s: f32, dt_s: f32) -> f32 {
+    if half_life_s > 0.0 && dt_s > 0.0 {
+        1.0 - std.f32.exp(-dt_s * LN2 / half_life_s)
+    } else {
+        1.0
+    }
+}
+
+/// Exponential smoother over `BonePose` streams. `Copy`, zero heap.
+@derive(Copy)
+pub struct Inertializer {
+    pub prev: BonePose,
+    pub half_life_s: f32,
+}
+
+/// Smoother seeded at `pose` with the given half-life in seconds.
+pub fn Inertializer.new(pose: BonePose, half_life_s: f32) -> Inertializer {
+    Inertializer { prev: pose, half_life_s }
+}
+
+/// Hard-seeds the smoother at `target` (no glide).
+pub fn Inertializer.snap(mut iz: Inertializer, target: BonePose) {
+    iz.prev = target
+}
+
+/// Advances toward `target` by `dt_s` seconds and returns the smoothed pose
+/// (also stored as the new `prev`).
+pub fn Inertializer.update(mut iz: Inertializer, target: BonePose, dt_s: f32) -> BonePose {
+    let alpha = inertial_alpha(iz.half_life_s, dt_s)
+    let result = Blend.blend<BonePose>(iz.prev, target, alpha)
+    iz.prev = result
+    result
+}
+
+/// Exponential smoother over `SurfaceFx` streams. `Copy`, zero heap.
+@derive(Copy)
+pub struct InertializerFx {
+    pub prev: SurfaceFx,
+    pub half_life_s: f32,
+}
+
+/// Smoother seeded at `fx` with the given half-life in seconds.
+pub fn InertializerFx.new(fx: SurfaceFx, half_life_s: f32) -> InertializerFx {
+    InertializerFx { prev: fx, half_life_s }
+}
+
+/// Hard-seeds the smoother at `target` (no glide).
+pub fn InertializerFx.snap(mut iz: InertializerFx, target: SurfaceFx) {
+    iz.prev = target
+}
+
+/// Advances toward `target` by `dt_s` seconds and returns the smoothed FX
+/// (also stored as the new `prev`).
+pub fn InertializerFx.update(mut iz: InertializerFx, target: SurfaceFx, dt_s: f32) -> SurfaceFx {
+    let alpha = inertial_alpha(iz.half_life_s, dt_s)
+    let result = Blend.blend<SurfaceFx>(iz.prev, target, alpha)
+    iz.prev = result
+    result
+}

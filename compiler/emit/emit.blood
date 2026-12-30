@@ -1,0 +1,70 @@
+/// Shared output writer and small text helpers used by the GLSL / MSL / WGSL backends.
+namespace shader_emit
+
+pub struct Writer {
+    pub text: str = ""
+    pub tmp: u32 = 0u32
+    /// GLSL stage suffix (`vs`/`fs`/`cs`) for UBO block names and texture uniforms.
+    pub suffix: str = ""
+    /// Active host ABI profile (generic by default; Vein Door opt-in).
+    pub abi: shader_ir.HostAbi = shader_ir.HostAbi.vein_door()
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { text: "", tmp: 0u32, suffix: "", abi: shader_ir.HostAbi.vein_door() }
+}
+
+pub fn Writer.with_abi(abi: shader_ir.HostAbi) -> Writer {
+    Writer { text: "", tmp: 0u32, suffix: "", abi }
+}
+
+pub fn Writer.push(mut w: Writer, s: str) {
+    w.text.push(s)
+}
+
+pub fn Writer.push_line(mut w: Writer, s: str) {
+    w.text.push(s)
+    w.text.push("\n")
+}
+
+pub fn Writer.indent(mut w: Writer, n: u32) {
+    let i = 0u32
+    while i < n {
+        w.text.push("    ")
+        i += 1u32
+    }
+}
+
+/// Allocate the next unique temporary identifier suffix (1-based).
+pub fn Writer.fresh(mut w: Writer) -> u32 {
+    w.tmp += 1u32
+    w.tmp
+}
+
+pub fn Writer.finish(move w: Writer) -> str {
+    w.text
+}
+
+/// Append a comma-separated list element separator when `first` is false.
+pub fn push_sep(mut w: Writer, first: bool) {
+    if !first { w.push(", ") }
+}
+
+pub fn push_indent(mut w: Writer, n: u32) {
+    w.indent(n)
+}
+
+/// Emit `<type>` text into the writer.
+pub fn push_with_nl(mut w: Writer, s: str) {
+    w.push(s)
+    w.push("\n")
+}
+
+/// Human-readable stage suffix used for GLSL uniform block names and texture uniform names.
+pub fn stage_suffix(stage: shader_ir.Stage) -> str {
+    match stage {
+        .Vertex => "vs".clone()
+        .Fragment => "fs".clone()
+        .Compute => "cs".clone()
+    }
+}

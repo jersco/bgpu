@@ -1,0 +1,696 @@
+/// Tests for `mesh`: byte-exact vertex layouts, half packing, all nine
+/// procedural builders, normal/tangent/weld operations, and the pure-Blood
+/// glTF/GLB loader (synthetic binaries built in memory). Run with
+/// `blood test -k "mesh."`.
+namespace mesh
+
+// ── Test helpers ─────────────────────────────────────────────────────────────
+
+fn t_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn t_v3_near(a: gpu.Vec3, b: gpu.Vec3, eps: f32) -> bool {
+    a.near(b, eps)
+}
+
+fn t_unit(v: gpu.Vec3) -> bool {
+    t_near(v.length(), 1.0, 1.0e-4)
+}
+
+fn t_finite3(v: gpu.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+fn t_aabb_finite(m: StaticMesh) -> bool {
+    t_finite3(m.aabb.min) && t_finite3(m.aabb.max)
+}
+
+fn t_all_unit_normals(m: StaticMesh) -> bool {
+    let ok = true
+    for i in 0..m.verts.len() {
+        if !t_unit(m.verts[i].normal) { ok = false }
+    }
+    ok
+}
+
+fn t_tri_normal(m: StaticMesh, t: u64) -> gpu.Vec3 {
+    let a = m.verts[m.indices[t * 3u64].to_u64()].pos
+    let b = m.verts[m.indices[t * 3u64 + 1u64].to_u64()].pos
+    let c = m.verts[m.indices[t * 3u64 + 2u64].to_u64()].pos
+    let cr = b.sub(a).cross(c.sub(a))
+    let l = cr.length()
+    if l > 0.0 { cr.scale(1.0 / l) } else { gpu.v3s(0.0) }
+}
+
+/// Signed volume via the divergence theorem (positive == CCW outward).
+fn t_signed_volume(m: StaticMesh) -> f32 {
+    let acc: f64 = 0.0
+    let tris = m.indices.len() / 3u64
+    for t in 0..tris {
+        let a = m.verts[m.indices[t * 3u64].to_u64()].pos
+        let b = m.verts[m.indices[t * 3u64 + 1u64].to_u64()].pos
+        let c = m.verts[m.indices[t * 3u64 + 2u64].to_u64()].pos
+        let cr = b.cross(c)
+        acc += (a.x.to_f64() * cr.x.to_f64() + a.y.to_f64() * cr.y.to_f64() + a.z.to_f64() * cr.z.to_f64()) / 6.0
+    }
+    acc.to_f32()
+}
+
+fn t_zero_frames(mut m: StaticMesh) {
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = VertexStatic { pos: v.pos, normal: gpu.v3s(0.0), tangent: gpu.v3s(0.0), uv: v.uv, pad: 0.0 }
+    }
+}
+
+fn t_has_error(diags: Vec<shader_ir.Diagnostic>) -> bool {
+    for i in 0..diags.len() {
+        if diags[i].severity == .Error { return true }
+    }
+    false
+}
+
+fn t_has_warning(diags: Vec<shader_ir.Diagnostic>) -> bool {
+    for i in 0..diags.len() {
+        if diags[i].severity == .Warning { return true }
+    }
+    false
+}
+
+fn t_u32(mut b: Vec<u8>, v: u32) {
+    for i in 0..4u64 {
+        b.push(((v >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8())
+    }
+}
+
+fn t_f32(mut b: Vec<u8>, v: f32) {
+    t_u32(mut b, std.f32.to_bits(v))
+}
+
+fn t_pad4(mut b: Vec<u8>) {
+    while (b.len() % 4u64) != 0u64 {
+        b.push(0u8)
+    }
+}
+
+fn t_chunk(mut out: Vec<u8>, ty: u32, payload: Vec<u8>) {
+    t_u32(mut out, payload.len().to_u32())
+    t_u32(mut out, ty)
+    for i in 0..payload.len() {
+        out.push(payload[i])
+    }
+    t_pad4(mut out)
+}
+
+fn t_make_glb(json: str, bin: Vec<u8>) -> Vec<u8> {
+    let chunks: Vec<u8> = []
+    t_chunk(mut chunks, 0x4E4F534Au32, std.bytes.of_str(json))
+    t_chunk(mut chunks, 0x004E4942u32, bin)
+    let out: Vec<u8> = []
+    t_u32(mut out, 0x46546C67u32)
+    t_u32(mut out, 2u32)
+    t_u32(mut out, (12u64 + chunks.len()).to_u32())
+    for i in 0..chunks.len() {
+        out.push(chunks[i])
+    }
+    out
+}
+
+fn t_static_v(pos: gpu.Vec3, nor: gpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
+    VertexStatic { pos, normal: nor, tangent: gpu.v3s(0.0), uv, pad: 0.0 }
+}
+
+// ── Byte-exact layouts ───────────────────────────────────────────────────────
+
+test "vertex static encode_le is byte exact 48" {
+    let v = VertexStatic {
+        pos: gpu.v3(1.0, 2.0, 3.0)
+        normal: gpu.v3(0.0, 1.0, 0.0)
+        tangent: gpu.v3(1.0, 0.0, 0.0)
+        uv: gpu.v2(0.5, 0.25)
+        pad: -1.0
+    }
+    let e = v.encode_le()
+    let f1: [u8; 4] = [0x00u8, 0x00u8, 0x80u8, 0x3Fu8]
+    let f2: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x40u8]
+    let f3: [u8; 4] = [0x00u8, 0x00u8, 0x40u8, 0x40u8]
+    let fh: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x3Fu8]
+    let fq: [u8; 4] = [0x00u8, 0x00u8, 0x80u8, 0x3Eu8]
+    let fm: [u8; 4] = [0x00u8, 0x00u8, 0x80u8, 0xBFu8]
+    for i in 0..4u64 {
+        assert e[i] == f1[i]
+        assert e[12u64 + i] == [0x00u8, 0x00u8, 0x00u8, 0x00u8][i]
+        assert e[16u64 + i] == f1[i]
+        assert e[24u64 + i] == f1[i]
+        assert e[36u64 + i] == fh[i]
+        assert e[40u64 + i] == fq[i]
+        assert e[44u64 + i] == fm[i]
+    }
+    assert e[4] == f2[0] && e[5] == f2[1] && e[6] == f2[2] && e[7] == f2[3]
+    assert e[8] == f3[0] && e[9] == f3[1] && e[10] == f3[2] && e[11] == f3[3]
+}
+
+test "vertex skinned encode_le is byte exact 60" {
+    let v = VertexSkinned {
+        pos: gpu.v3(1.0, 0.0, 0.0)
+        normal: gpu.v3(0.0, 1.0, 0.0)
+        tangent: gpu.v3(0.0, 0.0, 1.0)
+        uv: gpu.v2(1.0, 1.0)
+        joints_packed: pack_joints4(1u32, 2u32, 3u32, 4u32)
+        weights_packed: pack_weights_half4(gpu.v4(1.0, 0.0, 0.0, 0.0))
+        pad: 0xDEADBEEFu32
+    }
+    let e = v.encode_le()
+    assert e[0] == 0x00u8 && e[2] == 0x80u8 && e[3] == 0x3Fu8
+    assert e[16] == 0x00u8 && e[18] == 0x80u8 && e[19] == 0x3Fu8
+    assert e[32] == 0x00u8 && e[34] == 0x80u8 && e[35] == 0x3Fu8
+    assert e[36] == 0x00u8 && e[38] == 0x80u8 && e[39] == 0x3Fu8
+    assert e[44] == 1u8 && e[45] == 2u8 && e[46] == 3u8 && e[47] == 4u8
+    // weights: u64 LE of 0x3C00
+    assert e[48] == 0x00u8 && e[49] == 0x3Cu8
+    for i in 50..56u64 { assert e[i] == 0u8 }
+    assert e[56] == 0xEFu8 && e[57] == 0xBEu8 && e[58] == 0xADu8 && e[59] == 0xDEu8
+}
+
+test "pack joints4 saturates" {
+    assert pack_joints4(0u32, 0u32, 0u32, 0u32) == 0u32
+    assert pack_joints4(1u32, 2u32, 3u32, 4u32) == 0x04030201u32
+    assert pack_joints4(300u32, 255u32, 0u32, 17u32) == 0x1100FFFFu32
+}
+
+test "half pack lane order and exact values" {
+    let p = pack_weights_half4(gpu.v4(1.0, 0.5, 0.25, 0.0))
+    assert p == 0x0000340038003C00u64
+    let back = unpack_weights_half4(p)
+    assert gpu.x(back) == 1.0 && gpu.y(back) == 0.5 && gpu.z(back) == 0.25 && gpu.w(back) == 0.0
+    let q = pack_weights_half4(gpu.v4(-2.0, 65504.0, -0.0, 0.0999755859375))
+    let bq = unpack_weights_half4(q)
+    assert gpu.x(bq) == -2.0
+    assert gpu.y(bq) == 65504.0
+    assert gpu.z(bq) == 0.0
+    assert t_near(gpu.w(bq), 0.0999755859375, 0.0)
+}
+
+test "half round trip nearest and extremes" {
+    let r1 = unpack_weights_half4(pack_weights_half4(gpu.v4s(0.1)))
+    assert t_near(gpu.x(r1), 0.0999755859375, 1.0e-7)
+    let r2 = unpack_weights_half4(pack_weights_half4(gpu.v4s(1.0e-5)))
+    assert t_near(gpu.x(r2), 1.0e-5, 1.0e-7)
+    // Below half the smallest binary16 subnormal: rounds to zero.
+    let r3 = unpack_weights_half4(pack_weights_half4(gpu.v4s(1.0e-8)))
+    assert gpu.x(r3) == 0.0
+    // Overflow to infinity, NaN stays NaN.
+    let r4 = unpack_weights_half4(pack_weights_half4(gpu.v4(70000.0, std.f32.NAN, -70000.0, 0.0)))
+    assert std.f32.is_infinite(gpu.x(r4))
+    assert std.f32.is_nan(gpu.y(r4))
+    assert std.f32.is_infinite(gpu.z(r4))
+    // Negative zero keeps its sign bit through the round trip.
+    let r5 = unpack_weights_half4(pack_weights_half4(gpu.v4s(-0.0)))
+    assert std.f32.to_bits(gpu.x(r5)) == 0x80000000u32
+}
+
+test "pack static and skinned strides" {
+    let b = box_mesh(gpu.v3s(1.0))
+    let pb = pack_static(b)
+    assert pb.stride == 48u32
+    assert pb.vertex_bytes.len() == b.verts.len() * 48u64
+    assert pb.index_bytes.len() == b.indices.len() * 4u64
+    assert pb.index_count == 36u32
+    assert !pb.skinned
+    assert t_v3_near(pb.aabb.min, gpu.v3s(-1.0), 0.0)
+    let sv = VertexSkinned {
+        pos: gpu.v3s(0.0)
+        normal: gpu.v3(0.0, 1.0, 0.0)
+        tangent: gpu.v3s(0.0)
+        uv: gpu.v2(0.0, 0.0)
+        joints_packed: pack_joints4(9u32, 0u32, 0u32, 0u32)
+        weights_packed: pack_weights_half4(gpu.v4(1.0, 0.0, 0.0, 0.0))
+        pad: 0u32
+    }
+    let sm = SkinnedMesh { name: "s", verts: [sv], indices: [0u32], aabb: scene3d.Aabb.empty(), joints: [] }
+    let ps = pack_skinned(sm)
+    assert ps.stride == 60u32
+    assert ps.vertex_bytes.len() == 60u64
+    assert ps.skinned
+    // Bone 9 saturates to 7 (first 8 bones) in the packed upload.
+    assert ps.vertex_bytes[44] == 7u8
+}
+
+// ── Builders ─────────────────────────────────────────────────────────────────
+
+test "box mesh counts bounds winding" {
+    let m = box_mesh(gpu.v3(1.0, 2.0, 3.0))
+    assert m.verts.len() == 24u64
+    assert m.indices.len() == 36u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, -2.0, -3.0), 0.0)
+    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert t_all_unit_normals(m)
+    assert t_near(t_signed_volume(m), 48.0, 1.0e-3)
+    // Flat facets: all four verts of face 0 share its normal.
+    assert t_v3_near(m.verts[0].normal, m.verts[3].normal, 0.0)
+}
+
+test "plane and grid mesh" {
+    let m = plane_mesh(2.0, 3.0, 2u32, 1u32)
+    assert m.verts.len() == 6u64
+    assert m.indices.len() == 12u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.5), 1.0e-6)
+    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 0.0, 1.5), 1.0e-6)
+    for t in 0..(m.indices.len() / 3u64) {
+        assert t_v3_near(t_tri_normal(m, t), gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+    }
+    let g = grid_mesh(2.0, 2.0, 1u32, 1u32)
+    assert g.verts.len() == 4u64 && g.indices.len() == 6u64
+}
+
+test "sphere mesh counts bounds normals volume" {
+    let m = sphere_mesh(2.0, 4u32, 8u32)
+    assert m.verts.len() == 45u64
+    assert m.indices.len() == 192u64
+    assert t_v3_near(m.aabb.min, gpu.v3s(-2.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, gpu.v3s(2.0), 1.0e-6)
+    assert t_all_unit_normals(m)
+    let vol = t_signed_volume(m)
+    assert vol > 15.0 && vol < 34.0
+}
+
+test "cylinder mesh with and without caps" {
+    let m = cylinder_mesh(1.0, 2.0, 8u32, true, true)
+    assert m.verts.len() == 36u64
+    assert m.indices.len() == 96u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, -1.0, -1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 1.0e-6)
+    assert t_all_unit_normals(m)
+    assert t_signed_volume(m) > 4.0
+    let open = cylinder_mesh(1.0, 2.0, 8u32, false, false)
+    assert open.verts.len() == 18u64 && open.indices.len() == 48u64
+}
+
+test "torus mesh counts bounds volume" {
+    let m = torus_mesh(2.0, 0.5, 8u32, 8u32)
+    assert m.verts.len() == 81u64
+    assert m.indices.len() == 384u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-2.5, -0.5, -2.5), 1.0e-6)
+    assert t_v3_near(m.aabb.max, gpu.v3(2.5, 0.5, 2.5), 1.0e-6)
+    assert t_all_unit_normals(m)
+    let vol = t_signed_volume(m)
+    assert vol > 5.0 && vol < 12.0
+}
+
+test "icosphere mesh counts across subdivisions" {
+    let m0 = icosphere_mesh(1.0, 0u32)
+    assert m0.verts.len() == 12u64 && m0.indices.len() == 60u64
+    assert t_aabb_finite(m0) && t_all_unit_normals(m0)
+    assert t_signed_volume(m0) > 2.0
+    let m1 = icosphere_mesh(1.0, 1u32)
+    assert m1.verts.len() == 42u64 && m1.indices.len() == 240u64
+    let m2 = icosphere_mesh(1.0, 2u32)
+    assert m2.verts.len() == 162u64 && m2.indices.len() == 960u64
+    assert m2.aabb.min.x >= -1.0001 && m2.aabb.max.x <= 1.0001
+    assert m2.aabb.min.x < -0.8
+    assert t_all_unit_normals(m2)
+}
+
+test "lathe mesh profile normals and counts" {
+    let prof: Vec<simd<f32, 2>> = [gpu.v2(0.0, 0.0), gpu.v2(1.0, 0.0), gpu.v2(1.0, 1.0), gpu.v2(0.0, 1.0)]
+    let m = lathe_mesh(prof, 8u32)
+    assert m.verts.len() == 36u64
+    assert m.indices.len() == 144u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 1.0e-6)
+    assert t_all_unit_normals(m)
+    // Bottom row faces down (profile turns outward), top row faces up.
+    assert t_near(m.verts[0].normal.y, -1.0, 1.0e-6)
+    assert t_near(m.verts[27].normal.y, 1.0, 1.0e-6)
+    assert t_signed_volume(m) > 1.0
+}
+
+test "heightfield mesh" {
+    let hs: Vec<f32> = [0.0, 1.0, 1.0, 0.0]
+    let m = heightfield_mesh(hs, 2u32, 2u32, 2.0)
+    assert m.verts.len() == 4u64 && m.indices.len() == 6u64
+    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.0), 0.0)
+    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 0.0)
+    assert t_all_unit_normals(m)
+    // Sloped corners tilt away from straight-up.
+    assert m.verts[1].normal.y < 0.999
+    assert t_v3_near(m.verts[0].normal, gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+}
+
+test "degenerate builders never trap" {
+    let b = box_mesh(gpu.v3s(0.0))
+    assert b.verts.len() == 24u64 && t_aabb_finite(b) && !b.aabb.is_empty()
+    let bn = box_mesh(gpu.v3(std.f32.NAN, 1.0, 1.0))
+    assert t_aabb_finite(bn)
+    let p = plane_mesh(0.0, 0.0, 0u32, 0u32)
+    assert p.verts.len() == 4u64 && t_aabb_finite(p)
+    let s = sphere_mesh(0.0, 0u32, 0u32)
+    assert s.verts.len() == 8u64 && t_aabb_finite(s)
+    let c = cylinder_mesh(0.0, 0.0, 0u32, false, false)
+    assert c.verts.len() == 8u64 && t_aabb_finite(c)
+    let t = torus_mesh(0.0, 0.0, 0u32, 0u32)
+    assert t.verts.len() == 16u64 && t_aabb_finite(t)
+    let ico = icosphere_mesh(0.0, 0u32)
+    assert ico.verts.len() == 12u64 && t_aabb_finite(ico)
+    let empty_prof: Vec<simd<f32, 2>> = []
+    let l0 = lathe_mesh(empty_prof, 0u32)
+    assert l0.verts.len() == 0u64 && l0.aabb.is_empty()
+    let one_prof: Vec<simd<f32, 2>> = [gpu.v2(1.0, 1.0)]
+    let l1 = lathe_mesh(one_prof, 0u32)
+    assert l1.verts.len() == 4u64 && l1.indices.len() == 0u64
+    let h0 = heightfield_mesh([], 0u32, 0u32, 0.0)
+    assert h0.verts.len() == 0u64 && h0.aabb.is_empty()
+    let h1hs: Vec<f32> = [3.0]
+    let h1 = heightfield_mesh(h1hs, 1u32, 1u32, 0.0)
+    assert h1.verts.len() == 1u64 && t_aabb_finite(h1)
+}
+
+// ── Geometry operations ──────────────────────────────────────────────────────
+
+test "smooth normals weld by position" {
+    // Bent quad sharing verts 0 and 2 at a 90-degree crease.
+    let vs: Vec<VertexStatic> = [
+        t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 0.0)),
+        t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(1.0, 0.0)),
+        t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+        t_static_v(gpu.v3(0.0, 1.0, 1.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+    ]
+    var_mesh_check(vs)
+}
+
+fn var_mesh_check(vs: Vec<VertexStatic>) {
+    let m = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let m2 = m
+    compute_smooth_normals(mut m2)
+    let d = std.f32.sqrt(0.5)
+    assert t_v3_near(m2.verts[0].normal, gpu.v3(d, 0.0, d), 1.0e-5)
+    assert t_v3_near(m2.verts[1].normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-5)
+    assert t_v3_near(m2.verts[3].normal, gpu.v3(1.0, 0.0, 0.0), 1.0e-5)
+}
+
+test "smooth normals on zeroed sphere are radial" {
+    let m = sphere_mesh(1.0, 6u32, 10u32)
+    t_zero_frames(mut m)
+    compute_smooth_normals(mut m)
+    for i in 0..m.verts.len() {
+        // Skip the duplicated UV seam column (j=0 and j=slices): exact-position
+        // welding cannot see across the seam, so those normals are one-sided.
+        // Remaining verts are radial within coarse-tessellation error (~16 deg
+        // worst-case at this 6x10 resolution, hence the 0.95 bound).
+        let col = i % 11u64
+        if col != 0u64 && col != 10u64 {
+            let p = m.verts[i].pos
+            if p.length() > 1.0e-6 {
+                assert m.verts[i].normal.dot(p.normalize()) > 0.95
+            }
+        }
+    }
+    assert t_all_unit_normals(m)
+}
+
+test "creased normals split and merge by angle" {
+    let vs: Vec<VertexStatic> = [
+        t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 0.0)),
+        t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(1.0, 0.0)),
+        t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+        t_static_v(gpu.v3(0.0, 1.0, 1.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+    ]
+    let base = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let sharp = base.clone()
+    compute_creased_normals(mut sharp, 30.0)
+    assert sharp.verts.len() == 6u64
+    assert sharp.indices.len() == 6u64
+    // The split copies carry their own face normals.
+    assert t_all_unit_normals(sharp)
+    let smooth = base
+    compute_creased_normals(mut smooth, 120.0)
+    assert smooth.verts.len() == 4u64
+    // Box at 30 degrees keeps flat facets; planes stay merged at 10 degrees.
+    let b = box_mesh(gpu.v3s(1.0))
+    compute_creased_normals(mut b, 30.0)
+    assert b.verts.len() == 24u64
+    let p = plane_mesh(2.0, 2.0, 2u32, 2u32)
+    let before = p.verts.len()
+    compute_creased_normals(mut p, 10.0)
+    assert p.verts.len() == before
+}
+
+test "tangents are unit orthogonal with handedness sign" {
+    let p = plane_mesh(2.0, 3.0, 2u32, 2u32)
+    for i in 0..p.verts.len() {
+        let v = p.verts[i]
+        assert t_unit(v.tangent)
+        assert t_near(v.normal.dot(v.tangent), 0.0, 1.0e-5)
+        assert v.pad == 1.0 || v.pad == -1.0
+    }
+    // Plane UVs run +X (u) and +Z (v): left-handed frame in RH Y-up, so w=-1
+    // and the tangent points along +X.
+    assert t_v3_near(p.verts[0].tangent, gpu.v3(1.0, 0.0, 0.0), 1.0e-5)
+    assert p.verts[0].pad == -1.0
+    let b = box_mesh(gpu.v3s(1.0))
+    for i in 0..b.verts.len() {
+        let v = b.verts[i]
+        assert t_unit(v.tangent)
+        assert t_near(v.normal.dot(v.tangent), 0.0, 1.0e-5)
+    }
+    // Degenerate UVs (all zero) still produce a valid orthogonal frame.
+    let m = StaticMesh {
+        name: "d"
+        verts: [
+            t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
+            t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
+            t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
+        ]
+        indices: [0u32, 1u32, 2u32]
+        aabb: scene3d.Aabb.empty()
+    }
+    compute_tangents(mut m)
+    for i in 0..3u64 {
+        assert t_unit(m.verts[i].tangent)
+        assert t_near(m.verts[i].normal.dot(m.verts[i].tangent), 0.0, 1.0e-5)
+    }
+}
+
+test "weld static merges exact duplicates only" {
+    let a = t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0))
+    let b = t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(1.0, 0.0))
+    let c = t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 1.0))
+    let m = StaticMesh { name: "w", verts: [a, b, c, a, b, c], indices: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32], aabb: scene3d.Aabb.empty() }
+    let w = weld_static(m)
+    assert w.verts.len() == 3u64
+    assert w.indices.len() == 6u64
+    assert w.indices[3] == 0u32 && w.indices[4] == 1u32 && w.indices[5] == 2u32
+    assert t_v3_near(w.aabb.max, gpu.v3(1.0, 1.0, 0.0), 0.0)
+    // Same position but different UV must not merge.
+    let c2 = t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.5, 1.0))
+    let m2 = StaticMesh { name: "w2", verts: [a, b, c, c2], indices: [0u32, 1u32, 2u32, 0u32, 1u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let w2 = weld_static(m2)
+    assert w2.verts.len() == 4u64
+}
+
+test "mesh enum accessors" {
+    let s = box_mesh(gpu.v3s(1.0))
+    let ms: Mesh = .Static(s)
+    assert !ms.is_skinned()
+    assert ms.index_count() == 36u32
+    assert t_v3_near(ms.aabb().max, gpu.v3s(1.0), 0.0)
+    let sk = SkinnedMesh { name: "k", verts: [], indices: [0u32, 1u32, 2u32], aabb: scene3d.Aabb.empty(), joints: [] }
+    let mk: Mesh = .Skinned(sk)
+    assert mk.is_skinned()
+    assert mk.index_count() == 3u32
+    let mat = PbrMaterial.default()
+    assert gpu.x(mat.base_color) == 1.0 && mat.metallic == 0.0 && mat.roughness == 1.0
+    assert mat.base_color_tex == -1 && mat.alpha_cutoff == 0.0 && !mat.double_sided
+}
+
+// ── GLB loader ───────────────────────────────────────────────────────────────
+
+test "glb static triangle container round trip" {
+    let bin: Vec<u8> = []
+    let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9u64 { t_f32(mut bin, verts[i]) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"name\":\"tri\",\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let glb = t_make_glb(json, bin)
+    let (meshes, mats, images, diags) = load_glb(glb.view_of())
+    assert diags.len() == 0u64
+    assert meshes.len() == 1u64 && mats.len() == 0u64 && images.len() == 0u64
+    assert !meshes[0].is_skinned()
+    assert meshes[0].index_count() == 3u32
+    assert t_v3_near(meshes[0].aabb().max, gpu.v3(1.0, 1.0, 0.0), 0.0)
+    let ms = match meshes[0] {
+        .Static(s) => s,
+        .Skinned(_) => s_dummy(),
+    }
+    assert ms.name == "tri"
+    assert ms.verts.len() == 3u64
+    // Missing NORMAL: computed smooth (+Z for this CCW triangle).
+    assert t_v3_near(ms.verts[0].normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+    // Missing TANGENT: Lengyel frame, orthogonal to the normal.
+    assert t_near(ms.verts[0].normal.dot(ms.verts[0].tangent), 0.0, 1.0e-5)
+    assert t_v3_near(ms.verts[1].pos, gpu.v3(1.0, 0.0, 0.0), 0.0)
+}
+
+fn s_dummy() -> StaticMesh {
+    StaticMesh { name: "dummy", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+}
+
+test "glb material image indices and provided attributes" {
+    let bin: Vec<u8> = []
+    let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9u64 { t_f32(mut bin, pos[i]) }
+    let nor: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    for i in 0..9u64 { t_f32(mut bin, nor[i]) }
+    let uv: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    for i in 0..6u64 { t_f32(mut bin, uv[i]) }
+    for v in [0u32, 1u32, 2u32] {
+        bin.push((v & 0xFFu32).to_u8())
+        bin.push(((v >> 8u32) & 0xFFu32).to_u8())
+    }
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0..8u64 { bin.push(png[i]) }
+    let json = "{\"buffers\":[{\"byteLength\":110}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":102,\"byteLength\":8}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0.5,0.25,1],\"metallicFactor\":0.25,\"roughnessFactor\":0.75,\"baseColorTexture\":{\"index\":0}},\"emissiveFactor\":[0,0.1,0],\"normalTexture\":{\"index\":0},\"alphaCutoff\":0.5,\"doubleSided\":true}],\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":4}],\"meshes\":[{\"name\":\"tri\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}]}"
+    let (meshes, mats, images, diags) = load_glb_json_bin(json, bin.view_of())
+    assert diags.len() == 0u64
+    assert meshes.len() == 1u64 && mats.len() == 1u64 && images.len() == 1u64
+    let mat = mats[0]
+    assert t_near(gpu.x(mat.base_color), 1.0, 0.0)
+    assert t_near(gpu.y(mat.base_color), 0.5, 1.0e-7)
+    assert t_near(gpu.z(mat.base_color), 0.25, 1.0e-7)
+    assert t_near(mat.metallic, 0.25, 1.0e-7)
+    assert t_near(mat.roughness, 0.75, 1.0e-7)
+    assert mat.base_color_tex == 0 && mat.normal_tex == 0 && mat.metallic_roughness_tex == -1
+    assert t_near(gpu.y(mat.emissive), 0.1, 1.0e-7)
+    assert t_near(mat.alpha_cutoff, 0.5, 1.0e-7)
+    assert mat.double_sided
+    assert images[0].mime == "image/png"
+    assert images[0].data.len() == 8u64 && images[0].data[0] == 0x89u8
+    let ms = match meshes[0] {
+        .Static(s) => s,
+        .Skinned(_) => s_dummy(),
+    }
+    assert ms.indices.len() == 3u64 && ms.indices[2] == 2u32
+    assert t_v3_near(ms.verts[2].pos, gpu.v3(0.0, 1.0, 0.0), 0.0)
+    assert t_near(std.simd.f32x2.lane(ms.verts[1].uv, 0u64), 1.0, 0.0)
+    assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 1u64), 1.0, 0.0)
+}
+
+test "glb interleaved stride and normalized uv" {
+    // Interleaved pos(3f) + normal(3f) records, stride 24.
+    let bin: Vec<u8> = []
+    let rec: [f32; 18] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        2.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        0.0, 3.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+    for i in 0..18u64 { t_f32(mut bin, rec[i]) }
+    let uvb: [u8; 6] = [255u8, 0u8, 0u8, 255u8, 128u8, 64u8]
+    for i in 0..6u64 { bin.push(uvb[i]) }
+    let json = "{\"buffers\":[{\"byteLength\":78}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"byteStride\":24},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC2\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}]}"
+    let (meshes, _m2, _i2, diags) = load_glb_json_bin(json, bin.view_of())
+    assert diags.len() == 0u64
+    assert meshes.len() == 1u64
+    let ms = match meshes[0] {
+        .Static(s) => s,
+        .Skinned(_) => s_dummy(),
+    }
+    assert t_v3_near(ms.verts[1].pos, gpu.v3(2.0, 0.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[2].pos, gpu.v3(0.0, 3.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[0].normal, gpu.v3(0.0, 0.0, 1.0), 0.0)
+    assert t_near(std.simd.f32x2.lane(ms.verts[0].uv, 0u64), 1.0, 0.0)
+    assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 0u64), 128.0 / 255.0, 1.0e-6)
+    assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 1u64), 64.0 / 255.0, 1.0e-6)
+}
+
+test "glb skinned mesh with joints weights and inverse binds" {
+    let bin: Vec<u8> = []
+    let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9u64 { t_f32(mut bin, pos[i]) }
+    let joints: [u8; 12] = [0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+    for i in 0..12u64 { bin.push(joints[i]) }
+    let wts: [f32; 12] = [0.75, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0]
+    for i in 0..12u64 { t_f32(mut bin, wts[i]) }
+    for v in [0u32, 1u32, 2u32] {
+        bin.push((v & 0xFFu32).to_u8())
+        bin.push(((v >> 8u32) & 0xFFu32).to_u8())
+    }
+    let ibm_id: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    for i in 0..16u64 { t_f32(mut bin, ibm_id[i]) }
+    let ibm_tr: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0]
+    for i in 0..16u64 { t_f32(mut bin, ibm_tr[i]) }
+    let json = "{\"buffers\":[{\"byteLength\":230}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":102,\"byteLength\":128}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}],\"nodes\":[{\"name\":\"root\"},{\"name\":\"child\",\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":4}],\"meshes\":[{\"name\":\"sk\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2},\"indices\":3}]}]}"
+    let glb = t_make_glb(json, bin)
+    let (meshes, _m3, _i3, diags) = load_glb(glb.view_of())
+    assert diags.len() == 0u64
+    assert meshes.len() == 1u64
+    assert meshes[0].is_skinned()
+    let sk = match meshes[0] {
+        .Skinned(s) => s,
+        .Static(_) => sk_dummy(),
+    }
+    assert sk.name == "sk"
+    assert sk.verts.len() == 3u64
+    assert sk.joints.len() == 2u64
+    assert sk.joints[0].name == "root" && sk.joints[0].bone_index == 0u32
+    assert sk.joints[1].name == "child" && sk.joints[1].bone_index == 1u32
+    let moved = sk.joints[1].inverse_bind.mul_vec3(gpu.v3s(0.0))
+    assert t_v3_near(moved, gpu.v3(10.0, 20.0, 30.0), 1.0e-6)
+    let v0 = sk.verts[0]
+    assert v0.joints_packed == pack_joints4(0u32, 1u32, 0u32, 0u32)
+    let w0 = unpack_weights_half4(v0.weights_packed)
+    assert t_near(gpu.x(w0), 0.75, 1.0e-3)
+    assert t_near(gpu.y(w0), 0.25, 1.0e-3)
+    // Missing NORMAL was computed smooth on the skinned path too.
+    assert t_v3_near(v0.normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+}
+
+fn sk_dummy() -> SkinnedMesh {
+    SkinnedMesh { name: "dummy", verts: [], indices: [], aabb: scene3d.Aabb.empty(), joints: [] }
+}
+
+test "glb malformed containers and json never trap" {
+    // Empty input.
+    let empty_bin: Vec<u8> = []
+    let (m0, _a0, _b0, d0) = load_glb(empty_bin.view_of())
+    assert m0.len() == 0u64 && t_has_error(d0)
+    // Bad magic.
+    let bad: Vec<u8> = []
+    for i in 0..20u64 { bad.push(0x41u8) }
+    let (m1, _a1, _b1, d1) = load_glb(bad.view_of())
+    assert m1.len() == 0u64 && t_has_error(d1)
+    // Truncated valid container (header length exceeds input).
+    let bin1: Vec<u8> = []
+    let glb = t_make_glb("{\"meshes\":[]}", bin1)
+    let trunc: Vec<u8> = []
+    for i in 0..(glb.len() - 1u64) { trunc.push(glb[i]) }
+    let (m2, _a2, _b2, d2) = load_glb(trunc.view_of())
+    assert m2.len() == 0u64 && t_has_error(d2)
+    // Wrong container version.
+    let ver: Vec<u8> = []
+    t_u32(mut ver, 0x46546C67u32)
+    t_u32(mut ver, 1u32)
+    t_u32(mut ver, 12u32)
+    let (m3, _a3, _b3, d3) = load_glb(ver.view_of())
+    assert m3.len() == 0u64 && t_has_error(d3)
+    // Invalid JSON text through the json+bin entry.
+    let (m4, _a4, _b4, d4) = load_glb_json_bin("{not json", empty_bin.view_of())
+    assert m4.len() == 0u64 && t_has_error(d4)
+}
+
+test "glb out of bounds accessor diagnoses and skips" {
+    let bin: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let json = "{\"buffers\":[{\"byteLength\":4}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let (meshes, _ma, _ia, diags) = load_glb_json_bin(json, bin.view_of())
+    assert meshes.len() == 0u64
+    assert t_has_error(diags)
+}
+
+test "glb external image uri diagnoses" {
+    let bin: Vec<u8> = []
+    let json = "{\"images\":[{\"uri\":\"https://example.invalid/x.png\"}]}"
+    let (_mm, _ma2, images, diags) = load_glb_json_bin(json, bin.view_of())
+    assert images.len() == 1u64
+    assert images[0].data.len() == 0u64
+    assert t_has_error(diags)
+    assert t_has_warning(diags) == false
+}

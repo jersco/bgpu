@@ -1,0 +1,129 @@
+/// The Door uniform and its placement / cover helpers.
+///
+/// Mirrors `vein/pkg/ui/ext/door.wgsl` exactly: the `Door` struct is 28 `f32` values = 112 bytes
+/// (uniform binding 0, std140-compatible), and `door_place`, `door_on_screen` and `door_cover`
+/// are line-for-line CPU equivalents of the WGSL functions so `.blood` shaders can be tested
+/// under `blood test`.
+namespace gpu
+
+/// Bytes in a `Door` uniform block (28 × 4).
+pub const DOOR_BYTES: u64 = 112u64
+
+/// `struct Door` of `door.wgsl:11-23`, field for field and byte for byte.
+@repr(C) @derive(Copy)
+pub struct Door {
+    /// The screen, in points (`x`, `y`).
+    pub view: simd<f32, 2>
+    /// Pixels in a point.
+    pub scale: f32
+    /// Seconds, within the hour; 0 where motion is reduced or power saved.
+    pub time: f32
+    /// Where the world's 0, 0 is on screen.
+    pub origin: simd<f32, 2>
+    /// Points of the screen to one of the world.
+    pub zoom: f32
+    pub opacity: f32
+    /// `x, y, w, h` in points.
+    pub box_rect: simd<f32, 4>
+    /// What cuts it: `x, y, w, h`; a width under 0 cuts nothing.
+    pub clip: simd<f32, 4>
+    /// Of the clip: top left, top right, bottom right, bottom left.
+    pub radii: simd<f32, 4>
+    /// `cos, sin, x, y`.
+    pub turn: simd<f32, 4>
+    /// How ground is turned and tilted: two rows of what makes a way on it one on screen.
+    pub orbit: simd<f32, 4>
+}
+
+/// A neutral door for CPU shader tests: a 1280 × 720 point screen, world origin at its centre,
+/// one world unit to one point, fully opaque, unturned and untilted, with an unrounded clip
+/// covering the whole screen.
+pub fn Door.test_default() -> Door {
+    Door {
+        view: v2(1280.0, 720.0)
+        scale: 2.0
+        time: 0.0
+        origin: v2(640.0, 360.0)
+        zoom: 1.0
+        opacity: 1.0
+        box_rect: v4(0.0, 0.0, 1280.0, 720.0)
+        clip: v4(0.0, 0.0, 1280.0, 720.0)
+        radii: v4(0.0, 0.0, 0.0, 0.0)
+        turn: v4(1.0, 0.0, 0.0, 0.0)
+        orbit: v4(1.0, 0.0, 0.0, 1.0)
+    }
+}
+
+fn lane2(v: simd<f32, 2>, i: u64) -> f32 {
+    std.simd.f32x2.lane(v, i)
+}
+
+fn lane4(v: simd<f32, 4>, i: u64) -> f32 {
+    std.simd.f32x4.lane(v, i)
+}
+
+/// Where the point `p` of the screen goes, for `@gpu.builtin(position)` (`door.wgsl:33-36`).
+/// `z` is `0` (nearest); a door with depth overrides it in `[0, 1]`.
+pub fn door_place(door: Door, p: simd<f32, 2>) -> simd<f32, 4> {
+    let px = lane2(p, 0u64)
+    let py = lane2(p, 1u64)
+    let tx = lane4(door.turn, 0u64)
+    let ty = lane4(door.turn, 1u64)
+    let turn_xy = v2(
+        tx * px - ty * py + lane4(door.turn, 2u64),
+        ty * px + tx * py + lane4(door.turn, 3u64)
+    )
+    let min_view = max2(door.view, v2s(1.0))
+    let ndc = std.simd.f32x2.sub(
+        std.simd.f32x2.mul(std.simd.f32x2.div(turn_xy, min_view), v2s(2.0)),
+        v2s(1.0)
+    )
+    let flipped = std.simd.f32x2.mul(ndc, v2(1.0, -1.0))
+    v4(lane2(flipped, 0u64), lane2(flipped, 1u64), 0.0, 1.0)
+}
+
+/// The place on screen of the point `p` of the world (`door.wgsl:41-44`): `x` and `y` on the
+/// ground, `z` up from it.
+pub fn door_on_screen(door: Door, p: Vec3) -> simd<f32, 2> {
+    let orbit_xy = v2(lane4(door.orbit, 0u64), lane4(door.orbit, 1u64))
+    let orbit_zw = v2(lane4(door.orbit, 2u64), lane4(door.orbit, 3u64))
+    let ground = p.to2()
+    let up = std.f32.sqrt(std.f32.max(1.0 - dot2(orbit_zw, orbit_zw), 0.0))
+    let offset = v2(
+        dot2(orbit_xy, ground),
+        dot2(orbit_zw, ground) - up * p.z
+    )
+    std.simd.f32x2.add(door.origin, std.simd.f32x2.mul(offset, v2s(door.zoom)))
+}
+
+/// How much of the pixel at `p` shows (`door.wgsl:47-60`): the rounded corners of what cuts the
+/// door, and its opacity. A negative clip width (`clip.z < 0`) disables the clip entirely.
+pub fn door_cover(door: Door, p: simd<f32, 2>) -> f32 {
+    let c = door.clip
+    let cw = lane4(c, 2u64)
+    if cw < 0.0 { return door.opacity }
+    let hx = cw * 0.5
+    let hy = lane4(c, 3u64) * 0.5
+    let atx = lane2(p, 0u64) - lane4(c, 0u64) - hx
+    let aty = lane2(p, 1u64) - lane4(c, 1u64) - hy
+    let r0 = lane4(door.radii, 0u64)
+    let r1 = lane4(door.radii, 1u64)
+    let r2 = lane4(door.radii, 2u64)
+    let r3 = lane4(door.radii, 3u64)
+    // radii.xw (top left, bottom left), or radii.yz (top right, bottom right) on the right half.
+    let pair_x = r0
+    let pair_y = r3
+    if atx > 0.0 {
+        pair_x = r1
+        pair_y = r2
+    }
+    let r = pair_x
+    if aty > 0.0 { r = pair_y }
+    r = std.f32.min(std.f32.max(r, 0.0), std.f32.min(hx, hy))
+    let qx = std.f32.abs(atx) - (hx - r)
+    let qy = std.f32.abs(aty) - (hy - r)
+    let outside = v2(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0))
+    let d = len2(outside) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+    let k = 0.5 - d * std.f32.max(door.scale, 1.0)
+    door.opacity * std.f32.min(std.f32.max(k, 0.0), 1.0)
+}

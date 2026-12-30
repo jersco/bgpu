@@ -1,0 +1,18 @@
+/// Public entry point of the Blood shader frontend (`namespace shader_front`).
+/// Lexes and parses pure-Blood shader sources, then lowers them into a `shader_ir.Module`.
+namespace shader_front
+
+pub fn parse_and_lower(files: Vec<SourceFile>) -> (shader_ir.Module, Vec<shader_ir.Diagnostic>) {
+    let sm = SourceMap.new(files.clone())
+    let lexed = lex(sm)
+    let parsed = parse(sm, lexed.tokens.clone(), lexed.diags.clone())
+    let res = lower(parsed.ast.clone(), parsed.diags.clone())
+    let m = res.0
+    // `Module.sources[i]` names the file that `Span.file == i` refers to. Fill it
+    // unconditionally (even when a file produced lex/parse/lower diagnostics) so the
+    // index always lines up with the input order.
+    for i in 0..files.len() {
+        m.sources.push(files[i].name.clone())
+    }
+    (m, res.1)
+}

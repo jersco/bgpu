@@ -1,0 +1,128 @@
+namespace render_graph
+
+/// Bytes per pixel for `f`. `Depth24` occupies a full 32-bit slot
+/// (24 depth bits + padding), matching `Depth32F`.
+pub fn format_bytes_per_pixel(f: Format) -> u32 {
+    match f {
+        .Rgba8 => 4u32,
+        .Rgba16F => 8u32,
+        .Rg16F => 4u32,
+        .R32F => 4u32,
+        .Depth32F => 4u32,
+        .Depth24 => 4u32,
+    }
+}
+
+/// Total bytes of target `t`: `wide * high * bytes_per_pixel * samples`.
+pub fn target_size_bytes(t: TargetDesc) -> u32 {
+    format_bytes_per_pixel(t.format) * t.wide * t.high * t.samples
+}
+
+/// Allocates every target used by the passes in `order` into physical
+/// slots. A target's lifetime is `[first_pos, last_pos]`, the first and
+/// last positions in `order` at which any pass reads or writes it. Greedy
+/// slot reuse: a later target reuses an earlier target's slot only when
+/// their lifetimes are strictly disjoint (`last_a < first_b`) and their
+/// kind, format, and size in bytes all match. `external` and `Depth`
+/// targets never share a slot with anything else. Targets no live pass
+/// touches get no allocation. Results are sorted by target index and every
+/// `offset_bytes` is `0` (whole-slot reuse).
+pub fn allocate_targets(g: RenderGraph, order: Vec<u32>) -> Vec<Allocation> {
+    let nt = g.targets.len()
+    let firsts = Vec.filled<u32>(nt, 0u32)
+    let lasts = Vec.filled<u32>(nt, 0u32)
+    let used = Vec.filled<bool>(nt, false)
+    for pos in 0..order.len() {
+        let pi = order[pos]
+        if pi.to_u64() >= g.passes.len() { continue }
+        let p = g.passes[pi]
+        for ru in p.reads {
+            let t = ru.target
+            if t.to_u64() >= nt { continue }
+            if !used[t] {
+                used[t] = true
+                firsts[t] = pos.to_u32()
+                lasts[t] = pos.to_u32()
+            } else if pos.to_u32() > lasts[t] {
+                lasts[t] = pos.to_u32()
+            }
+        }
+        for wu in p.writes {
+            let t = wu.target
+            if t.to_u64() >= nt { continue }
+            if !used[t] {
+                used[t] = true
+                firsts[t] = pos.to_u32()
+                lasts[t] = pos.to_u32()
+            } else if pos.to_u32() > lasts[t] {
+                lasts[t] = pos.to_u32()
+            }
+        }
+    }
+
+    // Visit used targets by (first_pos, target index) so slot assignment is
+    // deterministic regardless of declaration order.
+    let seq = Vec.new<u32>()
+    for t in 0..nt {
+        if used[t] { seq.push(t.to_u32()) }
+    }
+    for i in 0..seq.len() {
+        for j in (i + 1u64)..seq.len() {
+            let a = seq[i]
+            let b = seq[j]
+            if firsts[b] < firsts[a] || (firsts[b] == firsts[a] && b < a) {
+                seq[i] = b
+                seq[j] = a
+            }
+        }
+    }
+
+    let slot_kinds: Vec<TargetKind> = []
+    let slot_formats: Vec<Format> = []
+    let slot_sizes: Vec<u32> = []
+    let slot_last: Vec<u32> = []
+    let slot_exclusive: Vec<bool> = []
+    let assigned = Vec.filled<u32>(nt, 0u32)
+
+    for si in 0..seq.len() {
+        let t = seq[si]
+        let desc = g.targets[t]
+        let size = target_size_bytes(desc)
+        let exclusive: bool = desc.external || desc.kind == .Depth
+        let chosen: u32 = 0u32
+        let found: bool = false
+        if !exclusive {
+            for k in 0..slot_kinds.len() {
+                if slot_exclusive[k] { continue }
+                if slot_kinds[k] == desc.kind && slot_formats[k] == desc.format && slot_sizes[k] == size && slot_last[k] < firsts[t] {
+                    chosen = k.to_u32()
+                    found = true
+                }
+            }
+        }
+        if found {
+            assigned[t] = chosen
+            slot_last[chosen] = lasts[t]
+        } else {
+            assigned[t] = slot_kinds.len().to_u32()
+            slot_kinds.push(desc.kind)
+            slot_formats.push(desc.format)
+            slot_sizes.push(size)
+            slot_last.push(lasts[t])
+            slot_exclusive.push(exclusive)
+        }
+    }
+
+    let out = Vec.new<Allocation>()
+    for t in 0..nt {
+        if used[t] {
+            out.push(Allocation {
+                target: t.to_u32(),
+                slot: assigned[t],
+                offset_bytes: 0u32,
+                size_bytes: target_size_bytes(g.targets[t]),
+            })
+        }
+    }
+    out
+}

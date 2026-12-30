@@ -1,0 +1,114 @@
+namespace anim
+
+/// 1D blend space over an arbitrary `Blend + Copy` pose payload: sorted
+/// ascending `points` (e.g. speed values) with one pose per point.
+/// `BlendSpace1D.new` requires `points.len() == poses.len()` (precondition);
+/// sampling additionally tolerates a length mismatch by using the shorter
+/// side. Sampling clamps to the end poses outside the point range.
+pub struct BlendSpace1D<P: Blend + Copy> {
+    pub points: Vec<f32>,
+    pub poses: Vec<P>,
+}
+
+/// Builds a 1D blend space from equal-length point / pose arrays.
+pub fn BlendSpace1D.new<P: Blend + Copy>(points: Vec<f32>, poses: Vec<P>) -> BlendSpace1D<P> {
+    BlendSpace1D { points: points.clone(), poses: poses.clone() }
+}
+
+/// Samples the blend space at `x`: finds the bracketing points and blends
+/// their poses (clamped to the ends outside the range).
+pub fn BlendSpace1D.sample1d<P: Blend + Copy>(bs: BlendSpace1D<P>, x: f32) -> P {
+    let np = bs.points.len()
+    let nq = bs.poses.len()
+    let n = if np < nq { np } else { nq }
+    if n <= 1u64 { return bs.poses[0] }
+    if x <= bs.points[0] { return bs.poses[0] }
+    if x >= bs.points[n - 1u64] { return bs.poses[n - 1u64] }
+    for j in 1..n {
+        if x < bs.points[j] {
+            let x0 = bs.points[j - 1u64]
+            let x1 = bs.points[j]
+            let denom = x1 - x0
+            let frac = if denom > 0.0 { (x - x0) / denom } else { 0.0 }
+            return Blend.blend<P>(bs.poses[j - 1u64], bs.poses[j], frac)
+        }
+    }
+    bs.poses[n - 1u64]
+}
+
+/// 2D blend space over an arbitrary `Blend + Copy` pose payload: sorted
+/// ascending `xs` and `ys` axes with a row-major (`y` major) pose grid,
+/// `grid[iy * xs.len() + ix]`. `BlendSpace2D.new` requires
+/// `grid.len() == xs.len() * ys.len()` (precondition). Sampling is bilinear
+/// and clamps to the grid edges outside the axis ranges.
+pub struct BlendSpace2D<P: Blend + Copy> {
+    pub xs: Vec<f32>,
+    pub ys: Vec<f32>,
+    pub grid: Vec<P>,
+}
+
+/// Builds a 2D blend space from the axis arrays and row-major pose grid.
+pub fn BlendSpace2D.new<P: Blend + Copy>(xs: Vec<f32>, ys: Vec<f32>, grid: Vec<P>) -> BlendSpace2D<P> {
+    BlendSpace2D { xs: xs.clone(), ys: ys.clone(), grid: grid.clone() }
+}
+
+/// Bilinearly samples the blend space at `(x, y)`, clamped to the grid.
+pub fn BlendSpace2D.sample2d<P: Blend + Copy>(bs: BlendSpace2D<P>, x: f32, y: f32) -> P {
+    let nx = bs.xs.len()
+    let ny = bs.ys.len()
+    // X segment (ix, tx), clamped to the axis ends.
+    let ix: u64 = 0u64
+    let tx: f32 = 0.0
+    if nx > 1u64 {
+        if x <= bs.xs[0] {
+            ix = 0u64
+            tx = 0.0
+        } else if x >= bs.xs[nx - 1u64] {
+            ix = nx - 2u64
+            tx = 1.0
+        } else {
+            for j in 1..nx {
+                if x < bs.xs[j] {
+                    let x0 = bs.xs[j - 1u64]
+                    let x1 = bs.xs[j]
+                    let denom = x1 - x0
+                    ix = j - 1u64
+                    tx = if denom > 0.0 { (x - x0) / denom } else { 0.0 }
+                    break
+                }
+            }
+        }
+    }
+    // Y segment (iy, ty), clamped to the axis ends.
+    let iy: u64 = 0u64
+    let ty: f32 = 0.0
+    if ny > 1u64 {
+        if y <= bs.ys[0] {
+            iy = 0u64
+            ty = 0.0
+        } else if y >= bs.ys[ny - 1u64] {
+            iy = ny - 2u64
+            ty = 1.0
+        } else {
+            for j in 1..ny {
+                if y < bs.ys[j] {
+                    let y0 = bs.ys[j - 1u64]
+                    let y1 = bs.ys[j]
+                    let denom = y1 - y0
+                    iy = j - 1u64
+                    ty = if denom > 0.0 { (y - y0) / denom } else { 0.0 }
+                    break
+                }
+            }
+        }
+    }
+    let ix1 = if nx > 1u64 { ix + 1u64 } else { ix }
+    let iy1 = if ny > 1u64 { iy + 1u64 } else { iy }
+    let i00 = iy * nx + ix
+    let i10 = iy * nx + ix1
+    let i01 = iy1 * nx + ix
+    let i11 = iy1 * nx + ix1
+    let bottom = Blend.blend<P>(bs.grid[i00], bs.grid[i10], tx)
+    let top = Blend.blend<P>(bs.grid[i01], bs.grid[i11], tx)
+    Blend.blend<P>(bottom, top, ty)
+}

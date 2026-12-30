@@ -1,0 +1,1595 @@
+namespace anim
+
+// ---------------------------------------------------------------------------
+// Test fixtures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum Act { Idle, Run, Attack, Hit, Windup, Strike }
+
+@derive(Copy, Eq)
+enum CueEv { A, B, C }
+
+fn act_fx(a: Act) -> SurfaceFx {
+    match a {
+        Act.Idle => SurfaceFx.clean(),
+        Act.Run => SurfaceFx.wet(),
+        Act.Attack => SurfaceFx.bloodied(),
+        Act.Hit => SurfaceFx.flash(),
+        Act.Windup => SurfaceFx.cursed(),
+        Act.Strike => SurfaceFx.scorched(),
+    }
+}
+
+/// State pose as a function of normalized clip phase `t`: the preset plus a
+/// small continuous time ramp, so blending and interruption tests exercise
+/// moving poses rather than constants.
+fn act_pose(a: Act, time_s: f32) -> SurfaceFx {
+    let base = act_fx(a)
+    let k = std.simd.f32x4.splat(clamp01(time_s) * 0.05)
+    SurfaceFx { tint: base.tint, fx: base.fx + k, rim: base.rim }
+}
+
+fn act_dur(a: Act) -> f32 {
+    match a {
+        Act.Idle => 1.0,
+        Act.Run => 0.5,
+        Act.Attack => 2.0,
+        Act.Hit => 0.8,
+        Act.Windup => 1.0,
+        Act.Strike => 0.6,
+    }
+}
+
+fn act_loops(a: Act) -> bool {
+    match a {
+        Act.Idle => true,
+        Act.Run => true,
+        _ => false,
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn v4_near(a: simd<f32, 4>, b: simd<f32, 4>, eps: f32) -> bool {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    for i in 0..4u64 {
+        if std.f32.abs(x[i] - y[i]) > eps { return false }
+    }
+    true
+}
+
+fn max_fx_diff(a: SurfaceFx, b: SurfaceFx) -> f32 {
+    let x = a.to_f32_array()
+    let y = b.to_f32_array()
+    let m: f32 = 0.0
+    for i in 0..12u64 {
+        let d = std.f32.abs(x[i] - y[i])
+        if d > m { m = d }
+    }
+    m
+}
+
+fn fx_bits_eq(a: SurfaceFx, b: SurfaceFx) -> bool {
+    let x = a.to_f32_array()
+    let y = b.to_f32_array()
+    for i in 0..12u64 {
+        if std.f32.to_bits(x[i]) != std.f32.to_bits(y[i]) { return false }
+    }
+    true
+}
+
+fn bone_bits_eq(a: BonePose, b: BonePose) -> bool {
+    for i in 0..8u64 {
+        let xa = std.simd.f32x4.to_array(a.rot[i])
+        let xb = std.simd.f32x4.to_array(b.rot[i])
+        for j in 0..4u64 {
+            if std.f32.to_bits(xa[j]) != std.f32.to_bits(xb[j]) { return false }
+        }
+    }
+    let ra = std.simd.f32x4.to_array(a.root)
+    let rb = std.simd.f32x4.to_array(b.root)
+    for j in 0..4u64 {
+        if std.f32.to_bits(ra[j]) != std.f32.to_bits(rb[j]) { return false }
+    }
+    true
+}
+
+fn count_ev(fired: [Option<CueEv>; 8], n: u64, ev: CueEv) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..n {
+        match fired[i] {
+            .Some(e) => {
+                if e == ev { c += 1u64 }
+            }
+            .None => {}
+        }
+    }
+    c
+}
+
+fn is_ev(fired: [Option<CueEv>; 8], i: u64, ev: CueEv) -> bool {
+    match fired[i] {
+        .Some(e) => e == ev,
+        .None => false,
+    }
+}
+
+/// Maps a sampled `SurfaceFx` into a `BonePose` for determinism checks.
+fn pose_from_fx(fx: SurfaceFx) -> BonePose {
+    let p = BonePose.identity()
+    p.rot[0] = fx.tint
+    p.rot[4] = fx.fx
+    p.root = fx.rim
+    p
+}
+
+/// Fixed inputs for the zero-alloc hot path and determinism tests.
+fn test_upper_bone() -> BonePose {
+    let p = BonePose.identity()
+    p.rot[5] = v4(0.0, 0.70710678, 0.0, 0.70710678)
+    p.root = v4(9.0, 8.0, 7.0, 1.0)
+    p
+}
+
+fn test_add_bone() -> BonePose {
+    // A delta pose: neutral identity everywhere except bone 2 (30° about z:
+    // sin(15°), cos(15°)) and a small root offset.
+    let p = BonePose.zero()
+    p.rot[2] = v4(0.0, 0.0, 0.25881905, 0.96592583)
+    p.root = v4(0.0, 0.5, 0.0, 0.0)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Ease
+// ---------------------------------------------------------------------------
+
+test "ease boundaries and clamping" {
+    let curves: [Ease; 9] = [
+        Ease.Linear,
+        Ease.Smooth,
+        Ease.Smoother,
+        Ease.EaseIn,
+        Ease.EaseOut,
+        Ease.EaseInOut,
+        Ease.StepEnd,
+        Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+        Ease.Spring { damping: 12.0, stiffness: 140.0 },
+    ]
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    for c in curves {
+        assert c.eval(0.0) == 0.0
+        assert c.eval(1.0) == 1.0
+        assert c.eval(-0.5) == 0.0
+        assert c.eval(-1.0e9) == 0.0
+        assert c.eval(1.5) == 1.0
+        assert c.eval(1.0e9) == 1.0
+        assert c.eval(nan) == 0.0
+    }
+    assert Ease.Linear.eval(0.25) == 0.25
+    assert Ease.Smooth.eval(0.5) == 0.5
+    assert Ease.Smoother.eval(0.5) == 0.5
+    assert Ease.StepEnd.eval(0.999) == 0.0
+    assert Ease.StepEnd.eval(0.9999999) == 0.0
+    assert near(Ease.Smooth.eval(0.25), 0.15625, 1.0e-7)
+    assert near(Ease.Smoother.eval(0.25), 0.103515625, 1.0e-7)
+    // `Ease` is `Eq` (structural): variants compare equal by payload.
+    assert Ease.Smooth != Ease.Linear
+    assert Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 } == Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+    assert Ease.Spring { damping: 12.0, stiffness: 140.0 } != Ease.Spring { damping: 12.0, stiffness: 141.0 }
+}
+
+test "ease curves are monotone" {
+    let curves: [Ease; 8] = [
+        Ease.Linear,
+        Ease.Smooth,
+        Ease.Smoother,
+        Ease.EaseIn,
+        Ease.EaseOut,
+        Ease.EaseInOut,
+        Ease.Cubic { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 },
+        Ease.Cubic { x1: 0.0, y1: 0.6, x2: 0.2, y2: 1.0 },
+    ]
+    for c in curves {
+        let prev = c.eval(0.0)
+        for i in 1..=200u64 {
+            let cur = c.eval(i.to_f32() / 200.0)
+            assert cur >= prev - 1.0e-7
+            prev = cur
+        }
+        assert near(prev, 1.0, 1.0e-7)
+    }
+    // Smooth / Smoother / standard cubic are strictly increasing on (0, 1).
+    let strict: [Ease; 3] = [
+        Ease.Smooth,
+        Ease.Smoother,
+        Ease.Cubic { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 },
+    ]
+    for c in strict {
+        let prev = c.eval(0.0)
+        for i in 1..200u64 {
+            let cur = c.eval(i.to_f32() / 200.0)
+            assert cur > prev
+            prev = cur
+        }
+    }
+}
+
+test "ease cubic bezier solver accuracy" {
+    // Degenerate linear control points reproduce t.
+    for i in 0..=20u64 {
+        let t = i.to_f32() / 20.0
+        assert near(cubic_bezier(0.0, 0.0, 1.0, 1.0, t), t, 1.0e-5)
+        assert near(cubic_bezier(1.0, 1.0, 0.0, 0.0, t), t, 1.0e-5)
+    }
+    // CSS `ease` = cubic-bezier(0.25, 0.1, 0.25, 1.0).
+    let ease = Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+    assert near(ease.eval(0.1), 0.0947963, 1.0e-4)
+    assert near(ease.eval(0.25), 0.4085106, 1.0e-4)
+    assert near(ease.eval(0.5), 0.8024034, 1.0e-4)
+    assert near(ease.eval(0.75), 0.9604590, 1.0e-4)
+    assert near(ease.eval(0.9), 0.9943165, 1.0e-4)
+    // CSS `ease-in-out` = cubic-bezier(0.42, 0.0, 0.58, 1.0): symmetric.
+    let inout = Ease.Cubic { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+    assert near(inout.eval(0.25), 0.1291619, 1.0e-4)
+    assert near(inout.eval(0.5), 0.5, 1.0e-5)
+    assert near(inout.eval(0.75), 0.8708381, 1.0e-4)
+    for i in 1..20u64 {
+        let t = i.to_f32() / 20.0
+        assert near(inout.eval(t) + inout.eval(1.0 - t), 1.0, 1.0e-4)
+    }
+    // Overshoot curve (easeOutBack): y leaves [0, 1] mid-flight, yet endpoints
+    // stay exact.
+    let back = Ease.Cubic { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1.0 }
+    assert near(back.eval(0.5), 1.0874007, 1.0e-4)
+    assert near(back.eval(0.75), 1.0596469, 1.0e-4)
+    assert back.eval(0.5) > 1.0
+    assert back.eval(0.0) == 0.0
+    assert back.eval(1.0) == 1.0
+    // Flat start (dx/ds = 0 at s = 0): Newton stalls, bisection polish wins.
+    let flat = Ease.Cubic { x1: 0.0, y1: 0.6, x2: 0.2, y2: 1.0 }
+    assert near(flat.eval(0.05), 0.4326461, 1.0e-4)
+    assert near(flat.eval(0.25), 0.7770444, 1.0e-4)
+    assert near(flat.eval(0.5), 0.9258677, 1.0e-4)
+    assert near(flat.eval(0.9), 0.9977927, 1.0e-4)
+    // Both abscissae clamped to 1: x(s) = 1 - (1-s)^3.
+    let right = Ease.Cubic { x1: 1.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+    assert near(right.eval(0.5), 0.1101184, 1.0e-4)
+    assert near(right.eval(0.75), 0.3094492, 1.0e-4)
+    // Out-of-range abscissae are clamped so x(s) stays monotone.
+    let wild = Ease.Cubic { x1: -3.0, y1: 0.0, x2: 4.0, y2: 1.0 }
+    let prev = wild.eval(0.0)
+    for i in 1..=50u64 {
+        let cur = wild.eval(i.to_f32() / 50.0)
+        assert cur >= prev - 1.0e-6
+        prev = cur
+    }
+}
+
+test "ease spring closed forms" {
+    // `spring` is the raw closed form renormalized by its raw value at
+    // t = 1, so expectations are raw(t) / raw(1) (e.g. undamped raw(1) =
+    // 1 - cos(10) = 1.8390715 for k = 100).
+    // Undamped: raw = 1 - cos(w0 t).
+    assert near(spring(0.0, 100.0, 0.1), 0.24996184, 1.0e-5)
+    assert near(spring(0.0, 100.0, 0.5), 0.38951058, 1.0e-5)
+    // Underdamped: still overshoots above 1 after renormalization.
+    assert near(spring(4.0, 100.0, 0.3), 1.333635, 1.0e-4)
+    assert spring(4.0, 100.0, 0.3) > 1.0
+    // Critically damped: raw = 1 - e^(-w0 t)(1 + w0 t), raw(1) = 0.9995006.
+    assert near(spring(20.0, 100.0, 0.25), 0.71305861, 1.0e-5)
+    assert near(spring(20.0, 100.0, 0.5), 0.96005177, 1.0e-5)
+    // Overdamped: two real exponentials, raw(1) = 0.9260959.
+    assert near(spring(40.0, 100.0, 0.25), 0.48445031, 1.0e-5)
+    assert near(spring(40.0, 100.0, 0.5), 0.77511282, 1.0e-5)
+    // Ease wrapper.
+    let s = Ease.Spring { damping: 20.0, stiffness: 100.0 }
+    assert near(s.eval(0.5), 0.96005177, 1.0e-5)
+    assert s.eval(0.0) == 0.0
+    assert s.eval(1.0) == 1.0
+    // Stiffness <= 0 degrades to linear; negative damping is treated as zero.
+    assert near(Ease.Spring { damping: 5.0, stiffness: 0.0 }.eval(0.3), 0.3, 1.0e-7)
+    assert near(Ease.Spring { damping: -3.0, stiffness: 100.0 }.eval(0.1), 0.24996184, 1.0e-5)
+    // Negative / oversized damping stay finite and in range.
+    let heavy = Ease.Spring { damping: 500.0, stiffness: 100.0 }
+    assert heavy.eval(0.5) > 0.0 && heavy.eval(0.5) <= 1.0
+    // Weight helper.
+    assert Ease.Linear.weight(0.25, 1.0) == 0.25
+    assert Ease.Linear.weight(0.5, 2.0) == 0.25
+    assert Ease.Smooth.weight(5.0, 1.0) == 1.0
+    assert Ease.Smooth.weight(0.5, 0.0) == 1.0
+    assert Ease.Smooth.weight(0.0, 1.0) == 0.0
+}
+
+test "ease spring low-stiffness continuity at t=1" {
+    // At k = 1 the raw oscillator has barely moved by t = 1 (undamped raw(1)
+    // = 1 - cos(1) = 0.4597, critically damped raw(1) = 0.2642), so an
+    // unnormalized endpoint snap would jump. Renormalized, eval(0.999)
+    // approaches 1.0 smoothly.
+    let low = Ease.Spring { damping: 1.0, stiffness: 1.0 }
+    assert std.f32.abs(low.eval(0.999) - 1.0) < 0.02
+    assert std.f32.abs(low.eval(0.99) - 1.0) < 0.02
+    assert near(spring(0.0, 1.0, 0.999), 1.0, 0.02)
+    assert near(spring(0.5, 1.0, 0.999), 1.0, 0.02)
+    assert near(spring(2.0, 1.0, 0.999), 1.0, 0.02)
+    // Monotone approach to the endpoint, then an exact 1.0.
+    assert low.eval(0.9) < low.eval(0.99)
+    assert low.eval(0.99) < low.eval(0.999)
+    assert low.eval(0.999) < 1.0
+    assert low.eval(1.0) == 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Blend payloads
+// ---------------------------------------------------------------------------
+
+test "blend scalars vectors and wrappers" {
+    assert Blend.blend<f32>(2.0, 10.0, 0.0) == 2.0
+    assert Blend.blend<f32>(2.0, 10.0, 1.0) == 10.0
+    assert Blend.blend<f32>(2.0, 10.0, 0.25) == 4.0
+    assert Blend.blend<f32>(10.0, 2.0, 0.5) == 6.0
+
+    let a2 = std.simd.f32x2.from_array([0.0, 2.0])
+    let b2 = std.simd.f32x2.from_array([4.0, 6.0])
+    let raw2 = blend2(a2, b2, 0.5)
+    assert std.simd.f32x2.lane(raw2, 0u64) == 2.0
+    assert std.simd.f32x2.lane(raw2, 1u64) == 4.0
+    assert std.simd.f32x2.lane(blend2(a2, b2, 0.0), 1u64) == 2.0
+    assert std.simd.f32x2.lane(blend2(a2, b2, 1.0), 1u64) == 6.0
+    let w2 = Blend.blend<Vec2>(Vec2 { v: a2 }, Vec2 { v: b2 }, 0.25)
+    assert near(std.simd.f32x2.lane(w2.v, 0u64), 1.0, 1.0e-7)
+    assert near(std.simd.f32x2.lane(w2.v, 1u64), 3.0, 1.0e-7)
+
+    let a4 = v4(0.0, 1.0, 2.0, 3.0)
+    let b4 = v4(4.0, 5.0, 6.0, 7.0)
+    let raw4 = blend4(a4, b4, 0.25)
+    assert std.simd.f32x4.lane(raw4, 0u64) == 1.0
+    assert std.simd.f32x4.lane(raw4, 3u64) == 4.0
+    let w4 = Blend.blend<Vec4>(Vec4 { v: a4 }, Vec4 { v: b4 }, 0.5)
+    assert v4_near(w4.v, v4(2.0, 3.0, 4.0, 5.0), 1.0e-7)
+    assert v4_near(mix4(a4, b4, 0.0), a4, 0.0)
+    assert v4_near(mix4(a4, b4, 1.0), b4, 1.0e-6)
+}
+
+test "SurfaceFx presets, blend and GPU array upload" {
+    let clean = SurfaceFx.clean()
+    let wet = SurfaceFx.wet()
+    let bloodied = SurfaceFx.bloodied()
+    let scorched = SurfaceFx.scorched()
+    let cursed = SurfaceFx.cursed()
+    let dissolved = SurfaceFx.dissolved()
+    let flash = SurfaceFx.flash()
+
+    // Every preset is distinct.
+    let presets: [SurfaceFx; 7] = [clean, wet, bloodied, scorched, cursed, dissolved, flash]
+    for i in 0..7u64 {
+        for j in 0..7u64 {
+            if i != j { assert max_fx_diff(presets[i], presets[j]) > 0.05 }
+        }
+    }
+
+    // Canonical channels.
+    let arr = clean.to_f32_array()
+    assert arr[0] == 1.0 && arr[1] == 1.0 && arr[2] == 1.0 && arr[3] == 0.0
+    for i in 4..12u64 { assert arr[i] == 0.0 }
+    assert wet.to_f32_array()[4] == 1.0
+    assert bloodied.to_f32_array()[3] == 1.0
+    assert scorched.to_f32_array()[6] == 1.0
+    assert cursed.to_f32_array()[11] == 0.8
+    assert dissolved.to_f32_array()[7] == 1.0
+
+    // Exact upload order: tint.rgba, fx.xyzw, rim.rgba.
+    let w = wet.to_f32_array()
+    assert w[0] == 0.82 && w[1] == 0.86 && w[2] == 0.92 && w[3] == 0.0
+    assert w[4] == 1.0 && w[5] == -0.35 && w[6] == 0.0 && w[7] == 0.0
+    assert w[8] == 0.35 && w[9] == 0.5 && w[10] == 0.7 && w[11] == 0.2
+
+    // Blend endpoints and midpoint.
+    let at0 = Blend.blend<SurfaceFx>(clean, bloodied, 0.0)
+    assert fx_bits_eq(at0, clean)
+    assert max_fx_diff(Blend.blend<SurfaceFx>(clean, bloodied, 1.0), bloodied) < 1.0e-6
+    let half = Blend.blend<SurfaceFx>(clean, bloodied, 0.5)
+    let ca = clean.to_f32_array()
+    let ba = bloodied.to_f32_array()
+    let ha = half.to_f32_array()
+    for i in 0..12u64 {
+        assert near(ha[i], 0.5 * (ca[i] + ba[i]), 1.0e-6)
+    }
+}
+
+test "BonePose blend masks and additive deltas" {
+    // All bone quats are unit quats (exact components: 0 / 1 / 0.5), as
+    // `BonePose` blending renormalizes per bone via `q_nlerp`.
+    let a = BonePose.identity()
+    a.rot[0] = v4(1.0, 0.0, 0.0, 0.0)
+    a.rot[3] = v4(0.0, 1.0, 0.0, 0.0)
+    a.root = v4(1.0, 2.0, 3.0, 1.0)
+
+    let b = BonePose.identity()
+    b.rot[2] = v4(1.0, 0.0, 0.0, 0.0)
+    b.rot[3] = v4(0.0, 0.0, 1.0, 0.0)
+    b.rot[5] = v4(0.5, 0.5, 0.5, 0.5)
+    b.root = v4(5.0, 6.0, 7.0, 1.0)
+
+    assert v4_near(a.rot[7], v4(0.0, 0.0, 0.0, 1.0), 0.0)
+    assert v4_near(a.root, v4(1.0, 2.0, 3.0, 1.0), 0.0)
+
+    // Full blend + trait impl agree bit-for-bit. Midpoints are nlerp
+    // midpoints renormalized to unit quats:
+    //   identity <-> 180°x  -> (sin45°, 0, 0, cos45°)
+    //   identity <-> (.5,.5,.5,.5) -> lerp (.25,.25,.25,.75) / sqrt(.75)
+    let half = BonePose.blend(a, b, 0.5)
+    assert bone_bits_eq(half, Blend.blend<BonePose>(a, b, 0.5))
+    assert v4_near(half.rot[0], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(half.rot[2], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(half.rot[3], v4(0.0, 0.70710678, 0.70710678, 0.0), 1.0e-6)
+    assert v4_near(half.rot[5], v4(0.28867513, 0.28867513, 0.28867513, 0.8660254), 1.0e-6)
+    assert v4_near(half.rot[7], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+    assert v4_near(half.root, v4(3.0, 4.0, 5.0, 1.0), 1.0e-6)
+    assert bone_bits_eq(BonePose.blend(a, b, 0.0), a)
+    assert bone_bits_eq(BonePose.blend(a, b, 1.0), b)
+
+    // Masked blend: only bones 4..7 move, root stays with the base layer.
+    let upper = BonePose.blend_masked(a, b, 0.5, BONE_MASK_UPPER)
+    assert bone_bits_eq(BonePose.blend_masked(a, b, 0.5, 0u32), a)
+    assert v4_near(upper.rot[0], a.rot[0], 0.0)
+    assert v4_near(upper.rot[2], a.rot[2], 0.0)
+    assert v4_near(upper.rot[3], a.rot[3], 0.0)
+    assert v4_near(upper.rot[5], v4(0.28867513, 0.28867513, 0.28867513, 0.8660254), 1.0e-6)
+    assert v4_near(upper.root, a.root, 0.0)
+    // Lower-body mask moves bones 0..3 only.
+    let lower = BonePose.blend_masked(a, b, 0.5, BONE_MASK_LOWER)
+    assert v4_near(lower.rot[2], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(lower.rot[3], v4(0.0, 0.70710678, 0.70710678, 0.0), 1.0e-6)
+    assert v4_near(lower.rot[5], a.rot[5], 0.0)
+    // Root bit 8 selects the root too.
+    let with_root = BonePose.blend_masked(a, b, 0.5, BONE_MASK_UPPER | BONE_MASK_ROOT)
+    assert v4_near(with_root.root, v4(3.0, 4.0, 5.0, 1.0), 1.0e-6)
+    assert v4_near(with_root.rot[2], a.rot[2], 0.0)
+    // Mask weight is clamped to [0, 1].
+    assert bone_bits_eq(BonePose.blend_masked(a, b, 9.0, BONE_MASK_ALL | BONE_MASK_ROOT), BonePose.blend(a, b, 1.0))
+    assert bone_bits_eq(BonePose.blend_masked(a, b, -4.0, BONE_MASK_ALL), a)
+    assert bone_bits_eq(BonePose.blend_masked(a, b, 1.0, BONE_MASK_ALL | BONE_MASK_ROOT), b)
+
+    // Additive delta: base_q (x) slerp(identity, delta_q, w) per bone, root
+    // component-wise. Delta bone 2 is 180° about x; at w = 0.25 the scaled
+    // delta is 45° about x: (sin 22.5°, 0, 0, cos 22.5°).
+    let delta = BonePose.zero()
+    delta.rot[2] = v4(1.0, 0.0, 0.0, 0.0)
+    delta.root = v4(0.0, 10.0, 0.0, 0.0)
+    let added = BonePose.add_delta(a, delta, 0.25)
+    assert v4_near(added.rot[2], v4(0.38268343, 0.0, 0.0, 0.92387953), 1.0e-6)
+    assert v4_near(added.rot[7], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+    assert v4_near(added.rot[0], a.rot[0], 1.0e-6)
+    assert v4_near(added.root, v4(1.0, 4.5, 3.0, 1.0), 1.0e-6)
+    assert bone_bits_eq(BonePose.add_delta(a, delta, 0.0), a)
+    assert bone_bits_eq(BonePose.add_delta(a, BonePose.zero(), 0.7), a)
+    // Scale: angle scaling, not lane scaling (180° at w=2 is a full turn).
+    assert v4_near(BonePose.scale(delta, 1.0).rot[2], v4(1.0, 0.0, 0.0, 0.0), 1.0e-6)
+    assert v4_near(BonePose.scale(delta, 0.5).rot[2], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(BonePose.scale(delta, 2.0).rot[2], v4(0.0, 0.0, 0.0, -1.0), 1.0e-6)
+    assert v4_near(BonePose.scale(delta, 2.0).rot[2], BonePose.add(delta, delta).rot[2], 1.0e-6)
+    assert v4_near(BonePose.scale(delta, 2.0).root, v4(0.0, 20.0, 0.0, 0.0), 0.0)
+    assert bone_bits_eq(BonePose.scale(delta, 0.0), BonePose.zero())
+
+    // Bone bitset helpers.
+    assert bone_bit(0u64) == 1u32
+    assert bone_bit(4u64) == 16u32
+    assert bone_bit(7u64) == 128u32
+    assert bone_bit(8u64) == 0u32
+    assert bone_bit(999u64) == 0u32
+    let mask = bone_bit(4u64) | bone_bit(5u64)
+    let masked_pair = BonePose.blend_masked(a, b, 0.5, mask)
+    assert v4_near(masked_pair.rot[5], v4(0.28867513, 0.28867513, 0.28867513, 0.8660254), 1.0e-6)
+    assert v4_near(masked_pair.rot[3], a.rot[3], 0.0)
+}
+
+test "BonePose blend takes the shortest path for q versus -q" {
+    // -identity is the same rotation as identity; blending the two must go
+    // through unit quats, never through the degenerate zero quat that a
+    // naive component lerp (identity + (-identity)) / 2 would produce.
+    let a = BonePose.identity()
+    let b = BonePose.identity()
+    b.rot[0] = v4(0.0, 0.0, 0.0, -1.0)
+    let half = BonePose.blend(a, b, 0.5)
+    assert v4_near(half.rot[0], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+    assert !v4_near(half.rot[0], v4(0.0, 0.0, 0.0, 0.0), 1.0e-3)
+    for i in 0..8u64 {
+        let lanes = std.simd.f32x4.to_array(half.rot[i])
+        let len2 = lanes[0] * lanes[0] + lanes[1] * lanes[1] + lanes[2] * lanes[2] + lanes[3] * lanes[3]
+        assert near(len2, 1.0, 1.0e-6)
+    }
+    // A non-identity pair: q and -q midpoint back to q (hemisphere flip),
+    // still unit length at every step of the blend.
+    let c = BonePose.identity()
+    c.rot[1] = v4(0.5, 0.5, 0.5, 0.5)
+    let d = BonePose.identity()
+    d.rot[1] = v4(-0.5, -0.5, -0.5, -0.5)
+    for step in 0..=8u64 {
+        let t = step.to_f32() / 8.0
+        let blended = BonePose.blend(c, d, t).rot[1]
+        assert v4_near(blended, v4(0.5, 0.5, 0.5, 0.5), 1.0e-6)
+    }
+}
+
+test "BonePose additive deltas compose in quaternion space" {
+    // zero() is the neutral additive delta: identity quats, zero root.
+    assert bone_bits_eq(BonePose.zero(), BonePose.neutral_delta())
+    assert v4_near(BonePose.zero().rot[0], v4(0.0, 0.0, 0.0, 1.0), 0.0)
+    assert v4_near(BonePose.zero().root, v4(0.0, 0.0, 0.0, 0.0), 0.0)
+    assert bone_bits_eq(BonePose.identity(), BonePose.zero())
+
+    let base = BonePose.identity()
+    base.rot[2] = v4(1.0, 0.0, 0.0, 0.0) // 180° about x
+    base.root = v4(1.0, 2.0, 3.0, 1.0)
+    // Hamilton additive identity: neutral delta at ANY weight returns base.
+    assert bone_bits_eq(BonePose.add_delta(base, BonePose.neutral_delta(), 0.0), base)
+    assert bone_bits_eq(BonePose.add_delta(base, BonePose.neutral_delta(), 1.0), base)
+    assert bone_bits_eq(BonePose.add_delta(base, BonePose.neutral_delta(), -2.5), base)
+    assert bone_bits_eq(BonePose.add_delta(base, BonePose.neutral_delta(), 7.0), base)
+
+    // Full-weight delta: 180°x (x) 180°x = 360°x = (0, 0, 0, -1).
+    let delta = BonePose.neutral_delta()
+    delta.rot[2] = v4(1.0, 0.0, 0.0, 0.0)
+    delta.root = v4(0.0, 10.0, 0.0, 0.0)
+    let full = BonePose.add_delta(base, delta, 1.0)
+    assert v4_near(full.rot[2], v4(0.0, 0.0, 0.0, -1.0), 1.0e-6)
+    assert v4_near(full.root, v4(1.0, 12.0, 3.0, 1.0), 1.0e-6)
+    // Half weight: 180°x (x) 90°x = 270°x = (sin135°, 0, 0, cos135°).
+    let half = BonePose.add_delta(base, delta, 0.5)
+    assert v4_near(half.rot[2], v4(0.70710678, 0.0, 0.0, -0.70710678), 1.0e-5)
+    assert v4_near(half.root, v4(1.0, 7.0, 3.0, 1.0), 1.0e-6)
+    // add(a, b) is add_delta(a, b, 1.0) by definition.
+    assert bone_bits_eq(BonePose.add(base, delta), full)
+}
+
+test "MorphWeights presets and blending" {
+    let zero = MorphWeights.zero()
+    let intact = MorphWeights.intact()
+    let cracked = MorphWeights.cracked()
+    let ruined = MorphWeights.ruined()
+    assert std.simd.f32x4.lane(zero.w, 0u64) == 0.0
+    assert std.simd.f32x4.lane(intact.w, 0u64) == 0.0
+    assert std.simd.f32x4.lane(cracked.w, 0u64) == 1.0
+    assert std.simd.f32x4.lane(cracked.w, 1u64) == 0.0
+    assert std.simd.f32x4.lane(ruined.w, 0u64) == 1.0
+    assert std.simd.f32x4.lane(ruined.w, 1u64) == 1.0
+    let mid = Blend.blend<MorphWeights>(cracked, ruined, 0.5)
+    assert std.simd.f32x4.lane(mid.w, 0u64) == 1.0
+    assert std.simd.f32x4.lane(mid.w, 1u64) == 0.5
+    assert std.simd.f32x4.lane(mid.w, 2u64) == 0.0
+    assert std.simd.f32x4.lane(mid.w, 3u64) == 0.0
+    let custom = MorphWeights.new(0.25, 0.5, 0.75, 1.0)
+    let arr = custom.to_f32_array()
+    assert arr[0] == 0.25 && arr[1] == 0.5 && arr[2] == 0.75 && arr[3] == 1.0
+    assert std.simd.f32x4.lane(Blend.blend<MorphWeights>(custom, zero, 0.0).w, 2u64) == 0.75
+    assert std.simd.f32x4.lane(Blend.blend<MorphWeights>(custom, zero, 1.0).w, 2u64) == 0.0
+}
+
+test "PackedAnim encodes the documented 16-byte layout" {
+    assert SURFACE_FX_BYTES == 48u64 && SURFACE_FX_FLOATS == 12u64
+    assert MORPH_WEIGHTS_BYTES == 16u64 && PACKED_ANIM_BYTES == 16u64 && MAX_FIRED_CUES == 8u64
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    assert unorm16(0.0) == 0u16
+    assert unorm16(1.0) == 65535u16
+    assert unorm16(0.5) == 32768u16
+    assert unorm16(0.25) == 16384u16
+    assert unorm16(-3.0) == 0u16
+    assert unorm16(9.0) == 65535u16
+    assert unorm16(nan) == 0u16
+    assert near(unorm16_f32(65535u16), 1.0, 0.0)
+    assert near(unorm16_f32(0u16), 0.0, 0.0)
+
+    let p = PackedAnim {
+        prev_state: 0x1234_5678u32,
+        curr_state: 7u32,
+        prev_phase: 0.5,
+        curr_phase: 1.0,
+        blend_w: 0.25,
+    }
+    let b = p.encode_le_16()
+    // prev_state 0x12345678 saturates at 255 (never wraps) and sets TRUNCATED.
+    assert b[0] == 0xFFu8
+    assert b[1] == 7u8
+    assert b[2] == PACKED_ANIM_MODE_TRUNCATED && b[3] == 0u8
+    // prev_phase 0.5 -> 32768 = 0x8000
+    assert b[4] == 0x00u8 && b[5] == 0x80u8
+    // curr_phase 1.0 -> 65535 = 0xFFFF
+    assert b[6] == 0xFFu8 && b[7] == 0xFFu8
+    // blend_w 0.25 -> 16384 = 0x4000
+    assert b[8] == 0x00u8 && b[9] == 0x40u8
+    for i in 10..16u64 { assert b[i] == 0u8 }
+
+    let d = PackedAnim.decode_le_16(b)
+    assert d.prev_state == 0xFFu32
+    assert d.curr_state == 7u32
+    assert d.mode == PACKED_ANIM_MODE_TRUNCATED
+    assert near(d.prev_phase, 0.5, 2.0e-5)
+    assert near(d.curr_phase, 1.0, 0.0)
+    assert near(d.blend_w, 0.25, 2.0e-5)
+
+    let z = PackedAnim.decode_le_16([0u8; 16])
+    assert z.prev_state == 0u32 && z.curr_state == 0u32
+    assert z.mode == 0u8
+    assert z.prev_phase == 0.0 && z.curr_phase == 0.0 && z.blend_w == 0.0
+}
+
+test "PackedAnim saturates state ids and checked encode refuses truncation" {
+    assert PACKED_ANIM_MODE_LOOPING == 1u8
+    assert PACKED_ANIM_MODE_TRUNCATED == 2u8
+    let ok = PackedAnim {
+        prev_state: 3u32,
+        curr_state: 5u32,
+        prev_phase: 0.0,
+        curr_phase: 0.5,
+        blend_w: 1.0,
+        mode: PACKED_ANIM_MODE_LOOPING,
+    }
+    match PackedAnim.encode_le_16_checked(ok) {
+        .Some(bytes) => {
+            assert bytes[0] == 3u8 && bytes[1] == 5u8
+            assert bytes[2] == PACKED_ANIM_MODE_LOOPING && bytes[3] == 0u8
+            let back = PackedAnim.decode_le_16(bytes)
+            assert back.mode == PACKED_ANIM_MODE_LOOPING
+            assert back.prev_state == 3u32 && back.curr_state == 5u32
+        }
+        .None => { assert false }
+    }
+    // Either id above 255 refuses the checked encode...
+    let big_prev = PackedAnim { prev_state: 256u32, curr_state: 5u32, prev_phase: 0.0, curr_phase: 0.0, blend_w: 0.0, mode: PACKED_ANIM_MODE_LOOPING }
+    let big_curr = PackedAnim { prev_state: 3u32, curr_state: 1000u32, prev_phase: 0.0, curr_phase: 0.0, blend_w: 0.0 }
+    assert big_prev.encode_le_16_checked().is_none()
+    assert big_curr.encode_le_16_checked().is_none()
+    // ...while the plain encode saturates and ORs TRUNCATED into the mode.
+    let bytes = big_prev.encode_le_16()
+    assert bytes[0] == 255u8 && bytes[1] == 5u8
+    assert bytes[2] == (PACKED_ANIM_MODE_LOOPING | PACKED_ANIM_MODE_TRUNCATED)
+    let bytes_c = big_curr.encode_le_16()
+    assert bytes_c[0] == 3u8 && bytes_c[1] == 255u8
+    assert bytes_c[2] == PACKED_ANIM_MODE_TRUNCATED
+}
+
+// ---------------------------------------------------------------------------
+// Machine
+// ---------------------------------------------------------------------------
+
+test "Params triggers fire and consume exactly once" {
+    let p = Params.zero()
+    assert p.f[0] == 0.0 && p.b[0] == false && p.trig[0] == 0u32
+    assert p.f[7] == 0.0 && p.b[7] == false && p.trig[7] == 0u32
+    assert Params.new().trig[3] == 0u32
+
+    p.fire(2u64)
+    assert p.trig[2] == 1u32
+    p.fire(2u64)
+    assert p.trig[2] == 2u32
+    assert p.consume(2u64) == true
+    assert p.trig[2] == 0u32
+    assert p.consume(2u64) == false
+
+    // Out-of-range slots are no-ops, never traps.
+    p.fire(8u64)
+    p.fire(999u64)
+    assert p.trig[7] == 0u32
+    assert p.consume(8u64) == false
+    assert p.consume(999u64) == false
+}
+
+test "guarded transitions refuse until phase and params allow" {
+    let pose = act_pose(Act.Idle, 0.0)
+
+    // Float guard: params.f[0] must reach guard_min (equality passes).
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let tr = Transition { duration_s: 0.2, ease: .Linear, interrupt: .Crossfade, guard_param: 0, guard_min: 0.5 }
+    assert m.request_guarded(Act.Run, tr, pose, Params.zero(), 0.0) == false
+    assert m.curr == Act.Idle && !m.is_blending() && m.queued.is_none() && m.frozen_from.is_none()
+    let ready = Params.zero()
+    ready.f[0] = 0.5
+    assert m.request_guarded(Act.Run, tr, pose, ready, 0.4) == true
+    assert m.curr == Act.Run && m.is_blending()
+
+    // Exit phase: curr_phase must reach exit_phase (equality passes).
+    let m2: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let tr2 = Transition { duration_s: 0.2, ease: .Smooth, interrupt: .BlendFromCurrent, exit_phase: 0.5 }
+    assert m2.request_guarded(Act.Run, tr2, pose, Params.zero(), 0.49) == false
+    assert m2.curr == Act.Idle && m2.frozen_from.is_none()
+    assert m2.request_guarded(Act.Run, tr2, pose, Params.zero(), 0.5) == true
+    assert m2.curr == Act.Run && m2.frozen_from.is_some()
+
+    // Trigger guard: requires a fired trigger and does not consume it.
+    let m3: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let tr3 = Transition { duration_s: 0.2, ease: .Linear, interrupt: .Crossfade, guard_param: 1, guard_is_trigger: true }
+    assert m3.request_guarded(Act.Run, tr3, pose, Params.zero(), 0.0) == false
+    assert m3.curr == Act.Idle
+    let tp = Params.zero()
+    tp.fire(1u64)
+    assert m3.request_guarded(Act.Run, tr3, pose, tp, 0.0) == true
+    assert m3.curr == Act.Run
+    assert tp.trig[1] == 1u32
+
+    // A refused Queue request changes nothing, including not queueing.
+    let m4: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let trq = Transition { duration_s: 0.2, ease: .Linear, interrupt: .Queue, guard_param: 0, guard_min: 1.0 }
+    assert m4.request_guarded(Act.Run, trq, pose, Params.zero(), 0.0) == false
+    assert m4.queued.is_none() && m4.curr == Act.Idle
+
+    // Plain `request` delegates with zero params at phase 0.0: default
+    // transitions pass, guarded ones refuse until properly requested.
+    let m5: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    m5.request(Act.Run, tr2, pose)
+    assert m5.curr == Act.Idle && !m5.is_blending()
+    m5.request(Act.Run, Transition { duration_s: 0.2, ease: .Linear, interrupt: .Crossfade }, pose)
+    assert m5.curr == Act.Run && m5.is_blending()
+}
+
+test "Machine caches durations for pack_cached and phase_aligned" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+    assert m.prev_dur_s == 0.0 && m.curr_dur_s == 0.0 && m.curr_looping == false
+    assert m.phase_aligned(0.25) == 0.0
+
+    assert m.advance(0.3, 1.0, true, cues, mut fired) == 0u64 // Idle t=0.3, dur 1.0 looping
+    assert m.curr_dur_s == 1.0 && m.curr_looping == true
+    assert near(m.phase_aligned(0.25), 0.25, 1.0e-6) // t=0.3 snaps to the 0.25s grid
+    assert near(m.phase_aligned(0.5), 0.5, 1.0e-6)
+    assert m.phase_aligned(0.0) == 0.0 && m.phase_aligned(-1.0) == 0.0
+
+    // Transition start caches prev_dur_s := previous curr_dur_s (1.0).
+    m.request(Act.Attack, Transition.over(0.4, .Linear), act_pose(Act.Idle, 0.3))
+    assert m.prev_dur_s == 1.0
+    assert m.advance(0.2, 2.0, false, cues, mut fired) == 0u64 // Attack t=0.2, blend 0.5
+    assert m.curr_dur_s == 2.0 && m.curr_looping == false
+    let pk = m.pack_cached(0u32, 2u32)
+    assert pk.prev_state == 0u32 && pk.curr_state == 2u32
+    assert near(pk.prev_phase, 0.3, 1.0e-6) // prev_time 0.3 / prev_dur 1.0
+    assert near(pk.curr_phase, 0.1, 1.0e-6)
+    assert near(pk.blend_w, 0.5, 1.0e-6)
+    assert pk.mode == 0u8
+
+    // On settle prev mirrors curr, cached prev_dur follows curr_dur.
+    assert m.advance(0.2, 2.0, false, cues, mut fired) == 0u64
+    assert !m.is_blending() && m.prev_dur_s == 2.0
+    let settled = m.pack_cached(2u32, 2u32)
+    assert near(settled.prev_phase, settled.curr_phase, 1.0e-6)
+    assert settled.blend_w == 1.0
+
+    // LOOPING bit follows the cached curr_looping; TRUNCATED joins it in pack.
+    let m2: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    assert m2.advance(0.2, 1.0, true, cues, mut fired) == 0u64
+    assert m2.pack(0u32, 0u32, 1.0, 1.0).mode == PACKED_ANIM_MODE_LOOPING
+    assert m2.pack_cached(0u32, 300u32).mode == (PACKED_ANIM_MODE_LOOPING | PACKED_ANIM_MODE_TRUNCATED)
+}
+
+test "machine transitions, sampling and settling" {
+    // Transition defaults.
+    let def = Transition {}
+    assert def.duration_s == 0.2
+    assert def.interrupt == .BlendFromCurrent
+    assert def.ease.eval(0.25) == 0.15625
+    assert Transition.cut().duration_s == 0.0
+
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    assert m.prev == Act.Idle && m.curr == Act.Idle
+    assert m.prev_time_s == 0.0 && m.curr_time_s == 0.0
+    assert !m.is_blending()
+    assert m.blend_weight() == 1.0
+    assert m.frozen_from.is_none()
+    assert m.queued.is_none()
+    assert m.phase(1.0) == 0.0
+
+    let cues: [Cue<CueEv>; 4] = [
+        Cue.at(0.25, CueEv.A),
+        Cue.at(0.5, CueEv.B),
+        Cue.at(0.75, CueEv.C),
+        Cue.at(1.0, CueEv.A),
+    ]
+    let fired = [Option<CueEv>.None; 8]
+
+    // Settled: sample returns curr pose, loop advances phase.
+    assert m.advance(0.1, act_dur(Act.Idle), true, cues, mut fired) == 0u64
+    assert near(m.phase(act_dur(Act.Idle)), 0.1, 1.0e-6)
+    assert m.curr_time_s == 0.1
+    let idle_pose = act_pose(Act.Idle, 0.1)
+    assert fx_bits_eq(m.sample(act_pose(Act.Idle, 0.0), idle_pose), idle_pose)
+
+    // Enter Attack with a 0.4 s Smooth blend.
+    let before = m.sample(act_pose(m.prev, m.prev_time_s), idle_pose)
+    let tr = Transition { duration_s: 0.4, ease: .Smooth, interrupt: .BlendFromCurrent }
+    m.request(Act.Attack, tr, before)
+    assert m.prev == Act.Idle && m.curr == Act.Attack
+    assert m.prev_time_s == 0.1 && m.curr_time_s == 0.0
+    assert m.blend_s == 0.0 && m.blend_dur_s == 0.4
+    assert m.is_blending()
+    assert m.frozen_from.is_some()
+    assert m.blend_weight() == 0.0
+    // Weight 0: sample returns the frozen snapshot bit-for-bit.
+    assert fx_bits_eq(m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s)), before)
+
+    // Halfway: 0.2 s of blend, 0.2 s into the Attack clip (phase 0.1 of 2.0 s).
+    assert m.advance(0.2, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert m.blend_s == 0.2
+    assert near(m.blend_weight(), 0.5, 1.0e-6)
+    assert near(m.phase(act_dur(Act.Attack)), 0.1, 1.0e-6)
+    // The outgoing clip is frozen during the blend.
+    assert m.prev_time_s == 0.1
+    let curr_pose = act_pose(m.curr, m.curr_time_s)
+    let mid = m.sample(act_pose(m.prev, m.prev_time_s), curr_pose)
+    let expected_mid = Blend.blend<SurfaceFx>(before, curr_pose, 0.5)
+    assert max_fx_diff(mid, expected_mid) < 1.0e-6
+
+    // Finish the blend: settle, clear the snapshot, mirror curr into prev.
+    assert m.advance(0.2, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert !m.is_blending()
+    assert m.blend_weight() == 1.0
+    assert m.blend_dur_s == 0.0 && m.blend_s == 0.0
+    assert m.frozen_from.is_none()
+    assert m.prev == Act.Attack
+    assert m.prev_time_s == m.curr_time_s
+    assert near(m.phase(act_dur(Act.Attack)), 0.2, 1.0e-6)
+    let after = m.sample(act_pose(Act.Idle, 0.0), curr_pose)
+    assert fx_bits_eq(after, curr_pose)
+}
+
+test "machine.pack encodes exact phases and eased weight" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+    assert m.advance(0.2, 1.0, true, cues, mut fired) == 0u64 // Idle time 0.2
+    m.request(Act.Attack, Transition.over(0.4, .Linear), act_pose(Act.Idle, 0.2))
+    assert m.advance(0.2, 2.0, false, cues, mut fired) == 0u64 // blend 0.5, Attack time 0.2
+    assert m.prev_time_s == 0.2 && m.curr_time_s == 0.2
+    let pk = m.pack(3u32, 5u32, 1.0, 2.0)
+    assert pk.prev_state == 3u32 && pk.curr_state == 5u32
+    assert near(pk.prev_phase, 0.2, 1.0e-6)
+    assert near(pk.curr_phase, 0.1, 1.0e-6)
+    assert near(pk.blend_w, 0.5, 1.0e-6)
+    let bytes = pk.encode_le_16()
+    assert bytes[0] == 3u8 && bytes[1] == 5u8
+    let pp = bytes[4].to_u16() | (bytes[5].to_u16() << 8u16)
+    let cp = bytes[6].to_u16() | (bytes[7].to_u16() << 8u16)
+    let bw = bytes[8].to_u16() | (bytes[9].to_u16() << 8u16)
+    assert pp == unorm16(0.2)
+    assert cp == unorm16(0.1)
+    assert bw == unorm16(0.5)
+
+    // Settled machine packs blend_w == 1.0 and the current phase.
+    assert m.advance(0.3, 2.0, false, cues, mut fired) == 0u64
+    let settled = m.pack(5u32, 5u32, 2.0, 2.0)
+    assert settled.blend_w == 1.0
+    assert near(settled.curr_phase, 0.25, 1.0e-6)
+    assert settled.prev_phase == 0.25
+}
+
+test "BlendFromCurrent interruption has zero snap" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+
+    // Idle -> Run, 0.4 s Smooth; advance 40% (0.16 s).
+    m.request(Act.Run, Transition { duration_s: 0.4, ease: .Smooth, interrupt: .BlendFromCurrent }, act_pose(Act.Idle, 0.0))
+    assert m.advance(0.16, act_dur(Act.Idle), true, cues, mut fired) == 0u64
+    assert m.is_blending()
+    assert m.blend_weight() > 0.0 && m.blend_weight() < 1.0
+
+    // Sample the visible pose, then interrupt mid-blend into Attack.
+    let before = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    m.request(Act.Attack, Transition { duration_s: 0.3, ease: .Smoother, interrupt: .BlendFromCurrent }, before)
+    let after = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    assert max_fx_diff(before, after) < 1.0e-5
+    assert fx_bits_eq(before, after)
+    assert m.frozen_from.is_some()
+    assert m.prev == Act.Run && m.curr == Act.Attack
+    assert m.blend_s == 0.0 && m.blend_dur_s == 0.3
+
+    // A second interruption partway through that blend is also seamless.
+    assert m.advance(0.1, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    let before2 = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    assert max_fx_diff(before2, before) > 1.0e-4 // the blend really is moving
+    m.request(Act.Hit, Transition { duration_s: 0.2, ease: .Smooth, interrupt: .BlendFromCurrent }, before2)
+    let after2 = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    assert max_fx_diff(before2, after2) < 1.0e-5
+    assert fx_bits_eq(before2, after2)
+
+    // The final frozen snapshot is the *blended* pose, not the old target.
+    let prev_pose_only = act_pose(m.prev, m.prev_time_s)
+    assert max_fx_diff(prev_pose_only, before2) > 1.0e-3
+    match m.frozen_from {
+        .Some(fp) => { assert max_fx_diff(fp, before2) == 0.0 }
+        .None => { assert false }
+    }
+
+    // After advancing it departs from the frozen pose smoothly and settles.
+    assert m.advance(0.05, act_dur(Act.Hit), false, cues, mut fired) == 0u64
+    let later = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    assert max_fx_diff(later, after2) > 1.0e-4
+    assert m.advance(0.2, act_dur(Act.Hit), false, cues, mut fired) == 0u64
+    assert !m.is_blending()
+    assert m.curr == Act.Hit && m.frozen_from.is_none()
+}
+
+test "Crossfade restarts from current target" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+
+    m.request(Act.Run, Transition { duration_s: 0.4, ease: .Linear, interrupt: .Crossfade }, act_pose(Act.Idle, 0.0))
+    assert m.advance(0.16, 1.0, true, cues, mut fired) == 0u64
+    let before = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    let run_time = m.curr_time_s
+    assert run_time == 0.16
+    assert m.prev_time_s == 0.0
+
+    // Crossfade mid-blend: prev becomes the old target (Run @ 0.16), snapshot dropped.
+    m.request(Act.Attack, Transition { duration_s: 0.2, ease: .Linear, interrupt: .Crossfade }, before)
+    assert m.prev == Act.Run && m.curr == Act.Attack
+    assert m.prev_time_s == run_time && m.curr_time_s == 0.0
+    assert m.frozen_from.is_none()
+    assert m.blend_s == 0.0 && m.blend_dur_s == 0.2
+    assert m.is_blending()
+    let after = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    let old_target = act_pose(Act.Run, run_time)
+    assert max_fx_diff(after, old_target) < 1.0e-6
+    // Crossfade deliberately drops the in-flight blend, so it can jump.
+    assert max_fx_diff(after, before) > 1.0e-3
+
+    // Linear crossfade halfway is the exact midpoint.
+    assert m.advance(0.1, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert near(m.blend_weight(), 0.5, 1.0e-6)
+    let mid = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+    let expect = Blend.blend<SurfaceFx>(old_target, act_pose(Act.Attack, 0.1), 0.5)
+    assert max_fx_diff(mid, expect) < 1.0e-6
+    // A queued request is discarded by a fresh Crossfade.
+    m.request(Act.Hit, Transition { duration_s: 0.5, ease: .Linear, interrupt: .Queue }, mid)
+    assert m.queued.is_some()
+    m.request(Act.Windup, Transition { duration_s: 0.1, ease: .Linear, interrupt: .Crossfade }, mid)
+    assert m.queued.is_none()
+    assert m.prev == Act.Attack && m.curr == Act.Windup && m.curr_time_s == 0.0
+    assert m.prev_time_s == 0.1
+}
+
+test "Restart hard-resets re-entry and transitions new states" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+
+    assert m.advance(0.7, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert m.curr_time_s == 0.7
+    assert near(m.phase(act_dur(Act.Attack)), 0.35, 1.0e-6)
+
+    // Re-enter Attack with Restart: timer to 0, no blend, no snapshot.
+    let cur = act_pose(Act.Attack, 0.7)
+    m.request(Act.Attack, Transition { duration_s: 0.5, ease: .Smooth, interrupt: .Restart }, cur)
+    assert m.prev == Act.Attack && m.curr == Act.Attack
+    assert m.curr_time_s == 0.0 && m.prev_time_s == 0.0
+    assert m.blend_dur_s == 0.0 && m.blend_s == 0.0
+    assert !m.is_blending() && m.frozen_from.is_none()
+    assert m.blend_weight() == 1.0
+    let start = act_pose(Act.Attack, 0.0)
+    assert fx_bits_eq(m.sample(cur, start), start)
+    // Also clears any queued state.
+    m.request(Act.Hit, Transition { duration_s: 0.1, ease: .Linear, interrupt: .Queue }, start)
+    m.request(Act.Attack, Transition { duration_s: 0.5, ease: .Smooth, interrupt: .Restart }, start)
+    assert m.queued.is_none()
+
+    // Restart in a *different* state blends from the current target (no snapshot).
+    assert m.advance(0.5, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    m.request(Act.Strike, Transition { duration_s: 0.25, ease: .Linear, interrupt: .Restart }, act_pose(Act.Attack, 0.5))
+    assert m.prev == Act.Attack && m.curr == Act.Strike
+    assert m.prev_time_s == 0.5 && m.curr_time_s == 0.0
+    assert m.blend_dur_s == 0.25 && m.is_blending()
+    assert m.frozen_from.is_none()
+    assert m.blend_weight() == 0.0
+    assert m.advance(0.25, act_dur(Act.Strike), false, cues, mut fired) == 0u64
+    assert !m.is_blending() && m.curr == Act.Strike
+    assert near(m.phase(act_dur(Act.Strike)), 0.25 / 0.6, 1.0e-6)
+}
+
+test "Queue waits for blend and clip completion" {
+    // Queue behind a non-looping clip: promotes when the clip reaches its end.
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+    m.request(Act.Hit, Transition { duration_s: 0.3, ease: .Linear, interrupt: .Queue }, act_pose(Act.Attack, 0.0))
+    assert m.curr == Act.Attack && m.queued.is_some()
+    assert m.queued_tr.interrupt == .Queue
+    assert m.advance(0.8, 2.0, false, cues, mut fired) == 0u64
+    assert m.curr == Act.Attack && m.queued.is_some()
+    assert m.advance(0.8, 2.0, false, cues, mut fired) == 0u64 // t = 1.6
+    assert m.curr == Act.Attack && m.queued.is_some()
+    assert m.advance(0.6, 2.0, false, cues, mut fired) == 0u64 // t = 2.0, clip done
+    assert m.queued.is_none()
+    assert m.prev == Act.Attack && m.curr == Act.Hit
+    assert m.prev_time_s == 2.0 && m.curr_time_s == 0.0
+    assert m.blend_dur_s == 0.3 && m.is_blending()
+    assert m.blend_weight() == 0.0
+    // The promoted transition plays out and settles in Hit.
+    assert m.advance(0.3, act_dur(Act.Hit), false, cues, mut fired) == 0u64
+    assert !m.is_blending() && m.curr == Act.Hit
+    assert near(m.phase(act_dur(Act.Hit)), 0.3 / 0.8, 1.0e-6)
+
+    // Queue during an active blend into a looping state: waits for the blend.
+    let m2: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    m2.request(Act.Run, Transition { duration_s: 0.4, ease: .Linear, interrupt: .BlendFromCurrent }, act_pose(Act.Idle, 0.0))
+    assert m2.advance(0.1, 1.0, true, cues, mut fired) == 0u64 // blend 25%
+    let mid = m2.sample(act_pose(m2.prev, m2.prev_time_s), act_pose(m2.curr, m2.curr_time_s))
+    m2.request(Act.Windup, Transition { duration_s: 0.2, ease: .Linear, interrupt: .Queue }, mid)
+    assert m2.curr == Act.Run && m2.queued.is_some()
+    assert m2.advance(0.1, act_dur(Act.Run), true, cues, mut fired) == 0u64 // blend 50%
+    assert m2.curr == Act.Run && m2.queued.is_some()
+    assert m2.blend_s == 0.2 && m2.blend_dur_s == 0.4
+    assert m2.advance(0.2, act_dur(Act.Run), true, cues, mut fired) == 0u64 // blend completes, promotes
+    assert m2.queued.is_none()
+    assert m2.prev == Act.Run && m2.curr == Act.Windup
+    assert m2.prev_time_s == 0.4 && m2.curr_time_s == 0.0
+    assert m2.is_blending() && m2.blend_dur_s == 0.2 && m2.blend_s == 0.0
+    assert m2.blend_weight() == 0.0
+    // Weight 0 sample is the outgoing Run pose (continuous with the prior frame).
+    let promoted0 = m2.sample(act_pose(Act.Run, 0.4), act_pose(Act.Windup, 0.0))
+    assert max_fx_diff(promoted0, act_pose(Act.Run, 0.4)) < 1.0e-6
+    // The promoted blend settles, then Windup completes normally.
+    assert m2.advance(0.2, act_dur(Act.Windup), false, cues, mut fired) == 0u64
+    assert !m2.is_blending() && m2.curr == Act.Windup
+    assert near(m2.phase(act_dur(Act.Windup)), 0.2, 1.0e-6)
+
+    // Queue on a settled looping state promotes on the next advance; an
+    // instant queued transition cuts without blending.
+    let m3: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    m3.request(Act.Hit, Transition { duration_s: 0.0, ease: .Linear, interrupt: .Queue }, act_pose(Act.Idle, 0.0))
+    assert m3.curr == Act.Idle && m3.queued.is_some()
+    assert m3.advance(0.1, 1.0, true, cues, mut fired) == 0u64
+    assert m3.queued.is_none()
+    assert m3.prev == Act.Hit && m3.curr == Act.Hit
+    assert m3.curr_time_s == 0.0 && m3.prev_time_s == 0.0
+    assert m3.blend_dur_s == 0.0 && !m3.is_blending()
+    // A later Queue request overwrites the earlier one.
+    let m4: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    m4.request(Act.Hit, Transition { duration_s: 0.1, ease: .Linear, interrupt: .Queue }, act_pose(Act.Attack, 0.0))
+    m4.request(Act.Strike, Transition { duration_s: 0.1, ease: .Linear, interrupt: .Queue }, act_pose(Act.Attack, 0.0))
+    assert m4.advance(2.0, 2.0, false, cues, mut fired) == 0u64
+    assert m4.curr == Act.Strike && m4.prev == Act.Attack
+}
+
+test "instant transitions cut without blending" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 0] = []
+    let fired = [Option<CueEv>.None; 8]
+    assert m.advance(0.3, 1.0, true, cues, mut fired) == 0u64
+    m.request(Act.Attack, Transition.cut(), act_pose(Act.Idle, 0.3))
+    assert m.prev == Act.Attack && m.curr == Act.Attack
+    assert m.curr_time_s == 0.0 && m.prev_time_s == 0.0
+    assert m.blend_dur_s == 0.0 && m.blend_s == 0.0
+    assert !m.is_blending() && m.frozen_from.is_none() && m.blend_weight() == 1.0
+    let start = act_pose(Act.Attack, 0.0)
+    assert fx_bits_eq(m.sample(act_pose(Act.Idle, 0.0), start), start)
+    // Negative duration is treated as an instant cut too.
+    m.request(Act.Hit, Transition { duration_s: -1.0, ease: .Smooth, interrupt: .BlendFromCurrent }, start)
+    assert m.prev == Act.Hit && m.curr == Act.Hit && !m.is_blending()
+    assert m.frozen_from.is_none() && m.curr_time_s == 0.0
+    // Negative dt does not move time.
+    assert m.advance(-0.5, act_dur(Act.Hit), false, cues, mut fired) == 0u64
+    assert m.curr_time_s == 0.0
+    // Zero-duration clips keep phase at 0 and fire no cues.
+    let zcues: [Cue<CueEv>; 1] = [Cue.at(1.0, CueEv.A)]
+    assert m.advance(0.1, 0.0, false, zcues, mut fired) == 0u64
+    assert m.phase(0.0) == 0.0
+}
+
+test "incoming cues fire while the transition is still blending" {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 2] = [Cue.at(0.1, CueEv.A), Cue.at(0.9, CueEv.B)]
+    let fired = [Option<CueEv>.None; 8]
+    m.request(Act.Attack, Transition.over(1.0, .Linear), act_pose(Act.Idle, 0.0))
+    // 0.25 s into a 2.0 s clip -> phase 0.125 crosses the 0.1 cue, while the
+    // 1.0 s blend is only 25% done.
+    assert m.advance(0.25, act_dur(Act.Attack), false, cues, mut fired) == 1u64
+    assert is_ev(fired, 0u64, CueEv.A)
+    assert m.is_blending() && near(m.blend_weight(), 0.25, 1.0e-6)
+    // Advancing through the rest of the blend does not re-fire cue A.
+    assert m.advance(0.75, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert !m.is_blending()
+    // Cue B at phase 0.9 (t = 1.8 s) fires once the clip reaches it.
+    assert m.advance(0.8, act_dur(Act.Attack), false, cues, mut fired) == 1u64
+    assert is_ev(fired, 0u64, CueEv.B)
+    assert m.advance(0.5, act_dur(Act.Attack), false, cues, mut fired) == 0u64
+    assert m.curr_time_s == 2.0
+}
+
+test "cues fire once per crossing, including loop wrap-around" {
+    let fired = [Option<CueEv>.None; 8]
+
+    // Non-looping clip (2.0 s): cues at phases 0.25, 0.5, 1.0. A 0.5 s step
+    // is exactly 0.25 phase, so every step lands on a cue boundary.
+    let bounds: [Cue<CueEv>; 3] = [Cue.at(0.25, CueEv.A), Cue.at(0.5, CueEv.B), Cue.at(1.0, CueEv.C)]
+    let m0: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    assert m0.advance(0.5, 2.0, false, bounds, mut fired) == 1u64 // (0, 0.25] lands on A
+    assert is_ev(fired, 0u64, CueEv.A) && count_ev(fired, 1u64, CueEv.A) == 1u64
+    assert m0.advance(0.5, 2.0, false, bounds, mut fired) == 1u64 // (0.25, 0.5] lands on B
+    assert is_ev(fired, 0u64, CueEv.B) && count_ev(fired, 1u64, CueEv.B) == 1u64
+    assert m0.advance(0.5, 2.0, false, bounds, mut fired) == 0u64 // (0.5, 0.75]: no cue
+    assert m0.advance(0.5, 2.0, false, bounds, mut fired) == 1u64 // (0.75, 1.0] lands on C
+    assert is_ev(fired, 0u64, CueEv.C) && count_ev(fired, 1u64, CueEv.C) == 1u64
+    assert m0.advance(0.5, 2.0, false, bounds, mut fired) == 0u64 // clamped at end: no double fire
+    assert m0.advance(5.0, 2.0, false, bounds, mut fired) == 0u64
+    assert m0.curr_time_s == 2.0
+
+    // First step spanning several cues fires them in timeline order.
+    let mc: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    assert mc.advance(1.5, 2.0, false, bounds, mut fired) == 2u64 // (0, 0.75]: A then B
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.B)
+    assert mc.advance(0.5, 2.0, false, bounds, mut fired) == 1u64 // (0.75, 1.0]: C
+    assert is_ev(fired, 0u64, CueEv.C)
+    assert mc.advance(0.5, 2.0, false, bounds, mut fired) == 0u64 // no double fire at the end
+
+    // One giant step covering the whole clip fires every cue exactly once.
+    let md: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    assert md.advance(2.0, 2.0, false, bounds, mut fired) == 3u64
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.B) && is_ev(fired, 2u64, CueEv.C)
+    assert count_ev(fired, 3u64, CueEv.A) == 1u64
+    assert count_ev(fired, 3u64, CueEv.B) == 1u64
+    assert count_ev(fired, 3u64, CueEv.C) == 1u64
+
+    // Looping clip (1.0 s): a cue at phase 0.0 sits on the wrap boundary, so it
+    // fires with the cue at 1.0 when the clip wraps — and never twice per lap.
+    let ml: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let loop_cues: [Cue<CueEv>; 3] = [Cue.at(0.0, CueEv.A), Cue.at(0.5, CueEv.B), Cue.at(1.0, CueEv.C)]
+    assert ml.advance(0.6, 1.0, true, loop_cues, mut fired) == 1u64 // (0, 0.6]: B only
+    assert is_ev(fired, 0u64, CueEv.B)
+    assert near(ml.curr_time_s, 0.6, 1.0e-6)
+    assert ml.advance(0.4, 1.0, true, loop_cues, mut fired) == 2u64 // wrap: A (phase 0 -> 1) then C
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.C)
+    assert near(ml.curr_time_s, 0.0, 1.0e-6)
+    assert ml.advance(0.25, 1.0, true, loop_cues, mut fired) == 0u64 // (0, 0.25]: start cue not re-fired
+    assert ml.advance(0.3, 1.0, true, loop_cues, mut fired) == 1u64 // (0.25, 0.55]: B
+    assert is_ev(fired, 0u64, CueEv.B)
+    assert ml.advance(0.45, 1.0, true, loop_cues, mut fired) == 2u64 // (0.55, 1.0] wrap: A and C
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.C)
+    assert near(ml.curr_time_s, 0.0, 1.0e-6)
+
+    // Same step sequence collected into per-event totals over two laps.
+    let mt: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let total_a: u64 = 0u64
+    let total_b: u64 = 0u64
+    let total_c: u64 = 0u64
+    let steps: [f32; 5] = [0.6, 0.4, 0.25, 0.3, 0.45]
+    for s in steps {
+        let n = mt.advance(s, 1.0, true, loop_cues, mut fired)
+        total_a += count_ev(fired, n, CueEv.A)
+        total_b += count_ev(fired, n, CueEv.B)
+        total_c += count_ev(fired, n, CueEv.C)
+    }
+    assert total_a == 2u64 && total_b == 2u64 && total_c == 2u64
+
+    // A single step spanning two laps fires every cue once per lap, in order.
+    let mm: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    assert mm.advance(2.3, 1.0, true, loop_cues, mut fired) == 6u64
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.B) && is_ev(fired, 2u64, CueEv.C)
+    assert is_ev(fired, 3u64, CueEv.A) && is_ev(fired, 4u64, CueEv.B) && is_ev(fired, 5u64, CueEv.C)
+    assert near(mm.curr_time_s, 0.3, 1.0e-5)
+
+    // Rounding edge: dur = 1.5 with time landing one ulp below the boundary.
+    // p1 * dur rounds up to 1.5 in f32, but the clip must NOT wrap early: the
+    // stored time stays strictly below dur and the boundary cue fires on the
+    // next step exactly once.
+    let mr: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let rcues: [Cue<CueEv>; 2] = [Cue.at(0.5, CueEv.A), Cue.at(1.0, CueEv.C)]
+    assert mr.advance(1.4999999, 1.5, true, rcues, mut fired) == 1u64 // just below boundary: A only
+    assert is_ev(fired, 0u64, CueEv.A) && count_ev(fired, 1u64, CueEv.C) == 0u64
+    assert mr.curr_time_s < 1.5
+    assert near(mr.curr_time_s, 1.5, 1.0e-5)
+    assert mr.advance(0.001, 1.5, true, rcues, mut fired) == 1u64 // wrap: C fires once
+    assert is_ev(fired, 0u64, CueEv.C)
+    assert near(mr.curr_time_s, 0.001, 1.0e-5)
+    assert mr.advance(1.501, 1.5, true, rcues, mut fired) == 2u64 // crosses boundary: A (0.5) then C (1.0)
+    assert is_ev(fired, 0u64, CueEv.A) && is_ev(fired, 1u64, CueEv.C)
+    assert near(mr.curr_time_s, 0.0019999, 1.0e-4)
+
+    // Cues beyond the 8-slot array are truncated, and the return value is capped.
+    let many: [Cue<CueEv>; 12] = [
+        Cue.at(0.05, CueEv.A), Cue.at(0.1, CueEv.A), Cue.at(0.15, CueEv.A), Cue.at(0.2, CueEv.A),
+        Cue.at(0.25, CueEv.A), Cue.at(0.3, CueEv.A), Cue.at(0.35, CueEv.A), Cue.at(0.4, CueEv.A),
+        Cue.at(0.45, CueEv.A), Cue.at(0.5, CueEv.A), Cue.at(0.55, CueEv.A), Cue.at(0.6, CueEv.A),
+    ]
+    let mo: Machine<Act, SurfaceFx> = Machine.new(Act.Attack)
+    let n_many = mo.advance(2.0, 2.0, false, many, mut fired)
+    assert n_many == 8u64
+    assert count_ev(fired, n_many, CueEv.A) == 8u64
+}
+
+// ---------------------------------------------------------------------------
+// Layered composition
+// ---------------------------------------------------------------------------
+
+test "PoseStack composes base, masked upper and additive layers" {
+    let base = BonePose.identity()
+    base.rot[0] = v4(1.0, 0.0, 0.0, 0.0)
+    base.rot[3] = v4(0.0, 1.0, 0.0, 0.0)
+    base.rot[5] = v4(0.0, 0.0, 1.0, 0.0)
+    base.root = v4(2.0, 3.0, 4.0, 1.0)
+
+    let upper = BonePose.identity()
+    upper.rot[5] = v4(0.0, 0.0, 0.0, 1.0)
+    upper.rot[6] = v4(0.5, 0.5, 0.5, 0.5)
+    upper.rot[3] = v4(0.5, 0.5, 0.5, 0.5) // bone 3 is outside BONE_MASK_UPPER
+    upper.root = v4(99.0, 99.0, 99.0, 1.0)
+
+    // Additive layer is a delta pose: neutral identity quats (BonePose.zero)
+    // except bone 1 (180° about x), scaled by slerp at weight 0.5 below.
+    let add = BonePose.zero()
+    add.rot[1] = v4(1.0, 0.0, 0.0, 0.0)
+    add.root = v4(0.0, 0.5, 0.0, 0.0)
+
+    let stack = PoseStack.new(base).with_upper(upper, BONE_MASK_UPPER, 0.5).with_additive(add, 0.5)
+    let p = stack.compose()
+
+    // Bone 5: nlerp base 180°z -> identity at 0.5 = (0, 0, sin45°, cos45°);
+    // additive delta for bone 5 is neutral identity, so it stays.
+    assert v4_near(p.rot[5], v4(0.0, 0.0, 0.70710678, 0.70710678), 1.0e-6)
+    // Bone 6: nlerp identity -> (.5,.5,.5,.5) at 0.5, renormalized.
+    assert v4_near(p.rot[6], v4(0.28867513, 0.28867513, 0.28867513, 0.8660254), 1.0e-6)
+    // Bone 3: outside the upper mask and neutral additive -> base untouched.
+    assert v4_near(p.rot[3], base.rot[3], 1.0e-6)
+    // Bone 0: outside the mask, untouched.
+    assert v4_near(p.rot[0], base.rot[0], 1.0e-6)
+    // Bone 1: base identity (x) scaled 180°x delta at 0.5 = 90°x.
+    assert v4_near(p.rot[1], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    // Root: pinned to base (no BONE_MASK_ROOT), then + add.root * 0.5.
+    assert v4_near(p.root, v4(2.0, 3.25, 4.0, 1.0), 1.0e-6)
+
+    // Stateless compose_layers agrees bit-for-bit and empty layers are identity.
+    let q = PoseStack.compose_layers(base, upper, BONE_MASK_UPPER, 0.5, add, 0.5)
+    assert bone_bits_eq(p, q)
+    assert bone_bits_eq(PoseStack.new(base).compose(), base)
+    assert bone_bits_eq(PoseStack.new(base).with_upper(upper, BONE_MASK_UPPER, 0.0).compose(), base)
+    assert bone_bits_eq(PoseStack.new(base).with_additive(add, 0.0).compose(), base)
+
+    // Upper-body layer with the root bit also blends the root.
+    let rooted = PoseStack.new(base).with_upper(upper, BoneMask(BONE_MASK_UPPER | BONE_MASK_ROOT), 0.5).compose()
+    assert v4_near(rooted.root, v4(50.5, 51.0, 51.5, 1.0), 1.0e-5)
+    assert v4_near(rooted.rot[3], base.rot[3], 1.0e-6)
+    // Upper weight is clamped: > 1 saturates at the upper pose (plus additive 0).
+    let saturated = PoseStack.new(base).with_upper(upper, BONE_MASK_UPPER, 5.0).compose()
+    assert v4_near(saturated.rot[6], v4(0.5, 0.5, 0.5, 0.5), 1.0e-6)
+    assert v4_near(saturated.rot[5], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+    assert v4_near(saturated.rot[0], base.rot[0], 1.0e-6)
+}
+
+test "FxStack composes weighted and timed overlays" {
+    let base = SurfaceFx.wet()
+    let overlay = SurfaceFx.scorched()
+
+    let stack = FxStack.new(base).with_overlay(overlay, 0.25)
+    let out = stack.compose()
+    assert max_fx_diff(out, Blend.blend<SurfaceFx>(base, overlay, 0.25)) < 1.0e-6
+    // Zero weight returns the base bit-for-bit.
+    assert fx_bits_eq(FxStack.new(base).compose(), base)
+    // Overweight clamps to the overlay.
+    let clamped = FxStack.new(base).with_overlay(overlay, 5.0).compose()
+    assert max_fx_diff(clamped, overlay) < 1.0e-6
+    // Negative weight is ignored.
+    assert fx_bits_eq(FxStack.new(base).with_overlay(overlay, -1.0).compose(), base)
+    // Half weight of a status overlay (e.g. burning while bloodied).
+    let bleed = FxStack.new(SurfaceFx.bloodied()).with_overlay(SurfaceFx.cursed(), 0.5)
+    assert max_fx_diff(bleed.compose(), Blend.blend<SurfaceFx>(SurfaceFx.bloodied(), SurfaceFx.cursed(), 0.5)) < 1.0e-6
+
+    // Timed fade from full overlay (elapsed 0) to base (elapsed >= duration).
+    assert max_fx_diff(FxStack.compose_timed(base, overlay, 0.0, 0.4), overlay) < 1.0e-6
+    assert max_fx_diff(FxStack.compose_timed(base, overlay, 0.1, 0.4), Blend.blend<SurfaceFx>(base, overlay, 0.75)) < 1.0e-6
+    assert max_fx_diff(FxStack.compose_timed(base, overlay, 0.2, 0.4), Blend.blend<SurfaceFx>(base, overlay, 0.5)) < 1.0e-6
+    assert fx_bits_eq(FxStack.compose_timed(base, overlay, 0.4, 0.4), base)
+    assert fx_bits_eq(FxStack.compose_timed(base, overlay, 0.9, 0.4), base)
+    assert fx_bits_eq(FxStack.compose_timed(base, overlay, 0.1, 0.0), base)
+    assert fx_bits_eq(FxStack.compose_timed(base, overlay, 0.1, -0.5), base)
+    assert fx_bits_eq(FxStack.compose_timed(base, overlay, -0.1, 0.4), overlay)
+    // Hit flash overlay fades out monotonically in max-channel difference.
+    let prev = max_fx_diff(FxStack.compose_timed(base, SurfaceFx.flash(), 0.0, 0.3), base)
+    for i in 1..=10u64 {
+        let cur = max_fx_diff(FxStack.compose_timed(base, SurfaceFx.flash(), i.to_f32() * 0.03, 0.3), base)
+        assert cur <= prev + 1.0e-6
+        prev = cur
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blend spaces, inertializers, AnimPose
+// ---------------------------------------------------------------------------
+
+test "BlendSpace1D samples and clamps along one axis" {
+    let points: Vec<f32> = [0.0, 10.0, 20.0]
+    let poses: Vec<f32> = [0.0, 100.0, 300.0]
+    let bs = BlendSpace1D.new(points, poses)
+    assert bs.sample1d(0.0) == 0.0
+    assert bs.sample1d(10.0) == 100.0
+    assert bs.sample1d(20.0) == 300.0
+    assert near(bs.sample1d(5.0), 50.0, 1.0e-6)
+    assert near(bs.sample1d(15.0), 200.0, 1.0e-6)
+    assert bs.sample1d(-5.0) == 0.0
+    assert bs.sample1d(25.0) == 300.0
+
+    // Works over BonePose too (quaternion nlerp: 90° about x at midpoint).
+    let p0 = BonePose.identity()
+    let p1 = BonePose.identity()
+    p1.rot[0] = v4(1.0, 0.0, 0.0, 0.0)
+    let bpoints: Vec<f32> = [0.0, 1.0]
+    let bposes: Vec<BonePose> = [p0, p1]
+    let bbs = BlendSpace1D.new(bpoints, bposes)
+    assert v4_near(bbs.sample1d(0.5).rot[0], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(bbs.sample1d(-1.0).rot[0], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+}
+
+test "BlendSpace2D samples bilinearly and clamps to the grid" {
+    let xs: Vec<f32> = [0.0, 10.0]
+    let ys: Vec<f32> = [0.0, 10.0]
+    // Row-major y: (0,0)=0, (10,0)=100, (0,10)=200, (10,10)=300.
+    let grid: Vec<f32> = [0.0, 100.0, 200.0, 300.0]
+    let bs = BlendSpace2D.new(xs, ys, grid)
+    assert bs.sample2d(0.0, 0.0) == 0.0
+    assert bs.sample2d(10.0, 0.0) == 100.0
+    assert bs.sample2d(0.0, 10.0) == 200.0
+    assert bs.sample2d(10.0, 10.0) == 300.0
+    assert near(bs.sample2d(5.0, 5.0), 150.0, 1.0e-6)
+    assert near(bs.sample2d(5.0, 0.0), 50.0, 1.0e-6)
+    assert near(bs.sample2d(0.0, 5.0), 100.0, 1.0e-6)
+    assert bs.sample2d(-3.0, -3.0) == 0.0
+    assert bs.sample2d(99.0, 99.0) == 300.0
+
+    // Non-square grid: interior segment selection on both axes.
+    let xs2: Vec<f32> = [0.0, 1.0, 2.0]
+    let ys2: Vec<f32> = [0.0, 10.0]
+    let grid2: Vec<f32> = [0.0, 10.0, 20.0, 100.0, 110.0, 120.0]
+    let bs2 = BlendSpace2D.new(xs2, ys2, grid2)
+    assert near(bs2.sample2d(1.5, 5.0), 65.0, 1.0e-6)
+    assert near(bs2.sample2d(1.0, 10.0), 110.0, 1.0e-6)
+}
+
+test "Inertializer and InertializerFx glide exponentially toward targets" {
+    let target = BonePose.identity()
+    target.rot[0] = v4(1.0, 0.0, 0.0, 0.0) // 180° about x
+    target.root = v4(10.0, 0.0, 0.0, 0.0)
+
+    let iz = Inertializer.new(BonePose.identity(), 0.1)
+    // One half-life step: alpha = 1 - exp(-ln2) = 0.5 (nlerp midpoint).
+    let first = iz.update(target, 0.1)
+    assert v4_near(first.rot[0], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-5)
+    assert v4_near(first.root, v4(5.0, 0.0, 0.0, 0.0), 1.0e-5)
+    assert bone_bits_eq(iz.prev, first)
+    // Second half-life: 135° about x, root 7.5.
+    let second = iz.update(target, 0.1)
+    assert v4_near(second.rot[0], v4(0.92387953, 0.0, 0.0, 0.38268343), 1.0e-5)
+    assert v4_near(second.root, v4(7.5, 0.0, 0.0, 0.0), 1.0e-5)
+    // A long step converges onto the target.
+    let converged = iz.update(target, 10.0)
+    assert v4_near(converged.rot[0], target.rot[0], 1.0e-6)
+    assert v4_near(converged.root, target.root, 1.0e-6)
+
+    // snap() hard-seeds; zero dt (and zero half-life) snap on update.
+    iz.snap(BonePose.identity())
+    assert bone_bits_eq(iz.prev, BonePose.identity())
+    let snapped = iz.update(target, 0.0)
+    assert v4_near(snapped.rot[0], target.rot[0], 1.0e-6)
+    let iz2 = Inertializer.new(BonePose.identity(), 0.0)
+    assert v4_near(iz2.update(target, 0.016).root, target.root, 1.0e-6)
+
+    // SurfaceFx twin: half-life midpoint between clean and bloodied.
+    let fx = InertializerFx.new(SurfaceFx.clean(), 0.1)
+    let f1 = fx.update(SurfaceFx.bloodied(), 0.1)
+    let arr = f1.to_f32_array()
+    assert near(arr[0], 0.86, 1.0e-5) // (1.0 + 0.72) / 2
+    assert near(arr[4], 0.275, 1.0e-5) // (0.0 + 0.55) / 2
+    assert fx_bits_eq(fx.prev, f1)
+    fx.snap(SurfaceFx.clean())
+    assert fx_bits_eq(fx.prev, SurfaceFx.clean())
+    let f2 = fx.update(SurfaceFx.bloodied(), 0.0)
+    assert max_fx_diff(f2, SurfaceFx.bloodied()) < 1.0e-6
+}
+
+test "AnimPose blends bone, fx and morph together" {
+    let a = AnimPose.rest()
+    assert bone_bits_eq(a.bone, BonePose.identity())
+    assert fx_bits_eq(a.fx, SurfaceFx.clean())
+    assert std.simd.f32x4.lane(MorphWeights.intact().w, 0u64) == 0.0
+
+    let bb = BonePose.identity()
+    bb.rot[0] = v4(1.0, 0.0, 0.0, 0.0)
+    bb.root = v4(2.0, 0.0, 0.0, 0.0)
+    let b = AnimPose.new(bb, SurfaceFx.bloodied(), MorphWeights.cracked())
+    let half = Blend.blend<AnimPose>(a, b, 0.5)
+    assert v4_near(half.bone.rot[0], v4(0.70710678, 0.0, 0.0, 0.70710678), 1.0e-6)
+    assert v4_near(half.bone.root, v4(1.0, 0.0, 0.0, 0.0), 1.0e-6)
+    assert max_fx_diff(half.fx, Blend.blend<SurfaceFx>(a.fx, b.fx, 0.5)) < 1.0e-6
+    assert near(half.morph.to_f32_array()[0], 0.5, 1.0e-6)
+
+    // Endpoint identity through the composite blend.
+    let at0 = Blend.blend<AnimPose>(a, b, 0.0)
+    assert bone_bits_eq(at0.bone, a.bone)
+    assert fx_bits_eq(at0.fx, a.fx)
+}
+
+test "root_delta_pose extracts pure root motion" {
+    let p1 = BonePose.identity()
+    p1.root = v4(1.0, 2.0, 3.0, 0.0)
+    let p2 = BonePose.identity()
+    p2.rot[3] = v4(1.0, 0.0, 0.0, 0.0)
+    p2.root = v4(4.0, 1.0, 7.0, 1.0)
+
+    let d = root_delta_pose(p1, p2)
+    // Identity quats everywhere; root = b.root - a.root.
+    assert v4_near(d.rot[0], v4(0.0, 0.0, 0.0, 1.0), 0.0)
+    assert v4_near(d.rot[3], v4(0.0, 0.0, 0.0, 1.0), 0.0)
+    assert v4_near(d.root, v4(3.0, -1.0, 4.0, 1.0), 0.0)
+    // Layering the delta onto p1 reproduces p2's root exactly.
+    let moved = BonePose.add_delta(p1, d, 1.0)
+    assert v4_near(moved.root, p2.root, 0.0)
+    assert v4_near(moved.rot[3], v4(0.0, 0.0, 0.0, 1.0), 1.0e-6)
+}
+
+// ---------------------------------------------------------------------------
+// Determinism + zero-allocation hot path
+// ---------------------------------------------------------------------------
+
+test "deterministic replay produces bit-identical outputs" {
+    let ma: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let mb: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let cues: [Cue<CueEv>; 3] = [Cue.at(0.2, CueEv.A), Cue.at(0.55, CueEv.B), Cue.at(0.9, CueEv.C)]
+    let fa = [Option<CueEv>.None; 8]
+    let fb = [Option<CueEv>.None; 8]
+    let upper = test_upper_bone()
+    let add = test_add_bone()
+
+    for step in 0..160u64 {
+        let pa = ma.sample(act_pose(ma.prev, ma.prev_time_s), act_pose(ma.curr, ma.curr_time_s))
+        let pb = mb.sample(act_pose(mb.prev, mb.prev_time_s), act_pose(mb.curr, mb.curr_time_s))
+        assert fx_bits_eq(pa, pb)
+
+        let sel = step % 12u64
+        if sel == 2u64 {
+            let tr = Transition { duration_s: 0.4, ease: .Smoother, interrupt: .BlendFromCurrent }
+            ma.request(Act.Run, tr, pa)
+            mb.request(Act.Run, tr, pb)
+        } else if sel == 4u64 {
+            let tr = Transition {
+                duration_s: 0.3,
+                ease: Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+                interrupt: .Crossfade,
+            }
+            ma.request(Act.Attack, tr, pa)
+            mb.request(Act.Attack, tr, pb)
+        } else if sel == 6u64 {
+            let tr = Transition { duration_s: 0.25, ease: Ease.Spring { damping: 12.0, stiffness: 140.0 }, interrupt: .Queue }
+            ma.request(Act.Hit, tr, pa)
+            mb.request(Act.Hit, tr, pb)
+        } else if sel == 8u64 {
+            let tr = Transition { duration_s: 0.2, ease: .Smooth, interrupt: .Restart }
+            ma.request(Act.Windup, tr, pa)
+            mb.request(Act.Windup, tr, pb)
+        } else if sel == 10u64 {
+            let tr = Transition { duration_s: 0.0, ease: .Linear, interrupt: .BlendFromCurrent }
+            ma.request(Act.Strike, tr, pa)
+            mb.request(Act.Strike, tr, pb)
+        }
+        assert ma.curr == mb.curr && ma.prev == mb.prev
+        assert ma.queued.is_some() == mb.queued.is_some()
+        assert ma.frozen_from.is_some() == mb.frozen_from.is_some()
+
+        let dur = act_dur(ma.curr)
+        let loops = act_loops(ma.curr)
+        let na = ma.advance(0.016, dur, loops, cues, mut fa)
+        let nb = mb.advance(0.016, dur, loops, cues, mut fb)
+        assert na == nb
+        assert count_ev(fa, na, CueEv.A) == count_ev(fb, nb, CueEv.A)
+        assert count_ev(fa, na, CueEv.B) == count_ev(fb, nb, CueEv.B)
+        assert count_ev(fa, na, CueEv.C) == count_ev(fb, nb, CueEv.C)
+
+        let qa = ma.sample(act_pose(ma.prev, ma.prev_time_s), act_pose(ma.curr, ma.curr_time_s))
+        let qb = mb.sample(act_pose(mb.prev, mb.prev_time_s), act_pose(mb.curr, mb.curr_time_s))
+        assert fx_bits_eq(qa, qb)
+        assert ma.is_blending() == mb.is_blending()
+        assert ma.blend_weight() == mb.blend_weight()
+        assert ma.curr_time_s == mb.curr_time_s
+        assert ma.prev_time_s == mb.prev_time_s
+
+        let pka = ma.pack(1u32, 2u32, 0.5, dur)
+        let pkb = mb.pack(1u32, 2u32, 0.5, dur)
+        let wa = pka.encode_le_16()
+        let wb = pkb.encode_le_16()
+        for i in 0..16u64 {
+            assert wa[i] == wb[i]
+        }
+
+        let posa = PoseStack.compose_layers(pose_from_fx(qa), upper, BONE_MASK_UPPER, 0.6, add, 0.3)
+        let posb = PoseStack.compose_layers(pose_from_fx(qb), upper, BONE_MASK_UPPER, 0.6, add, 0.3)
+        assert bone_bits_eq(posa, posb)
+    }
+
+    // The scripted run really exercised transitions, queues and settled frames.
+    assert count_ev(fa, 0u64, CueEv.A) == 0u64
+    assert ma.curr == mb.curr
+}
+
+/// Executes every hot-path operation under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn hot_path(steps: u64) -> u64 {
+    let m: Machine<Act, SurfaceFx> = Machine.new(Act.Idle)
+    let mb: Machine<Act, BonePose> = Machine.new(Act.Idle)
+    let iz = Inertializer.new(BonePose.identity(), 0.08)
+    let izfx = InertializerFx.new(SurfaceFx.clean(), 0.08)
+    let cues: [Cue<CueEv>; 3] = [Cue.at(0.25, CueEv.A), Cue.at(0.6, CueEv.B), Cue.at(1.0, CueEv.C)]
+    let fired = [Option<CueEv>.None; 8]
+    let base = BonePose.identity()
+    let upper = test_upper_bone()
+    let add = test_add_bone()
+    let checksum: u64 = 0x9E37_79B9u64
+
+    for step in 0..steps {
+        let before = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+        let sel = step % 8u64
+        if sel == 1u64 {
+            let tr = Transition { duration_s: 0.3, ease: .Smoother, interrupt: .BlendFromCurrent }
+            m.request(Act.Run, tr, before)
+        } else if sel == 3u64 {
+            let tr = Transition {
+                duration_s: 0.25,
+                ease: Ease.Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+                interrupt: .Crossfade,
+            }
+            m.request(Act.Attack, tr, before)
+        } else if sel == 5u64 {
+            let tr = Transition { duration_s: 0.15, ease: Ease.Spring { damping: 12.0, stiffness: 120.0 }, interrupt: .Queue }
+            m.request(Act.Hit, tr, before)
+        } else if sel == 7u64 {
+            let tr = Transition { duration_s: 0.2, ease: .Smooth, interrupt: .Restart }
+            m.request(Act.Windup, tr, before)
+        }
+        let dur = act_dur(m.curr)
+        let n = m.advance(0.016, dur, act_loops(m.curr), cues, mut fired)
+        let after = m.sample(act_pose(m.prev, m.prev_time_s), act_pose(m.curr, m.curr_time_s))
+        let pk = m.pack(1u32, 2u32, 0.5, dur)
+        let wire = pk.encode_le_16()
+        let stack = PoseStack.new(base).with_upper(upper, BONE_MASK_UPPER, 0.6).with_additive(add, 0.3)
+        let pose = stack.compose()
+        let fx = FxStack.new(after).with_overlay(SurfaceFx.flash(), 0.3).compose()
+        let fx_t = FxStack.compose_timed(after, SurfaceFx.scorched(), 0.04, 0.2)
+        let arr = fx.to_f32_array()
+        let arr_t = fx_t.to_f32_array()
+        let r0 = std.simd.f32x4.lane(pose.root, 0u64)
+        checksum = checksum ^ ((arr[3].to_bits().to_u64() << 32) | arr[8].to_bits().to_u64())
+        checksum = checksum.wrapping_add(n)
+        checksum = checksum.wrapping_add(wire[0].to_u64() + wire[8].to_u64())
+        checksum = checksum.wrapping_add(arr_t[5].to_bits().to_u64())
+        checksum = checksum.wrapping_add(r0.to_bits().to_u64())
+        // BonePose machine + inertializers + AnimPose stay on the hot path.
+        let before_b = mb.sample(base, upper)
+        if sel == 2u64 {
+            let trb = Transition { duration_s: 0.3, ease: .Smooth, interrupt: .BlendFromCurrent }
+            mb.request(Act.Run, trb, before_b)
+        } else if sel == 6u64 {
+            let trb = Transition { duration_s: 0.2, ease: .Linear, interrupt: .Crossfade }
+            mb.request(Act.Attack, trb, before_b)
+        }
+        let nb = mb.advance(0.016, act_dur(mb.curr), act_loops(mb.curr), cues, mut fired)
+        let after_b = mb.sample(base, upper)
+        let smoothed = iz.update(after_b, 0.016)
+        let smoothed_fx = izfx.update(after, 0.016)
+        let anim_pose = AnimPose.new(smoothed, smoothed_fx, MorphWeights.intact())
+        let blended_pose = Blend.blend<AnimPose>(anim_pose, AnimPose.rest(), 0.3)
+        let pkb = mb.pack_cached(1u32, 2u32)
+        let wireb = pkb.encode_le_16()
+        checksum = checksum.wrapping_add(nb)
+        checksum = checksum.wrapping_add(wireb[0].to_u64() + wireb[2].to_u64() + wireb[8].to_u64())
+        checksum = checksum.wrapping_add(std.simd.f32x4.lane(smoothed.root, 1u64).to_bits().to_u64())
+        checksum = checksum.wrapping_add(smoothed_fx.to_f32_array()[4].to_bits().to_u64())
+        checksum = checksum.wrapping_add(std.simd.f32x4.lane(blended_pose.bone.root, 2u64).to_bits().to_u64())
+    }
+    checksum
+}
+
+test "hot path uses zero heap allocations" {
+    let a = hot_path(64u64)
+    let b = hot_path(64u64)
+    assert a == b
+    assert a != 0u64
+}

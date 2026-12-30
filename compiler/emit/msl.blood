@@ -1,0 +1,2418 @@
+/// Metal Shading Language backend with resource threading, struct pad reconciliation,
+/// array-wrapper structs, and Phase 2 compute support.
+namespace shader_emit
+
+// ── MSL Type Spelling ────────────────────────────────────────────────────────
+
+pub fn msl_scalar_type(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "bool".clone()
+        .F32 => "float".clone()
+        .I32 => "int".clone()
+        .U32 => "uint".clone()
+    }
+}
+
+pub fn msl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+    let base = if s == .Bool { "bool" } else if s == .F32 { "float" } else if s == .I32 { "int" } else { "uint" }
+    if width <= 1u32 { return base.clone() }
+    "${base}${fmt_u32(width)}"
+}
+
+pub fn msl_type_tag(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "void".clone()
+        .Scalar(.Bool) => "b".clone()
+        .Scalar(.F32) => "f32".clone()
+        .Scalar(.I32) => "i32".clone()
+        .Scalar(.U32) => "u32".clone()
+        .Vec { lane, width } => {
+            let c = if lane == .Bool { "b" } else if lane == .F32 { "f" } else if lane == .I32 { "i" } else { "u" }
+            "v${fmt_u32(width.to_u32())}${c}"
+        }
+        .Mat { cols, rows, lane: _ } => "m${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}f"
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "A${msl_type_tag(m, elem)}_${fmt_u32(n)}"
+                .None => "AD${msl_type_tag(m, elem)}"
+            }
+        }
+        .Struct(sid) => "S_${mangle(m.structs[sid.index.to_u64()].name, .Msl)}"
+        .Texture { .. } => "T".clone()
+        .Sampler { .. } => "S".clone()
+        .Atomic(s) => "at${msl_scalar_type(s)}"
+    }
+}
+
+pub fn msl_array_wrapper_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    match m.types[ty.index.to_u64()].kind {
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "ShArr_${msl_type_tag(m, elem)}_${fmt_u32(n)}"
+                .None => "ShArr_${msl_type_tag(m, elem)}_dyn"
+            }
+        }
+        _ => "ShArr_unknown".clone(),
+    }
+}
+
+pub fn msl_tex_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    match m.types[ty.index.to_u64()].kind {
+        .Texture { dim, arrayed, depth, sampled: _ } => {
+            if depth {
+                match dim {
+                    .D2 => if arrayed { "depth2d_array<float>".clone() } else { "depth2d<float>".clone() }
+                    .Cube => "depthcube<float>".clone()
+                    _ => "depth2d<float>".clone(),
+                }
+            } else {
+                match dim {
+                    .D1 => "texture2d<float>".clone()
+                    .D2 => if arrayed { "texture2d_array<float>".clone() } else { "texture2d<float>".clone() }
+                    .D3 => "texture3d<float>".clone()
+                    .Cube => "texturecube<float>".clone()
+                }
+            }
+        }
+        _ => "texture2d<float>".clone(),
+    }
+}
+
+pub fn msl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "void".clone()
+        .Scalar(s) => msl_scalar_type(s)
+        .Vec { lane, width } => msl_vec_type(lane, width.to_u32())
+        .Mat { cols, rows, lane: _ } => "float${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}"
+        .Array { elem: _, len } => {
+            match len {
+                .Some(_) => msl_array_wrapper_name(m, ty)
+                .None => "void*".clone()
+            }
+        }
+        .Struct(sid) => mangle(m.structs[sid.index.to_u64()].name, .Msl)
+        .Texture { .. } => msl_tex_type(m, ty)
+        .Sampler { .. } => "sampler".clone()
+        .Atomic(s) => match s {
+            .I32 => "metal::atomic_int".clone()
+            _ => "metal::atomic_uint".clone()
+        }
+    }
+}
+
+pub fn msl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+    "${msl_type_name(m, ty)} ${name}"
+}
+
+pub fn msl_scalar_zero(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "false".clone()
+        .F32 => "0.0".clone()
+        .I32 => "0".clone()
+        .U32 => "0u".clone()
+    }
+}
+
+pub fn msl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "".clone()
+        .Scalar(s) => msl_scalar_zero(s)
+        .Vec { lane, width } => {
+            let out = msl_vec_type(lane, width.to_u32())
+            out.push("(")
+            out.push(msl_scalar_zero(lane))
+            out.push(")")
+            out
+        }
+        .Mat { cols, rows, lane: _ } => "float${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}(0.0)"
+        .Array { elem: _, len } => {
+            match len {
+                .Some(_) => "${msl_array_wrapper_name(m, ty)}{}",
+                .None => "0u".clone()
+            }
+        }
+        .Struct(sid) => "${mangle(m.structs[sid.index.to_u64()].name, .Msl)}{}"
+        .Texture { .. } => "{}".clone()
+        .Sampler { .. } => "{}".clone()
+        .Atomic(_) => "0u".clone()
+    }
+}
+
+// ── Natural MSL Layout & Plan Computation ────────────────────────────────────
+
+fn ru32(x: u32, a: u32) -> u32 {
+    if a <= 1u32 { return x }
+    ((x + a - 1u32) / a) * a
+}
+
+fn is_msl_layout_rule(r: shader_ir.LayoutRule) -> bool {
+    match r {
+        .Std140 | .Std430 | .WgslUniform => true
+        _ => false,
+    }
+}
+
+pub fn msl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Scalar(.Bool) => 1u32
+        .Scalar(_) => 4u32
+        .Vec { lane, width } => {
+            let base = if lane == .Bool { 1u32 } else { 4u32 }
+            let w = width.to_u32()
+            if w <= 1u32 { return base }
+            if w == 2u32 { return base * 2u32 }
+            base * 4u32
+        }
+        .Mat { cols: _, rows, lane: _ } => {
+            if rows <= 1u8 { 4u32 } else if rows == 2u8 { 8u32 } else { 16u32 }
+        }
+        .Array { elem, len: _ } => msl_nat_align(m, elem)
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let a = 1u32
+            for f in sd.fields {
+                let fa = msl_nat_align(m, f.ty)
+                if fa > a { a = fa }
+            }
+            a
+        }
+        .Atomic(_) => 4u32
+        _ => 4u32
+    }
+}
+
+pub fn msl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Scalar(.Bool) => 1u32
+        .Scalar(_) => 4u32
+        .Vec { lane, width } => {
+            let base = if lane == .Bool { 1u32 } else { 4u32 }
+            let w = width.to_u32()
+            if w <= 1u32 { return base }
+            if w == 2u32 { return base * 2u32 }
+            base * 4u32
+        }
+        .Mat { cols, rows, lane: _ } => {
+            let col = if rows <= 1u8 { 4u32 } else if rows == 2u8 { 8u32 } else { 16u32 }
+            cols.to_u32() * col
+        }
+        .Array { elem, len } => {
+            let stride = ru32(msl_nat_size(m, elem), msl_nat_align(m, elem))
+            match len {
+                .Some(n) => stride * n,
+                .None => stride
+            }
+        }
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let cur = 0u32
+            for f in sd.fields {
+                let fa = msl_nat_align(m, f.ty)
+                let off = ru32(cur, fa)
+                cur = off + msl_nat_size(m, f.ty)
+            }
+            let a = msl_nat_align(m, ty)
+            ru32(cur, a)
+        }
+        .Atomic(_) => 4u32
+        _ => 0u32
+    }
+}
+
+fn msl_nat_struct_align(m: shader_ir.Module, sd: shader_ir.StructDef) -> u32 {
+    let a = 1u32
+    for f in sd.fields {
+        let fa = msl_nat_align(m, f.ty)
+        if fa > a { a = fa }
+    }
+    a
+}
+
+fn std430_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Vec { lane: _, width } => if width == 3u8 { 16u32 } else if width == 2u8 { 8u32 } else if width == 4u8 { 16u32 } else { 4u32 },
+        .Array { elem, len: _ } => std430_align(m, elem),
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let a = 1u32
+            for f in sd.fields {
+                let fa = std430_align(m, f.ty)
+                if fa > a { a = fa }
+            }
+            a
+        }
+        .Mat { rows, .. } => {
+            if rows <= 1u8 { 4u32 } else if rows == 2u8 { 8u32 } else { 16u32 }
+        }
+        _ => 4u32,
+    }
+}
+
+fn msl_is_packed_float3(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Vec { lane: .F32, width: 3u8 } => true,
+        _ => false,
+    }
+}
+
+/// Compute MSL struct layout plans directly from `shader_ir.Module` field offsets/sizes.
+/// Layout-rule structs get explicit `char _sh_pad[k]` members and `metal::packed_float3`
+/// where needed; value structs keep natural MSL layout.
+pub fn auto_msl_plans(m: shader_ir.Module) -> Vec<shader_ir.MslStructPlan> {
+    let plans: Vec<shader_ir.MslStructPlan> = []
+    for i in 0..m.structs.len() {
+        let sd = m.structs[i]
+        let plan = shader_ir.MslStructPlan {}
+        if is_msl_layout_rule(sd.rule) {
+            let end = 0u32
+            for f in sd.fields {
+                let target = f.offset
+                let pad = if target > end { target - end } else { 0u32 }
+                let pf3 = msl_is_packed_float3(m, f.ty) && f.size == 12u32
+                let esize = if pf3 { 12u32 } else { msl_nat_size(m, f.ty) }
+                plan.fields.push(shader_ir.MslFieldPlan {
+                    pad_before: pad, use_packed_float3: pf3, offset: target, emitted_size: esize,
+                })
+                let ne = target + esize
+                if ne > end { end = ne }
+            }
+            let canon_end = 0u32
+            for f in sd.fields {
+                let fe = f.offset + f.size
+                if fe > canon_end { canon_end = fe }
+            }
+            let align_target = if sd.rule == .Std140 || sd.rule == .WgslUniform { 16u32 }
+                else if sd.rule == .Std430 {
+                    let a = 4u32
+                    for f in sd.fields {
+                        let fa = std430_align(m, f.ty)
+                        if fa > a { a = fa }
+                    }
+                    a
+                } else { msl_nat_struct_align(m, sd) }
+            let mut_total = ru32(canon_end, align_target)
+            if end > mut_total { mut_total = end }
+            let tail = if mut_total > end { mut_total - end } else { 0u32 }
+            plan.tail_pad = tail
+            plan.total_size = end + tail
+        } else {
+            let cur = 0u32
+            for f in sd.fields {
+                let a = msl_nat_align(m, f.ty)
+                let off = ru32(cur, a)
+                let sz = msl_nat_size(m, f.ty)
+                plan.fields.push(shader_ir.MslFieldPlan {
+                    pad_before: 0u32, use_packed_float3: false, offset: off, emitted_size: sz,
+                })
+                cur = off + sz
+            }
+            let al = msl_nat_struct_align(m, sd)
+            plan.total_size = ru32(cur, al)
+        }
+        plans.push(plan)
+    }
+    plans
+}
+
+// ── Const Value Spelling ─────────────────────────────────────────────────────
+
+fn msl_const_scalar(cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        _ => "0".clone()
+    }
+}
+
+fn msl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => fmt_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        .Vec(items) => {
+            let out = msl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(msl_const_scalar(items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Mat(items) => {
+            let col_ty = match m.types[ty.index.to_u64()].kind {
+                .Mat { cols: _, rows, lane: _ } => msl_vec_type(.F32, rows.to_u32()),
+                _ => "float4".clone(),
+            }
+            let out = msl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(col_ty.clone())
+                out.push("(")
+                match items[i] {
+                    .Vec(comps) => {
+                        let j = 0u64
+                        while j < comps.len() {
+                            if j > 0u64 { out.push(", ") }
+                            out.push(msl_const_scalar(comps[j]))
+                            j += 1u64
+                        }
+                    }
+                    _ => out.push(msl_const_scalar(items[i])),
+                }
+                out.push(")")
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Array(items) => {
+            let elem = match m.types[ty.index.to_u64()].kind {
+                .Array { elem, len: _ } => elem,
+                _ => ty,
+            }
+            let out = msl_array_wrapper_name(m, ty)
+            out.push("{ { ")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(msl_const_value(m, elem, items[i]))
+                i += 1u64
+            }
+            out.push(" } }")
+            out
+        }
+        .Struct(items) => {
+            let sid = match m.types[ty.index.to_u64()].kind {
+                .Struct(sid) => sid,
+                _ => return "{}".clone(),
+            }
+            let sd = m.structs[sid.index.to_u64()]
+            let out = mangle(sd.name, .Msl)
+            out.push("{ ")
+            let i = 0u64
+            while i < items.len() && i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(msl_const_value(m, sd.fields[i].ty, items[i]))
+                i += 1u64
+            }
+            out.push(" }")
+            out
+        }
+    }
+}
+
+// ── Array Representation Queries ─────────────────────────────────────────────
+
+/// Whether an array-typed expression is a raw C array / pointer (storage & workgroup
+/// globals, and fields of layout structs) rather than a wrapper struct value.
+fn msl_array_raw(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Global(gid) => {
+            let sp = m.globals[gid.index.to_u64()].space
+            match sp {
+                .Storage | .Workgroup => true,
+                _ => false,
+            }
+        }
+        .Field { base, field: _ } => {
+            let bty = m.exprs[base.index.to_u64()].ty
+            match type_struct_sid(m, bty) {
+                .Some(sid) => is_msl_layout_rule(m.structs[sid.index.to_u64()].rule),
+                .None => false,
+            }
+        }
+        .Index { base, index: _ } => msl_array_raw(m, base),
+        _ => false,
+    }
+}
+
+fn msl_expr_is_pure(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
+    // Cheap, side-effect-free shapes only: conversion repeats the expression per element.
+    match m.exprs[e.index.to_u64()].kind {
+        .Local(_) => true
+        .Global(_) => true
+        .Const(_) => true
+        .Literal(_) => true
+        .Zero => true
+        .Field { .. } => true
+        .Index { .. } => true
+        .Swizzle { .. } => true
+        .Construct { .. } => true
+        _ => false,
+    }
+}
+
+/// Emit `e` converted between the wrapped-array representation
+/// (`ShArr_... { inner[N] }`, locals/value structs) and the raw C-array
+/// representation (fields of layout-rule structs, storage/workgroup globals)
+/// when the target wants the other one (C9). No-op for non-arrays, matching
+/// representations, runtime-sized arrays, and effectful expressions.
+fn msl_emit_array_value(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, e: shader_ir.ExprId, target_ty: shader_ir.TypeId, want_raw: bool, mut w: Writer) {
+    let an = match m.types[target_ty.index.to_u64()].kind {
+        .Array { elem: _, len } => match len {
+            .Some(n) => n,
+            .None => 0u32,
+        },
+        _ => 0u32,
+    }
+    if an == 0u32 || !type_is_array(m, target_ty) || msl_array_raw(m, e) == want_raw || !msl_expr_is_pure(m, e) {
+        msl_expr(m, plans, f, e, mut w)
+        return
+    }
+    if want_raw {
+        w.push("{ ")
+        for i in 0..an {
+            if i > 0u32 { w.push(", ") }
+            w.push("(")
+            msl_expr(m, plans, f, e, mut w)
+            w.push(").inner[${fmt_u32(i)}u]")
+        }
+        w.push(" }")
+    } else {
+        w.push("${msl_array_wrapper_name(m, target_ty)}{ { ")
+        for i in 0..an {
+            if i > 0u32 { w.push(", ") }
+            w.push("(")
+            msl_expr(m, plans, f, e, mut w)
+            w.push(")[${fmt_u32(i)}u]")
+        }
+        w.push(" } }")
+    }
+}
+
+fn msl_local_is_byref_param(f: shader_ir.Function, id: shader_ir.LocalId) -> bool {
+    match param_index_of(f, id) {
+        .Some(pi) => f.params[pi.to_u64()].by_ref,
+        .None => false,
+    }
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+fn msl_swz_char(p: u8) -> str {
+    match p {
+        0u8 => "x".clone()
+        1u8 => "y".clone()
+        2u8 => "z".clone()
+        _ => "w".clone()
+    }
+}
+
+fn msl_swizzle_chars(parts: Vec<u8>) -> str {
+    let out = ""
+    for p in parts { out.push(msl_swz_char(p)) }
+    out
+}
+
+fn msl_global_ident(m: shader_ir.Module, gid: shader_ir.GlobalId) -> str {
+    mangle(m.globals[gid.index.to_u64()].name, .Msl)
+}
+
+fn msl_emit_res_params(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer, mut first: bool) {
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        let name = mangle(g.name, .Msl)
+        match g.space {
+            .Uniform => {
+                if !first { w.push(", ") }
+                first = false
+                w.push("constant ${msl_type_name(m, g.ty)}& ${name}")
+            }
+            .Storage => {
+                if !first { w.push(", ") }
+                first = false
+                let elem = match m.types[g.ty.index.to_u64()].kind {
+                    .Array { elem, len: _ } => elem,
+                    _ => g.ty,
+                }
+                let q = if g.access == .Read { "const " } else { "" }
+                w.push("device ${q}${msl_type_name(m, elem)}* ${name}")
+            }
+            .Handle => {
+                if !first { w.push(", ") }
+                first = false
+                match m.types[g.ty.index.to_u64()].kind {
+                    .Sampler { .. } => w.push("sampler ${name}"),
+                    _ => w.push("${msl_tex_type(m, g.ty)} ${name}"),
+                }
+            }
+            .Private => {
+                if !first { w.push(", ") }
+                first = false
+                w.push("thread ${msl_type_name(m, g.ty)}& ${name}")
+            }
+            .Workgroup => {
+                if !first { w.push(", ") }
+                first = false
+                match m.types[g.ty.index.to_u64()].kind {
+                    .Array { elem, len: _ } => w.push("threadgroup ${msl_type_name(m, elem)}* ${name}"),
+                    _ => w.push("threadgroup ${msl_type_name(m, g.ty)}& ${name}"),
+                }
+            }
+        }
+    }
+}
+
+fn msl_emit_res_args(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.globals.len() {
+        if needs.globals[i] {
+            w.push(", ")
+            w.push(msl_global_ident(m, shader_ir.GlobalId { index: i.to_u32() }))
+        }
+    }
+}
+
+fn msl_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    let cf = m.funcs[func.index.to_u64()]
+    let is_entry = cf.stage is .Some(_)
+    if is_entry {
+        w.push("sh_entry_${cf.name}")
+    } else {
+        w.push(mangle(cf.name, .Msl))
+    }
+    w.push("(")
+    let i = 0u64
+    while i < args.len() {
+        if i > 0u64 { w.push(", ") }
+        msl_expr(m, plans, f, args[i], mut w)
+        i += 1u64
+    }
+    let cneeds = compute_reachable(m, func)
+    msl_emit_res_args(m, cneeds, mut w)
+    w.push(")")
+}
+
+pub fn msl_expr(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Local(id) => w.push(mangle(local_name_raw(f, id), .Msl)),
+        .Global(gid) => w.push(msl_global_ident(m, gid)),
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Msl)),
+        .Field { base, field } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            let bsid = type_struct_sid(m, base_ty)
+            msl_expr(m, plans, f, base, mut w)
+            let arrow = match m.exprs[base.index.to_u64()].kind {
+                .Global(gid) => {
+                    let g = m.globals[gid.index.to_u64()]
+                    g.space == .Storage && !type_is_array(m, g.ty)
+                }
+                _ => false,
+            }
+            w.push(if arrow { "->" } else { "." })
+            match bsid {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    if field.to_u64() < sd.fields.len() {
+                        w.push(mangle(sd.fields[field.to_u64()].name, .Msl))
+                    }
+                }
+                .None => w.push("_f${fmt_u32(field)}"),
+            }
+        }
+        .Swizzle { base, parts } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            msl_expr(m, plans, f, base, mut w)
+            if type_is_vec(m, base_ty) {
+                w.push(".")
+                w.push(msl_swizzle_chars(parts))
+            }
+        }
+        .Index { base, index } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            w.push("(")
+            msl_expr(m, plans, f, base, mut w)
+            w.push(")")
+            if type_is_array(m, base_ty) && !msl_array_raw(m, base) {
+                w.push(".inner")
+            }
+            w.push("[")
+            msl_expr(m, plans, f, index, mut w)
+            w.push("]")
+        }
+        .Call { func, args } => msl_call(m, plans, f, func, args, mut w),
+        .Intrinsic { which, args } => msl_intrinsic(m, plans, f, ex.ty, which, args, mut w),
+        .Convert { value, from, kind } => msl_convert(m, plans, f, value, from, ex.ty, kind, mut w),
+        .Construct { kind, args } => msl_construct(m, plans, f, kind, args, ex.ty, mut w),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            msl_expr(m, plans, f, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => msl_binary(m, plans, f, op, lhs, rhs, ex.ty, mut w),
+        .Select { cond, accept, reject } => {
+            w.push("metal::select(")
+            msl_expr(m, plans, f, accept, mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, reject, mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, cond, mut w)
+            w.push(")")
+        }
+        .Zero => w.push(msl_zero(m, ex.ty)),
+    }
+}
+
+fn msl_binary(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+    let lhs_ty = m.exprs[lhs.index.to_u64()].ty
+    let rhs_ty = m.exprs[rhs.index.to_u64()].ty
+    match op {
+        .Rem => {
+            let lane = type_lane(m, result_ty)
+            let width = type_vec_width(m, result_ty)
+            if lane == .F32 {
+                w.push("metal::fmod(")
+                msl_expr(m, plans, f, lhs, mut w)
+                w.push(", ")
+                msl_expr(m, plans, f, rhs, mut w)
+                w.push(")")
+            } else if width > 1u32 {
+                w.push("((")
+                msl_expr(m, plans, f, lhs, mut w)
+                w.push(") - (")
+                msl_expr(m, plans, f, rhs, mut w)
+                w.push(") * ((")
+                msl_expr(m, plans, f, lhs, mut w)
+                w.push(") / (")
+                msl_expr(m, plans, f, rhs, mut w)
+                w.push(")))")
+            } else if lane == .I32 {
+                w.push("sh_imod(")
+                msl_expr(m, plans, f, lhs, mut w)
+                w.push(", ")
+                msl_expr(m, plans, f, rhs, mut w)
+                w.push(")")
+            } else {
+                w.push("sh_umod(")
+                msl_expr(m, plans, f, lhs, mut w)
+                w.push(", ")
+                msl_expr(m, plans, f, rhs, mut w)
+                w.push(")")
+            }
+            return
+        }
+        _ => {}
+    }
+    if op == .Shl || op == .Shr {
+        let mask = if type_lane(m, rhs_ty) == .U32 { "31u".clone() } else { "31".clone() }
+        w.push("((")
+        msl_expr(m, plans, f, lhs, mut w)
+        w.push(if op == .Shl { ") << ((" } else { ") >> ((" })
+        msl_expr(m, plans, f, rhs, mut w)
+        w.push(") & ${mask}))")
+        return
+    }
+    let lhs_bool = type_is_bool_scalar(m, lhs_ty)
+    let sep = match op {
+        .Add => " + "
+        .Sub => " - "
+        .Mul => " * "
+        .Div => " / "
+        .And => if lhs_bool { " && " } else { " & " }
+        .Or => if lhs_bool { " || " } else { " | " }
+        .Xor => if lhs_bool { " != " } else { " ^ " }
+        .Eq => " == "
+        .Ne => " != "
+        .Lt => " < "
+        .Le => " <= "
+        .Gt => " > "
+        .Ge => " >= "
+        .LogicalAnd => " && "
+        .LogicalOr => " || "
+        _ => " + "
+    }
+    w.push("(")
+    msl_expr(m, plans, f, lhs, mut w)
+    w.push(sep)
+    msl_expr(m, plans, f, rhs, mut w)
+    w.push(")")
+}
+
+fn msl_convert(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, value: shader_ir.ExprId, from: shader_ir.TypeId, to: shader_ir.TypeId, kind: shader_ir.ConvertKind, mut w: Writer) {
+    if from == to {
+        msl_expr(m, plans, f, value, mut w)
+        return
+    }
+    if kind == .Bitcast {
+        w.push("as_type<${msl_type_name(m, to)}>(")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
+        return
+    }
+    let fl = type_lane(m, from)
+    let tl = type_lane(m, to)
+    let width = type_vec_width(m, to)
+    if fl == .F32 && tl == .U32 {
+        if width <= 1u32 {
+            w.push("sh_f2u32(")
+            msl_expr(m, plans, f, value, mut w)
+            w.push(")")
+        } else {
+            w.push("${msl_vec_type(.U32, width)}(")
+            let i = 0u32
+            while i < width {
+                if i > 0u32 { w.push(", ") }
+                w.push("sh_f2u32((")
+                msl_expr(m, plans, f, value, mut w)
+                w.push(").${msl_swz_char(i.to_u8())})")
+                i += 1u32
+            }
+            w.push(")")
+        }
+        return
+    }
+    if fl == .F32 && tl == .I32 {
+        if width <= 1u32 {
+            w.push("sh_f2i32(")
+            msl_expr(m, plans, f, value, mut w)
+            w.push(")")
+        } else {
+            w.push("${msl_vec_type(.I32, width)}(")
+            let i = 0u32
+            while i < width {
+                if i > 0u32 { w.push(", ") }
+                w.push("sh_f2i32((")
+                msl_expr(m, plans, f, value, mut w)
+                w.push(").${msl_swz_char(i.to_u8())})")
+                i += 1u32
+            }
+            w.push(")")
+        }
+        return
+    }
+    w.push(msl_type_name(m, to))
+    w.push("(")
+    msl_expr(m, plans, f, value, mut w)
+    w.push(")")
+}
+
+fn msl_struct_ctor_args(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, sid: shader_ir.StructId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    let plan = plans[sid.index.to_u64()]
+    let sd = m.structs[sid.index.to_u64()]
+    let k = 0u64
+    while k < sd.fields.len() {
+        if k < args.len() {
+            if plan.fields[k].pad_before > 0u32 { w.push("{0}, ") }
+            let want_raw = is_msl_layout_rule(sd.rule) && type_is_array(m, sd.fields[k].ty)
+            msl_emit_array_value(m, plans, f, args[k], sd.fields[k].ty, want_raw, mut w)
+        } else {
+            if plan.fields[k].pad_before > 0u32 { w.push("{0}, ") }
+            w.push(msl_zero(m, sd.fields[k].ty))
+        }
+        if k + 1u64 < sd.fields.len() || plan.tail_pad > 0u32 { w.push(", ") }
+        k += 1u64
+    }
+    if plan.tail_pad > 0u32 { w.push("{0}") }
+}
+
+fn msl_construct(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+    match kind {
+        .Vector | .Matrix => {
+            w.push(msl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                msl_expr(m, plans, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Array => {
+            w.push(msl_array_wrapper_name(m, result_ty))
+            if args.len() == 0u64 {
+                w.push("{}")
+            } else {
+                w.push("{ { ")
+                let i = 0u64
+                while i < args.len() {
+                    if i > 0u64 { w.push(", ") }
+                    msl_expr(m, plans, f, args[i], mut w)
+                    i += 1u64
+                }
+                w.push(" } }")
+            }
+        }
+        .Struct(sid) => {
+            w.push(mangle(m.structs[sid.index.to_u64()].name, .Msl))
+            w.push("{ ")
+            msl_struct_ctor_args(m, plans, f, sid, args, mut w)
+            w.push(" }")
+        }
+    }
+}
+
+// ── Intrinsics ───────────────────────────────────────────────────────────────
+
+fn msl_named_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+    w.push(name)
+    w.push("(")
+    let i = from
+    while i < args.len() {
+        if i > from { w.push(", ") }
+        msl_expr(m, plans, f, args[i], mut w)
+        i += 1u64
+    }
+    w.push(")")
+}
+
+fn msl_tex_sampler_idx(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+    if args.len() >= 3u64 && type_is_sampler(m, m.exprs[args[1u64].index.to_u64()].ty) { return 1u64 }
+    0u64
+}
+
+fn msl_emit_sampler(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, si: u64, mut w: Writer) {
+    if si == 0u64 {
+        w.push("metal::sampler()")
+    } else {
+        msl_expr(m, plans, f, args[si], mut w)
+    }
+}
+
+fn msl_emit_uv(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) -> u64 {
+    // Returns 1 if an explicit layer argument was consumed after coords, else 0 and emits uv.
+    let arrayed = type_tex_arrayed(m, tex_ty)
+    let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    if arrayed {
+        if cw == 3u32 {
+            w.push("((")
+            msl_expr(m, plans, f, args[ci], mut w)
+            w.push(").xy)")
+            return 0u64
+        }
+        msl_expr(m, plans, f, args[ci], mut w)
+        return 0u64
+    }
+    msl_expr(m, plans, f, args[ci], mut w)
+    0u64
+}
+
+fn msl_emit_layer_arg(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, layer_idx: u64, mut w: Writer) {
+    let arrayed = type_tex_arrayed(m, tex_ty)
+    if !arrayed { return }
+    let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    if cw == 3u32 {
+        w.push(", uint((")
+        msl_expr(m, plans, f, args[ci], mut w)
+        w.push(").z)")
+    } else if layer_idx < args.len() {
+        w.push(", uint(")
+        msl_expr(m, plans, f, args[layer_idx], mut w)
+        w.push(")")
+    }
+}
+
+fn msl_intrinsic(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    match which {
+        .Abs => msl_named_call(m, plans, f, "metal::abs", args, 0u64, mut w),
+        .Sign => msl_named_call(m, plans, f, "metal::sign", args, 0u64, mut w),
+        .Floor => msl_named_call(m, plans, f, "metal::floor", args, 0u64, mut w),
+        .Ceil => msl_named_call(m, plans, f, "metal::ceil", args, 0u64, mut w),
+        .Fract => msl_named_call(m, plans, f, "metal::fract", args, 0u64, mut w),
+        .Trunc => msl_named_call(m, plans, f, "metal::trunc", args, 0u64, mut w),
+        .Round => msl_named_call(m, plans, f, "metal::round", args, 0u64, mut w),
+        .Sqrt => msl_named_call(m, plans, f, "metal::sqrt", args, 0u64, mut w),
+        .InverseSqrt => msl_named_call(m, plans, f, "metal::rsqrt", args, 0u64, mut w),
+        .Exp => msl_named_call(m, plans, f, "metal::exp", args, 0u64, mut w),
+        .Exp2 => msl_named_call(m, plans, f, "metal::exp2", args, 0u64, mut w),
+        .Log => msl_named_call(m, plans, f, "metal::log", args, 0u64, mut w),
+        .Log2 => msl_named_call(m, plans, f, "metal::log2", args, 0u64, mut w),
+        .Pow => msl_named_call(m, plans, f, "metal::pow", args, 0u64, mut w),
+        .Sin => msl_named_call(m, plans, f, "metal::sin", args, 0u64, mut w),
+        .Cos => msl_named_call(m, plans, f, "metal::cos", args, 0u64, mut w),
+        .Tan => msl_named_call(m, plans, f, "metal::tan", args, 0u64, mut w),
+        .Asin => msl_named_call(m, plans, f, "metal::asin", args, 0u64, mut w),
+        .Acos => msl_named_call(m, plans, f, "metal::acos", args, 0u64, mut w),
+        .Atan => msl_named_call(m, plans, f, "metal::atan", args, 0u64, mut w),
+        .Atan2 => msl_named_call(m, plans, f, "metal::atan2", args, 0u64, mut w),
+        .Min => msl_named_call(m, plans, f, "metal::min", args, 0u64, mut w),
+        .Max => msl_named_call(m, plans, f, "metal::max", args, 0u64, mut w),
+        .Clamp => msl_named_call(m, plans, f, "metal::clamp", args, 0u64, mut w),
+        .Mix => msl_named_call(m, plans, f, "metal::mix", args, 0u64, mut w),
+        .Step => msl_named_call(m, plans, f, "metal::step", args, 0u64, mut w),
+        .Smoothstep => msl_named_call(m, plans, f, "sh_smoothstep", args, 0u64, mut w),
+        .Fma => msl_named_call(m, plans, f, "metal::fma", args, 0u64, mut w),
+        .Distance => msl_named_call(m, plans, f, "metal::distance", args, 0u64, mut w),
+        .Length => msl_named_call(m, plans, f, "metal::length", args, 0u64, mut w),
+        .Normalize => msl_named_call(m, plans, f, "metal::normalize", args, 0u64, mut w),
+        .Dot => msl_named_call(m, plans, f, "metal::dot", args, 0u64, mut w),
+        .Cross => msl_named_call(m, plans, f, "metal::cross", args, 0u64, mut w),
+        .Reflect => msl_named_call(m, plans, f, "metal::reflect", args, 0u64, mut w),
+        .All => msl_named_call(m, plans, f, "metal::all", args, 0u64, mut w),
+        .Any => msl_named_call(m, plans, f, "metal::any", args, 0u64, mut w),
+        .Dpdx => msl_named_call(m, plans, f, "metal::dfdx", args, 0u64, mut w),
+        .Dpdy => msl_named_call(m, plans, f, "metal::dfdy", args, 0u64, mut w),
+        .Fwidth => msl_named_call(m, plans, f, "metal::fwidth", args, 0u64, mut w),
+        .TextureSample => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = msl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            w.push("(")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").sample(")
+            msl_emit_sampler(m, plans, f, args, si, mut w)
+            w.push(", ")
+            msl_emit_uv(m, plans, f, tex_ty, args, ci, mut w)
+            msl_emit_layer_arg(m, plans, f, tex_ty, args, ci, ci + 1u64, mut w)
+            w.push(")")
+        }
+        .TextureSampleLevel => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = msl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let lvl = args.len() - 1u64
+            w.push("(")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").sample(")
+            msl_emit_sampler(m, plans, f, args, si, mut w)
+            w.push(", ")
+            msl_emit_uv(m, plans, f, tex_ty, args, ci, mut w)
+            msl_emit_layer_arg(m, plans, f, tex_ty, args, ci, ci + 1u64, mut w)
+            w.push(", metal::level(float(")
+            msl_expr(m, plans, f, args[lvl], mut w)
+            w.push(")))")
+        }
+        .TextureSampleBias => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = msl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let bias = args.len() - 1u64
+            w.push("(")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").sample(")
+            msl_emit_sampler(m, plans, f, args, si, mut w)
+            w.push(", ")
+            msl_emit_uv(m, plans, f, tex_ty, args, ci, mut w)
+            msl_emit_layer_arg(m, plans, f, tex_ty, args, ci, ci + 1u64, mut w)
+            w.push(", metal::bias(float(")
+            msl_expr(m, plans, f, args[bias], mut w)
+            w.push(")))")
+        }
+        .TextureSampleGrad => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = msl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let n = args.len()
+            w.push("(")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").sample(")
+            msl_emit_sampler(m, plans, f, args, si, mut w)
+            w.push(", ")
+            msl_emit_uv(m, plans, f, tex_ty, args, ci, mut w)
+            msl_emit_layer_arg(m, plans, f, tex_ty, args, ci, ci + 1u64, mut w)
+            w.push(", metal::gradient2d(")
+            msl_expr(m, plans, f, args[n - 2u64], mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, args[n - 1u64], mut w)
+            w.push("))")
+        }
+        .TextureDimensions => {
+            let tex = args[0u64]
+            w.push("uint2((")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").get_width(")
+            if args.len() >= 2u64 {
+                w.push("uint(")
+                msl_expr(m, plans, f, args[1u64], mut w)
+                w.push(")")
+            } else { w.push("0u") }
+            w.push("), (")
+            msl_expr(m, plans, f, tex, mut w)
+            w.push(").get_height(")
+            if args.len() >= 2u64 {
+                w.push("uint(")
+                msl_expr(m, plans, f, args[1u64], mut w)
+                w.push(")")
+            } else { w.push("0u") }
+            w.push("))")
+        }
+        .TextureSampleCompare => {
+            w.push("(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push(").sample_compare(")
+            msl_expr(m, plans, f, args[1u64], mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, args[2u64], mut w)
+            w.push(", float(")
+            msl_expr(m, plans, f, args[3u64], mut w)
+            w.push("))")
+        }
+        .TextureSampleCompareLevel => {
+            w.push("(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push(").sample_compare(")
+            msl_expr(m, plans, f, args[1u64], mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, args[2u64], mut w)
+            w.push(", float(")
+            msl_expr(m, plans, f, args[3u64], mut w)
+            w.push("), metal::level(float(")
+            msl_expr(m, plans, f, args[4u64], mut w)
+            w.push(")))")
+        }
+        .Unpack2x16snorm => msl_named_call(m, plans, f, "metal::unpack_snorm2x16_to_float", args, 0u64, mut w),
+        .Pack2x16snorm => msl_named_call(m, plans, f, "metal::pack_float_to_snorm2x16", args, 0u64, mut w),
+        .WorkgroupBarrier => w.push("threadgroup_barrier(mem_flags::mem_threadgroup)"),
+        .StorageBarrier => w.push("threadgroup_barrier(mem_flags::mem_device)"),
+        .AtomicLoad => {
+            w.push("atomic_load_explicit(&(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push("), memory_order_relaxed)")
+        }
+        .AtomicStore => {
+            w.push("atomic_store_explicit(&(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push("), ")
+            msl_expr(m, plans, f, args[1u64], mut w)
+            w.push(", memory_order_relaxed)")
+        }
+        .AtomicAdd => msl_atomic_fetch(m, plans, f, "atomic_fetch_add_explicit", args, mut w),
+        .AtomicSub => msl_atomic_fetch(m, plans, f, "atomic_fetch_sub_explicit", args, mut w),
+        .AtomicMin => msl_atomic_fetch(m, plans, f, "atomic_fetch_min_explicit", args, mut w),
+        .AtomicMax => msl_atomic_fetch(m, plans, f, "atomic_fetch_max_explicit", args, mut w),
+        .AtomicAnd => msl_atomic_fetch(m, plans, f, "atomic_fetch_and_explicit", args, mut w),
+        .AtomicOr => msl_atomic_fetch(m, plans, f, "atomic_fetch_or_explicit", args, mut w),
+        .AtomicXor => msl_atomic_fetch(m, plans, f, "atomic_fetch_xor_explicit", args, mut w),
+        .AtomicExchange => {
+            w.push("atomic_exchange_explicit(&(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push("), ")
+            msl_expr(m, plans, f, args[1u64], mut w)
+            w.push(", memory_order_relaxed)")
+        }
+        .AtomicCas => {
+            w.push("sh_atomic_cas(&(")
+            msl_expr(m, plans, f, args[0u64], mut w)
+            w.push("), ")
+            msl_expr(m, plans, f, args[1u64], mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, args[2u64], mut w)
+            w.push(")")
+        }
+    }
+    let _ = result_ty
+}
+
+fn msl_atomic_fetch(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    w.push(name)
+    w.push("(&(")
+    msl_expr(m, plans, f, args[0u64], mut w)
+    w.push("), ")
+    msl_expr(m, plans, f, args[1u64], mut w)
+    w.push(", memory_order_relaxed)")
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+fn msl_assign_op_text(op: shader_ir.AssignOp) -> str {
+    match op {
+        .Assign => "=".clone()
+        .Add => "+=".clone()
+        .Sub => "-=".clone()
+        .Mul => "*=".clone()
+        .Div => "/=".clone()
+        .Rem => "%=".clone()
+        .And => "&=".clone()
+        .Or => "|=".clone()
+        .Xor => "^=".clone()
+        .Shl => "<<=".clone()
+        .Shr => ">>=".clone()
+    }
+}
+
+fn msl_render_rem(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, target: shader_ir.ExprId, value: shader_ir.ExprId, ty: shader_ir.TypeId, mut w: Writer) {
+    let lane = type_lane(m, ty)
+    let width = type_vec_width(m, ty)
+    if lane == .F32 {
+        w.push("metal::fmod(")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(", ")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
+    } else if width > 1u32 {
+        w.push("((")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(") - (")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(") * ((")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(") / (")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")))")
+    } else if lane == .I32 {
+        w.push("sh_imod(")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(", ")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
+    } else {
+        w.push("sh_umod(")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(", ")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
+    }
+}
+
+fn msl_assign(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+    let tty = m.exprs[target.index.to_u64()].ty
+    let vty = m.exprs[value.index.to_u64()].ty
+    let tex = m.exprs[target.index.to_u64()]
+    // Decompose multi-component swizzle stores (portable across MSL implementations).
+    match tex.kind {
+        .Swizzle { base, parts } => {
+            if parts.len() > 1u64 {
+                let k = w.fresh()
+                let tmp = "_sh_sw${fmt_u32(k)}"
+                let vw = type_vec_width(m, vty)
+                w.push("{ ${msl_type_name(m, vty)} ${tmp} = ")
+                msl_expr(m, plans, f, value, mut w)
+                w.push("; ")
+                let i = 0u64
+                while i < parts.len() {
+                    let ch = msl_swz_char(parts[i])
+                    msl_expr(m, plans, f, base, mut w)
+                    w.push(".${ch} ")
+                    if op == .Assign {
+                        w.push("= ")
+                        w.push(tmp)
+                        if vw > 1u32 { w.push(".${ch}") }
+                    } else if op == .Rem {
+                        w.push("= ")
+                        msl_render_rem(m, plans, f, base, value, tty, mut w)
+                    } else if op == .Shl || op == .Shr {
+                        let mask = if type_lane(m, vty) == .U32 { "31u".clone() } else { "31".clone() }
+                        w.push(if op == .Shl { "= " } else { "= " })
+                        msl_expr(m, plans, f, base, mut w)
+                        w.push(".${ch} << (${tmp}.${ch} & ${mask})")
+                    } else {
+                        w.push(msl_assign_op_text(op))
+                        w.push(" ")
+                        w.push(tmp)
+                        if vw > 1u32 { w.push(".${ch}") }
+                    }
+                    w.push("; ")
+                    i += 1u64
+                }
+                w.push("}")
+                return
+            }
+        }
+        _ => {}
+    }
+    if op == .Rem {
+        msl_expr(m, plans, f, target, mut w)
+        w.push(" = ")
+        msl_render_rem(m, plans, f, target, value, tty, mut w)
+        return
+    }
+    if op == .Shl || op == .Shr {
+        let mask = if type_lane(m, vty) == .U32 { "31u".clone() } else { "31".clone() }
+        msl_expr(m, plans, f, target, mut w)
+        w.push(" = ")
+        msl_expr(m, plans, f, target, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        msl_expr(m, plans, f, value, mut w)
+        w.push(" & ${mask})")
+        return
+    }
+    // C9: whole-array assignment across the raw/wrapped representation boundary.
+    if op == .Assign && type_is_array(m, tty) && type_is_array(m, vty) {
+        let t_raw = msl_array_raw(m, target)
+        let v_raw = msl_array_raw(m, value)
+        if t_raw != v_raw && msl_expr_is_pure(m, target) && msl_expr_is_pure(m, value) {
+            let an = match m.types[tty.index.to_u64()].kind {
+                .Array { elem: _, len } => match len {
+                    .Some(n) => n,
+                    .None => 0u32,
+                },
+                _ => 0u32,
+            }
+            if an > 0u32 && t_raw {
+                let kk = w.fresh()
+                let idx = "_sh_ai${fmt_u32(kk)}"
+                w.push("{ uint ${idx} = 0u; for (; ${idx} < ${fmt_u32(an)}u; ${idx} += 1u) { (")
+                msl_expr(m, plans, f, target, mut w)
+                w.push(")[${idx}] = (")
+                msl_expr(m, plans, f, value, mut w)
+                w.push(").inner[${idx}]; } }")
+                return
+            }
+            if an > 0u32 {
+                msl_expr(m, plans, f, target, mut w)
+                w.push(" = ")
+                msl_emit_array_value(m, plans, f, value, tty, false, mut w)
+                return
+            }
+        }
+    }
+    msl_expr(m, plans, f, target, mut w)
+    w.push(" ")
+    w.push(msl_assign_op_text(op))
+    w.push(" ")
+    msl_expr(m, plans, f, value, mut w)
+}
+
+fn msl_partial(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Msl)
+            let ty = local_ty(f, local)
+            w.push(msl_decl(m, ty, name))
+            w.push(" = ")
+            msl_emit_array_value(m, plans, f, init, ty, false, mut w)
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Msl)
+            let ty = local_ty(f, local)
+            w.push(msl_decl(m, ty, name))
+            if init is .Some(e) {
+                w.push(" = ")
+                msl_emit_array_value(m, plans, f, e, ty, false, mut w)
+            }
+        }
+        .Assign { target, op, value } => msl_assign(m, plans, f, target, op, value, mut w),
+        .Expr(e) => msl_expr(m, plans, f, e, mut w),
+        _ => {}
+    }
+}
+
+fn msl_stmt(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Msl)
+            let ty = local_ty(f, local)
+            w.indent(ind)
+            w.push(msl_decl(m, ty, name))
+            w.push(" = ")
+            msl_emit_array_value(m, plans, f, init, ty, false, mut w)
+            w.push(";\n")
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Msl)
+            let ty = local_ty(f, local)
+            w.indent(ind)
+            w.push(msl_decl(m, ty, name))
+            w.push(" = ")
+            if init is .Some(e) {
+                msl_emit_array_value(m, plans, f, e, ty, false, mut w)
+            } else {
+                w.push(msl_zero(m, ty))
+            }
+            w.push(";\n")
+        }
+        .Assign { target, op, value } => {
+            w.indent(ind)
+            msl_assign(m, plans, f, target, op, value, mut w)
+            w.push(";\n")
+        }
+        .Expr(e) => {
+            let ex = m.exprs[e.index.to_u64()]
+            w.indent(ind)
+            match ex.kind {
+                .Intrinsic { which: .WorkgroupBarrier, args: _ } => {
+                    w.push("threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+                }
+                .Intrinsic { which: .StorageBarrier, args: _ } => {
+                    w.push("threadgroup_barrier(mem_flags::mem_device);\n")
+                }
+                _ => {
+                    msl_expr(m, plans, f, e, mut w)
+                    w.push(";\n")
+                }
+            }
+        }
+        .If { cond, then_, else_ } => {
+            w.indent(ind)
+            w.push("if (")
+            msl_expr(m, plans, f, cond, mut w)
+            w.push(") {\n")
+            msl_block(m, plans, f, then_, mut w, ind + 1u32)
+            w.indent(ind)
+            if else_ is .Some(eb) {
+                w.push("} else {\n")
+                msl_block(m, plans, f, eb, mut w, ind + 1u32)
+                w.indent(ind)
+            }
+            w.push("}\n")
+        }
+        .For { init, cond, update, body } => {
+            w.indent(ind)
+            w.push("for (")
+            if init is .Some(is) { msl_partial(m, plans, f, is, mut w) }
+            w.push("; ")
+            if cond is .Some(ce) { msl_expr(m, plans, f, ce, mut w) }
+            w.push("; ")
+            if update is .Some(us) { msl_partial(m, plans, f, us, mut w) }
+            w.push(") {\n")
+            msl_block(m, plans, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .While { cond, body } => {
+            w.indent(ind)
+            w.push("while (")
+            msl_expr(m, plans, f, cond, mut w)
+            w.push(") {\n")
+            msl_block(m, plans, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Switch { scrutinee, cases } => {
+            let sty = m.exprs[scrutinee.index.to_u64()].ty
+            let is_u = type_lane(m, sty) == .U32
+            w.indent(ind)
+            w.push("switch (")
+            msl_expr(m, plans, f, scrutinee, mut w)
+            w.push(") {\n")
+            for c in cases {
+                w.indent(ind + 1u32)
+                if c.is_default {
+                    w.push("default: {\n")
+                } else {
+                    for sel in c.selectors {
+                        if is_u {
+                            w.push("case ${fmt_u32(sel.to_u32())}u: ")
+                        } else {
+                            w.push("case ${fmt_i32(sel)}: ")
+                        }
+                    }
+                    w.push("{\n")
+                }
+                msl_block(m, plans, f, c.body, mut w, ind + 2u32)
+                w.indent(ind + 2u32)
+                w.push("break;\n")
+                w.indent(ind + 1u32)
+                w.push("}\n")
+            }
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Break => { w.indent(ind); w.push("break;\n") }
+        .Continue => { w.indent(ind); w.push("continue;\n") }
+        .Return { value } => {
+            w.indent(ind)
+            if value is .Some(e) {
+                w.push("return ")
+                msl_emit_array_value(m, plans, f, e, f.result, false, mut w)
+                w.push(";\n")
+            } else {
+                w.push("return;\n")
+            }
+        }
+        .Discard => { w.indent(ind); w.push("metal::discard_fragment();\n") }
+    }
+}
+
+fn msl_block(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        msl_stmt(m, plans, f, s, mut w, ind)
+    }
+}
+
+// ── Top-level Emission ───────────────────────────────────────────────────────
+
+fn msl_smoothstep_and_helpers(mut w: Writer) {
+    w.push("#include <metal_stdlib>\n#include <simd/simd.h>\nusing namespace metal;\n\n")
+    w.push("template <typename T>\ninline T sh_smoothstep(T e0, T e1, T x) {\n")
+    w.push("    T t = metal::clamp((x - e0) / (e1 - e0), T(0.0), T(1.0));\n")
+    w.push("    return t * t * (T(3.0) - T(2.0) * t);\n}\n")
+    w.push("inline int sh_imod(int a, int b) { if (b == 0) { return 0; } if (a == -2147483647 - 1 && b == -1) { return 0; } return a % b; }\n")
+    w.push("inline uint sh_umod(uint a, uint b) { return b == 0u ? 0u : a % b; }\n")
+    w.push("inline uint sh_f2u32(float x) { return (x != x) ? 0u : (x <= 0.0) ? 0u : (x >= 4294967296.0) ? 4294967295u : uint(x); }\n")
+    w.push("inline int sh_f2i32(float x) { return (x != x) ? 0 : (x <= -2147483648.0) ? (-2147483647 - 1) : (x >= 2147483647.0) ? 2147483647 : int(x); }\n")
+    w.push("inline uint sh_atomic_cas(device atomic_uint* p, uint cmp, uint val) { uint e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
+    w.push("inline int sh_atomic_cas(device atomic_int* p, int cmp, int val) { int e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
+    w.push("inline uint sh_atomic_cas(threadgroup atomic_uint* p, uint cmp, uint val) { uint e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
+    w.push("inline int sh_atomic_cas(threadgroup atomic_int* p, int cmp, int val) { int e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n\n")
+}
+
+fn msl_raw_array_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+    match m.types[ty.index.to_u64()].kind {
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "${msl_raw_array_decl(m, elem, name)}[${fmt_u32(n)}]"
+                .None => "${msl_raw_array_decl(m, elem, name)}[]"
+            }
+        }
+        _ => msl_decl(m, ty, name)
+    }
+}
+
+fn msl_struct_defs(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, needs: shader_ir.Needs, mut w: Writer) {
+    let needs2 = needs.clone()
+    for i in 0..m.types.len() {
+        match m.types[i].kind {
+            .Array { elem, len: _ } => mark_type(m, elem, mut needs2),
+            _ => {}
+        }
+    }
+    for i in 0..m.structs.len() {
+        if !needs2.structs[i] { continue }
+        let sd = m.structs[i]
+        let plan = plans[i]
+        w.push("struct ${mangle(sd.name, .Msl)} {\n")
+        let k = 0u64
+        while k < sd.fields.len() {
+            let f = sd.fields[k]
+            let fp = plan.fields[k]
+            if fp.pad_before > 0u32 {
+                w.push("    char _pad${fmt_u32(k.to_u32())}[${fmt_u32(fp.pad_before)}];\n")
+            }
+            w.push("    ")
+            if fp.use_packed_float3 {
+                w.push("metal::packed_float3 ${mangle(f.name, .Msl)};\n")
+            } else if is_msl_layout_rule(sd.rule) && type_is_array(m, f.ty) {
+                w.push(msl_raw_array_decl(m, f.ty, mangle(f.name, .Msl)))
+                w.push(";\n")
+            } else {
+                w.push(msl_decl(m, f.ty, mangle(f.name, .Msl)))
+                w.push(";\n")
+            }
+            k += 1u64
+        }
+        if plan.tail_pad > 0u32 {
+            w.push("    char _pad_tail[${fmt_u32(plan.tail_pad)}];\n")
+        }
+        w.push("};\n\n")
+    }
+}
+
+fn msl_type_contains_struct(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    match m.types[ty.index.to_u64()].kind {
+        .Struct(_) => true
+        .Array { elem, len: _ } => msl_type_contains_struct(m, elem)
+        _ => false
+    }
+}
+
+fn msl_emit_array_wrappers_filtered(m: shader_ir.Module, want_struct_elems: bool, mut w: Writer) {
+    let done = Vec.filled<bool>(m.types.len(), false)
+    let progress = true
+    while progress {
+        progress = false
+        for i in 0..m.types.len() {
+            if done[i] { continue }
+            match m.types[i].kind {
+                .Array { elem, len } => {
+                    match len {
+                        .Some(n) => {
+                            let has_struct = msl_type_contains_struct(m, elem)
+                            if has_struct != want_struct_elems {
+                                done[i] = true
+                                continue
+                            }
+                            let elem_pending = match m.types[elem.index.to_u64()].kind {
+                                .Array { elem: _, len: elen } => match elen { .Some(_) => !done[elem.index.to_u64()], .None => false },
+                                _ => false,
+                            }
+                            if elem_pending { continue }
+                            let wname = msl_array_wrapper_name(m, shader_ir.TypeId { index: i.to_u32() })
+                            let ed = msl_decl(m, elem, "inner")
+                            w.push("struct ${wname} { ${ed}[${fmt_u32(n)}]; };\n")
+                            done[i] = true
+                            progress = true
+                        }
+                        .None => { done[i] = true }
+                    }
+                }
+                _ => { done[i] = true }
+            }
+        }
+    }
+    w.push("\n")
+}
+
+fn msl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.consts.len() {
+        if !needs.consts[i] { continue }
+        let c = m.consts[i]
+        let name = mangle(c.name, .Msl)
+        w.push("constant ${msl_decl(m, c.ty, name)} = ${msl_const_value(m, c.ty, c.value)};\n")
+    }
+    w.push("\n")
+}
+
+fn msl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+    for e in m.entries {
+        if e.func.index == fi { return true }
+    }
+    false
+}
+
+fn msl_emit_function(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, fi: u32, mut w: Writer) {
+    let f = m.funcs[fi.to_u64()]
+    let needs = compute_reachable(m, shader_ir.FuncId { index: fi })
+    let rty = msl_type_name(m, f.result)
+    let fname = if msl_is_entry_func(m, fi) { "sh_entry_${f.name}" } else { mangle(f.name, .Msl) }
+    w.push("${rty} ${fname}(")
+    let first = true
+    for p in f.params {
+        if !first { w.push(", ") }
+        first = false
+        let pn = mangle(p.name, .Msl)
+        if p.by_ref {
+            w.push("thread ${msl_type_name(m, p.ty)}& ${pn}")
+        } else {
+            w.push(msl_decl(m, p.ty, pn))
+        }
+    }
+    msl_emit_res_params(m, needs, mut w, mut first)
+    w.push(") {\n")
+    msl_block(m, plans, f, f.body, mut w, 1u32)
+    w.push("}\n\n")
+}
+
+// ── Entry Point Wrappers ─────────────────────────────────────────────────────
+
+fn msl_attr_type(kind: u8, width: u32) -> str {
+    let base = if kind == 0u8 { "float" } else if kind == 1u8 { "uint" } else { "int" }
+    if width <= 1u32 { return base.clone() }
+    "${base}${fmt_u32(width)}"
+}
+
+fn msl_attr_kind_of_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> u8 {
+    let lane = type_lane(m, ty)
+    if lane == .U32 { 1u8 } else if lane == .I32 { 2u8 } else { 0u8 }
+}
+
+fn msl_interp_attr(fld: shader_ir.FieldDef) -> str {
+    match fld.interp {
+        .Some(.Flat) => "flat".clone()
+        .Some(.NoPerspective) => "center_no_perspective".clone()
+        .None => "center_perspective".clone()
+    }
+}
+
+fn msl_push_attr(mut locs: Vec<u32>, mut kinds: Vec<u8>, mut widths: Vec<u32>, loc: u32, kind: u8, width: u32) {
+    if locs.contains(loc) { return }
+    locs.push(loc)
+    kinds.push(kind)
+    widths.push(width)
+}
+
+fn msl_entry_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+    let locs: Vec<u32> = []
+    let kinds: Vec<u8> = []
+    let widths: Vec<u32> = []
+    let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, true) }
+    let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, false) }
+    if rec is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) {
+                msl_push_attr(mut locs, mut kinds, mut widths, loc, glsl_attr_kind(fld, fld.ty, m), type_vec_width(m, fld.ty))
+            }
+        }
+    }
+    if sha is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) {
+                msl_push_attr(mut locs, mut kinds, mut widths, loc, glsl_attr_kind(fld, fld.ty, m), type_vec_width(m, fld.ty))
+            }
+        }
+    }
+    for slot in e.io.inputs {
+        if slot.builtin is .None {
+            if slot.location is .Some(loc) {
+                msl_push_attr(mut locs, mut kinds, mut widths, loc, msl_attr_kind_of_type(m, slot.ty), type_vec_width(m, slot.ty))
+            }
+        }
+    }
+    locs
+}
+
+fn msl_attr_decode(m: shader_ir.Module, ty: shader_ir.TypeId, kind: u8, loc: u32) -> str {
+    let raw = "in._p2vs_location${fmt_u32(loc)}"
+    if msl_attr_kind_of_type(m, ty) == kind { return raw }
+    "${msl_type_name(m, ty)}(${raw})"
+}
+
+/// Frozen Vein Metal slot map for buffers (PLAN.md §5.6, C12): binding 0 -> buffer(2),
+/// 3 -> buffer(3), 2 -> buffer(5) (the old b+2 mapping put binding 2 on buffer(4)/collided
+/// with binding 1's buffer(3) neighbour slot), every other binding maps to itself.
+pub fn msl_vein_buffer_slot(b: u32) -> u32 {
+    if b == 0u32 { 2u32 } else if b == 3u32 { 3u32 } else if b == 2u32 { 5u32 } else { b }
+}
+
+/// Frozen Vein Metal slot map for samplers (C12): 1 -> sampler(0), 2 -> sampler(1), else identity.
+pub fn msl_vein_sampler_slot(b: u32) -> u32 {
+    if b == 1u32 { 0u32 } else if b == 2u32 { 1u32 } else { b }
+}
+
+/// Frozen Vein Metal slot map for textures (C12): bindings 4..=11 -> texture(b-4), else identity.
+pub fn msl_vein_texture_slot(b: u32) -> u32 {
+    if b >= 4u32 { b - 4u32 } else { b }
+}
+
+fn msl_res_sig_entry(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer, mut first: bool) {
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        let name = mangle(g.name, .Msl)
+        match g.space {
+            .Uniform => {
+                if !first { w.push(", ") }
+                first = false
+                let b = match g.binding { .Some(x) => x.binding, .None => 0u32 }
+                let slot = if w.abi.msl_vein_slots { msl_vein_buffer_slot(b) } else { b }
+                w.push("constant ${msl_type_name(m, g.ty)}& ${name} [[buffer(${fmt_u32(slot)})]]")
+            }
+            .Storage => {
+                if !first { w.push(", ") }
+                first = false
+                let b = match g.binding { .Some(x) => x.binding, .None => 0u32 }
+                // Vein storage buffers keep the long-asserted 4+b Vein compute slots
+                // (lamps buffer(4), clusters buffer(5), counts buffer(6) in emit_tests);
+                // PLAN §5.6 keeps every asserted mapping except the colliding buffer one.
+                let slot = if w.abi.msl_vein_slots { 4u32 + b } else { b }
+                let elem = match m.types[g.ty.index.to_u64()].kind {
+                    .Array { elem, len: _ } => elem,
+                    _ => g.ty,
+                }
+                let q = if g.access == .Read { "const " } else { "" }
+                w.push("device ${q}${msl_type_name(m, elem)}* ${name} [[buffer(${fmt_u32(slot)})]]")
+            }
+            .Handle => {
+                if !first { w.push(", ") }
+                first = false
+                let b = match g.binding { .Some(x) => x.binding, .None => 0u32 }
+                match m.types[g.ty.index.to_u64()].kind {
+                    .Sampler { .. } => {
+                        let slot = if w.abi.msl_vein_slots { msl_vein_sampler_slot(b) } else { b }
+                        w.push("sampler ${name} [[sampler(${fmt_u32(slot)})]]")
+                    }
+                    _ => {
+                        let slot = if w.abi.msl_vein_slots { msl_vein_texture_slot(b) } else { b }
+                        w.push("${msl_tex_type(m, g.ty)} ${name} [[texture(${fmt_u32(slot)})]]")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn msl_private_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Private { continue }
+        let name = mangle(g.name, .Msl)
+        w.push("    ${msl_decl(m, g.ty, name)} = ")
+        if g.init is .Some(init) {
+            msl_expr_const(m, init, mut w)
+        } else {
+            w.push(msl_zero(m, g.ty))
+        }
+        w.push(";\n")
+    }
+}
+
+fn msl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(fmt_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Msl)),
+        .Zero => w.push(msl_zero(m, ex.ty)),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            msl_expr_const(m, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => {
+            let sep = match op {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " * "
+                .Div => " / "
+                _ => " + "
+            }
+            w.push("(")
+            msl_expr_const(m, lhs, mut w)
+            w.push(sep)
+            msl_expr_const(m, rhs, mut w)
+            w.push(")")
+        }
+        _ => w.push("0"),
+    }
+}
+
+fn msl_workgroup_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        if g.space != .Workgroup { continue }
+        let name = mangle(g.name, .Msl)
+        match m.types[g.ty.index.to_u64()].kind {
+            .Array { elem, len } => {
+                let n = match len { .Some(n) => n, .None => 0u32 }
+                w.push("    threadgroup ${msl_decl(m, elem, name)}[${fmt_u32(n)}];\n")
+            }
+            _ => {
+                w.push("    threadgroup ${msl_decl(m, g.ty, name)};\n")
+            }
+        }
+    }
+}
+
+fn msl_struct_has_builtin(m: shader_ir.Module, sid: shader_ir.StructId, want: shader_ir.Builtin) -> bool {
+    for fld in m.structs[sid.index.to_u64()].fields {
+        if fld.builtin is .Some(b) {
+            if b == want { return true }
+        }
+    }
+    false
+}
+
+fn msl_builtin_sig(b: shader_ir.Builtin, name: str) -> str {
+    match b {
+        .GlobalInvocationId => "uint3 ${name} [[thread_position_in_grid]]".clone()
+        .LocalInvocationId => "uint3 ${name} [[thread_position_in_threadgroup]]".clone()
+        .LocalInvocationIndex => "uint ${name} [[thread_index_in_threadgroup]]".clone()
+        .WorkgroupId => "uint3 ${name} [[threadgroup_position_in_grid]]".clone()
+        .NumWorkgroups => "uint3 ${name} [[threadgroups_per_grid]]".clone()
+        .VertexIndex => "uint ${name} [[vertex_id]]".clone()
+        .InstanceIndex => "uint ${name} [[instance_id]]".clone()
+        .FrontFacing => "bool ${name} [[front_facing]]".clone()
+        .FragCoord => "float4 ${name} [[position]]".clone()
+        _ => "uint ${name} [[thread_position_in_grid]]".clone()
+    }
+}
+
+fn msl_builtin_type_name(b: shader_ir.Builtin) -> str {
+    match b {
+        .GlobalInvocationId | .LocalInvocationId | .WorkgroupId | .NumWorkgroups => "uint3".clone()
+        .FragCoord => "float4".clone()
+        .FrontFacing => "bool".clone()
+        _ => "uint".clone(),
+    }
+}
+
+fn msl_builtin_arg(b: shader_ir.Builtin, name: str, to_ty: shader_ir.TypeId, m: shader_ir.Module) -> str {
+    let bt = msl_builtin_type_name(b)
+    let want = msl_type_name(m, to_ty)
+    if bt == want { return name.clone() }
+    if bt == "uint3" && type_is_array(m, to_ty) {
+        return "${want}{ { ${name}.x, ${name}.y, ${name}.z } }"
+    }
+    "${want}(${name})"
+}
+
+fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: u32, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let needs = compute_reachable(m, e.func)
+    let var_sid = entry_varying_sid(m, e, f)
+    let impl_name = "sh_entry_${f.name}"
+    let res_ids = needed_global_ids(m, needs)
+
+    match e.stage {
+        .Vertex => {
+            // vsInput
+            let locs = msl_entry_attr_locs(m, e, f)
+            w.push("struct vsInput {\n")
+            if locs.len() == 0u64 {
+                w.push("    uint _sh_unused [[attribute(0)]];\n")
+            } else {
+                // Re-derive kinds/widths in the same order.
+                let kinds: Vec<u8> = []
+                let widths: Vec<u32> = []
+                let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, true) }
+                let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, false) }
+                // Build lookup lists by location.
+                let seen: Vec<u32> = []
+                if rec is .Some(sid) {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.location is .Some(loc) {
+                            if !seen.contains(loc) {
+                                seen.push(loc)
+                                kinds.push(glsl_attr_kind(fld, fld.ty, m))
+                                widths.push(type_vec_width(m, fld.ty))
+                            }
+                        }
+                    }
+                }
+                if sha is .Some(sid) {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.location is .Some(loc) {
+                            if !seen.contains(loc) {
+                                seen.push(loc)
+                                kinds.push(glsl_attr_kind(fld, fld.ty, m))
+                                widths.push(type_vec_width(m, fld.ty))
+                            }
+                        }
+                    }
+                }
+                for slot in e.io.inputs {
+                    if slot.builtin is .None {
+                        if slot.location is .Some(loc) {
+                            if !seen.contains(loc) {
+                                seen.push(loc)
+                                kinds.push(msl_attr_kind_of_type(m, slot.ty))
+                                widths.push(type_vec_width(m, slot.ty))
+                            }
+                        }
+                    }
+                }
+                for j in 0..locs.len() {
+                    let at = msl_attr_type(kinds[j], widths[j])
+                    w.push("    ${at} _p2vs_location${fmt_u32(locs[j])} [[attribute(${fmt_u32(locs[j])})]];\n")
+                }
+            }
+            w.push("};\n\n")
+            // vsOutput
+            w.push("struct vsOutput {\n    float4 position [[position]];\n")
+            match var_sid {
+                .Some(sid) => {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.builtin is .Some(_) { continue }
+                        if fld.location is .Some(loc) {
+                            let at = msl_type_name(m, fld.ty)
+                            let ia = msl_interp_attr(fld)
+                            w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.outputs {
+                        if slot.builtin is .None {
+                            if slot.location is .Some(loc) {
+                                let at = msl_type_name(m, slot.ty)
+                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), _ => "center_perspective".clone() }
+                                w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("};\n\n")
+            // Entry function
+            let first = false
+            w.push("vertex vsOutput vs(vsInput in [[stage_in]]")
+            msl_res_sig_entry(m, needs, mut w, mut first)
+            for pi in 0..f.params.len() {
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        if !first { w.push(", ") }
+                        first = false
+                        w.push(msl_builtin_sig(b, "_sh_b${fmt_u32(pi.to_u32())}"))
+                    }
+                }
+            }
+            w.push(") {\n")
+            msl_private_locals(m, needs, mut w)
+            // Reconstruct params and collect impl args.
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                let pn = mangle(p.name, .Msl)
+                if pi > 0u32 { call_args.push(", ") }
+                let slot_idx = find_param_slot(e, pi)
+                let mut_handled = false
+                if slot_idx is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        call_args.push(msl_builtin_arg(b, "_sh_b${fmt_u32(pi)}", p.ty, m))
+                        mut_handled = true
+                    } else if slot.location is .Some(loc) {
+                        call_args.push(msl_attr_decode(m, p.ty, msl_attr_kind_of_type(m, p.ty), loc))
+                        mut_handled = true
+                    }
+                }
+                if !mut_handled {
+                    if type_struct_sid(m, p.ty) is .Some(sid) {
+                        // Attribute-buffer struct parameter.
+                        let sd = m.structs[sid.index.to_u64()]
+                        w.push("    ${msl_decl(m, p.ty, pn)} = ${mangle(sd.name, .Msl)}{ ")
+                        let k = 0u64
+                        while k < sd.fields.len() {
+                            if k > 0u64 { w.push(", ") }
+                            let fld = sd.fields[k]
+                            if fld.location is .Some(loc) {
+                                w.push(msl_attr_decode(m, fld.ty, glsl_attr_kind(fld, fld.ty, m), loc))
+                            } else {
+                                w.push(msl_zero(m, fld.ty))
+                            }
+                            k += 1u64
+                        }
+                        w.push(" };\n")
+                        call_args.push(pn.clone())
+                        mut_handled = true
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            call_args.push(mangle(m.globals[gi.to_u64()].name, .Msl))
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled {
+                    call_args.push(msl_zero(m, p.ty))
+                }
+                pi += 1u32
+            }
+            let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+            if has_result {
+                w.push("    ${msl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args}")
+                for gi in res_ids {
+                    w.push(", ")
+                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                }
+                w.push(");\n")
+            } else {
+                w.push("    ${impl_name}(${call_args}")
+                for gi in res_ids {
+                    w.push(", ")
+                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                }
+                w.push(");\n")
+            }
+            w.push("    vsOutput _sh_o;\n")
+            w.push("    _sh_o.position = float4(0.0, 0.0, 0.0, 1.0);\n")
+            // Zero all varyings first.
+            match var_sid {
+                .Some(sid) => {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.builtin is .None {
+                            if fld.location is .Some(loc) {
+                                w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = ${msl_zero(m, fld.ty)};\n")
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if has_result {
+                match type_struct_sid(m, f.result) {
+                    .Some(sid) => {
+                        let sd = m.structs[sid.index.to_u64()]
+                        for k in 0..sd.fields.len() {
+                            let fld = sd.fields[k]
+                            let fnm = mangle(fld.name, .Msl)
+                            if fld.builtin is .Some(.Position) {
+                                w.push("    _sh_o.position = _sh_r.${fnm};\n")
+                            } else if fld.location is .Some(loc) {
+                                if fld.builtin is .None {
+                                    w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                if slot.builtin is .Some(.Position) {
+                                    w.push("    _sh_o.position = _sh_r;\n")
+                                } else if slot.location is .Some(loc) {
+                                    w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("    return _sh_o;\n}\n\n")
+        }
+        .Fragment => {
+            // fsInput
+            w.push("struct fsInput {\n    float4 position [[position]];\n")
+            match var_sid {
+                .Some(sid) => {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.builtin is .Some(_) { continue }
+                        if fld.location is .Some(loc) {
+                            let at = msl_type_name(m, fld.ty)
+                            let ia = msl_interp_attr(fld)
+                            w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.inputs {
+                        if slot.builtin is .None {
+                            if slot.location is .Some(loc) {
+                                let at = msl_type_name(m, slot.ty)
+                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), _ => "center_perspective".clone() }
+                                w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("};\n\n")
+            // fsOutput
+            w.push("struct fsOutput {\n")
+            match type_struct_sid(m, f.result) {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    for fld in sd.fields {
+                        if fld.is_discard { continue }
+                        if fld.builtin is .Some(.FragDepth) {
+                            w.push("    float _fs2p_depth [[depth(any)]];\n")
+                        } else if fld.builtin is .None {
+                            if fld.location is .Some(loc) {
+                                let at = msl_type_name(m, fld.ty)
+                                w.push("    ${at} _fs2p_location${fmt_u32(loc)} [[color(${fmt_u32(loc)})]];\n")
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.outputs {
+                        if slot.builtin is .None {
+                            let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                            let at = msl_type_name(m, slot.ty)
+                            w.push("    ${at} _fs2p_location${fmt_u32(loc)} [[color(${fmt_u32(loc)})]];\n")
+                        }
+                    }
+                }
+            }
+            w.push("};\n\n")
+            let first = false
+            // C8: a FrontFacing field inside the varying struct is reconstructed from a
+            // dedicated `_sh_ff` stage-in parameter (the struct field itself is skipped
+            // in fsInput, so without this the reconstruction would name an undeclared id).
+            let ff_in_varying = match var_sid {
+                .Some(sid) => msl_struct_has_builtin(m, sid, .FrontFacing),
+                .None => false,
+            }
+            w.push("fragment fsOutput fs(fsInput in [[stage_in]]")
+            msl_res_sig_entry(m, needs, mut w, mut first)
+            for pi in 0..f.params.len() {
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        if ff_in_varying && b == .FrontFacing { continue }
+                        if !first { w.push(", ") }
+                        first = false
+                        w.push(msl_builtin_sig(b, "_sh_b${fmt_u32(pi.to_u32())}"))
+                    }
+                }
+            }
+            if ff_in_varying {
+                if !first { w.push(", ") }
+                first = false
+                w.push("bool _sh_ff [[front_facing]]")
+            }
+            w.push(") {\n")
+            msl_private_locals(m, needs, mut w)
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                let pn = mangle(p.name, .Msl)
+                if pi > 0u32 { call_args.push(", ") }
+                let slot_idx = find_param_slot(e, pi)
+                let mut_handled = false
+                if slot_idx is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        let bname = if ff_in_varying && b == .FrontFacing { "_sh_ff".clone() } else { "_sh_b${fmt_u32(pi)}" }
+                        call_args.push(msl_builtin_arg(b, bname, p.ty, m))
+                        mut_handled = true
+                    } else if slot.location is .Some(loc) {
+                        call_args.push("in._vs2fs_location${fmt_u32(loc)}".clone())
+                        mut_handled = true
+                    }
+                }
+                if !mut_handled {
+                    if type_struct_sid(m, p.ty) is .Some(sid) {
+                        let vsid = entry_varying_sid(m, e, f)
+                        let is_var = match vsid { .Some(v) => v == sid, .None => false }
+                        if is_var {
+                            let sd = m.structs[sid.index.to_u64()]
+                            w.push("    ${msl_decl(m, p.ty, pn)} = ${mangle(sd.name, .Msl)}{ ")
+                            let k = 0u64
+                            while k < sd.fields.len() {
+                                if k > 0u64 { w.push(", ") }
+                                let fld = sd.fields[k]
+                                if fld.builtin is .Some(.Position) {
+                                    w.push("in.position")
+                                } else if fld.builtin is .Some(.FragCoord) {
+                                    w.push("in.position")
+                                } else if fld.builtin is .Some(.FrontFacing) {
+                                    w.push("_sh_ff")
+                                } else if fld.builtin is .Some(.FragDepth) {
+                                    w.push("in.position.z")
+                                } else if fld.location is .Some(loc) {
+                                    w.push("in._vs2fs_location${fmt_u32(loc)}")
+                                } else {
+                                    w.push(msl_zero(m, fld.ty))
+                                }
+                                k += 1u64
+                            }
+                            w.push(" };\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            call_args.push(mangle(m.globals[gi.to_u64()].name, .Msl))
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled {
+                    call_args.push(msl_zero(m, p.ty))
+                }
+                pi += 1u32
+            }
+            let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+            if has_result {
+                w.push("    ${msl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args}")
+                for gi in res_ids {
+                    w.push(", ")
+                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                }
+                w.push(");\n")
+            } else {
+                w.push("    ${impl_name}(${call_args}")
+                for gi in res_ids {
+                    w.push(", ")
+                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                }
+                w.push(");\n")
+            }
+            w.push("    fsOutput _sh_o;\n")
+            match type_struct_sid(m, f.result) {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    for fld in sd.fields {
+                        let fnm = mangle(fld.name, .Msl)
+                        if fld.is_discard {
+                            w.push("    if (_sh_r.${fnm}) { metal::discard_fragment(); }\n")
+                        } else if fld.builtin is .Some(.FragDepth) {
+                            w.push("    _sh_o._fs2p_depth = _sh_r.${fnm};\n")
+                        } else if fld.builtin is .None {
+                            if fld.location is .Some(loc) {
+                                w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if has_result {
+                        let placed = false
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                if slot.builtin is .Some(.FragDepth) {
+                                    w.push("    _sh_o._fs2p_depth = _sh_r;\n")
+                                } else {
+                                    placed = true
+                                    let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                                    w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                        if !placed {
+                            w.push("    _sh_o._fs2p_location0 = _sh_r;\n")
+                        }
+                    }
+                }
+            }
+            w.push("    return _sh_o;\n}\n\n")
+        }
+        .Compute => {
+            let first = true
+            w.push("kernel void cs(")
+            msl_res_sig_entry(m, needs, mut w, mut first)
+            for pi in 0..f.params.len() {
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        if !first { w.push(", ") }
+                        first = false
+                        w.push(msl_builtin_sig(b, "_sh_b${fmt_u32(pi.to_u32())}"))
+                    }
+                }
+            }
+            if first { w.push("") }
+            w.push(") {\n")
+            msl_workgroup_locals(m, needs, mut w)
+            msl_private_locals(m, needs, mut w)
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                if pi > 0u32 { call_args.push(", ") }
+                let slot_idx = find_param_slot(e, pi)
+                let mut_handled = false
+                if slot_idx is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        call_args.push(msl_builtin_arg(b, "_sh_b${fmt_u32(pi)}", p.ty, m))
+                        mut_handled = true
+                    } else if slot.location is .Some(loc) {
+                        call_args.push("0".clone())
+                        mut_handled = true
+                        let _ = loc
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            call_args.push(mangle(m.globals[gi.to_u64()].name, .Msl))
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled { call_args.push(msl_zero(m, p.ty)) }
+                pi += 1u32
+            }
+            w.push("    ${impl_name}(${call_args}")
+            for gi in res_ids {
+                w.push(", ")
+                w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+            }
+            w.push(");\n}\n\n")
+        }
+    }
+}
+
+// ── Driver ───────────────────────────────────────────────────────────────────
+
+/// Emit one Metal source module for every entry in `m`, computing struct layout plans
+/// automatically from the IR's canonical field offsets and sizes.
+pub fn emit_msl(m: shader_ir.Module) -> (str, Vec<shader_ir.Diagnostic>) {
+    emit_msl_with(m, shader_ir.HostAbi.vein_door())
+}
+
+/// Production MSL emission (C8-C14 wiring): ABI-rule structs (Std140/Std430/WgslUniform)
+/// get their plans from `shader_check.reconcile_msl` over the canonical
+/// `shader_check.compute_layout` offsets, and Packed structs are validated the same way.
+/// Any error diagnostic fails closed with ("", diags) — fields are never silently shifted.
+/// Natural-rule structs keep their `auto_msl_plans` entries; `auto_msl_plans` itself stays
+/// public for existing callers/tests.
+pub fn emit_msl_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
+    let auto = auto_msl_plans(m)
+    let plans: Vec<shader_ir.MslStructPlan> = []
+    let diags: Vec<shader_ir.Diagnostic> = []
+    for i in 0..m.structs.len() {
+        let sd = m.structs[i]
+        let sid = shader_ir.StructId { index: i.to_u32() }
+        match sd.rule {
+            .Std140 | .Std430 | .WgslUniform => {
+                let (canon, cdiags) = shader_check.compute_layout(m, sid, sd.rule)
+                for d in move cdiags { diags.push(move d) }
+                let (plan, rdiags) = shader_check.reconcile_msl(m, sid, canon)
+                for d in move rdiags { diags.push(move d) }
+                plans.push(plan)
+            }
+            .Packed => {
+                // Validate Packed record/shape layout (e.g. reject bool-in-ABI), but do
+                // not run Metal buffer alignment reconciliation: Packed vertex structs are
+                // decoded attribute-by-attribute in `vsInput [[stage_in]]`, never bound as
+                // raw constant/device buffers.
+                let (_, cdiags) = shader_check.compute_layout(m, sid, sd.rule)
+                for d in move cdiags { diags.push(move d) }
+                plans.push(auto[i].clone())
+            }
+            .Natural => plans.push(auto[i].clone()),
+        }
+    }
+    let has_err = false
+    let j = 0u64
+    while j < diags.len() {
+        if diags[j].severity == .Error { has_err = true }
+        j += 1u64
+    }
+    if has_err {
+        return ("".clone(), diags)
+    }
+    emit_msl_planned_with(m, plans, abi)
+}
+
+/// Alias for [[emit_msl_planned]] for callers that already hold `MslStructPlan`s.
+pub fn emit_msl_with_plans(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>) -> (str, Vec<shader_ir.Diagnostic>) {
+    emit_msl_planned_with(m, plans, shader_ir.HostAbi.vein_door())
+}
+
+pub fn emit_msl_planned(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>) -> (str, Vec<shader_ir.Diagnostic>) {
+    emit_msl_planned_with(m, plans, shader_ir.HostAbi.vein_door())
+}
+
+pub fn emit_msl_planned_with(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
+    let diags: Vec<shader_ir.Diagnostic> = []
+    let use_plans = if plans.len() == m.structs.len() { plans } else { auto_msl_plans(m) }
+    let needs = shader_ir.Needs {
+        funcs: Vec.filled<bool>(m.funcs.len(), false),
+        globals: Vec.filled<bool>(m.globals.len(), false),
+        consts: Vec.filled<bool>(m.consts.len(), false),
+        structs: Vec.filled<bool>(m.structs.len(), false),
+    }
+    for e in m.entries {
+        let n = compute_reachable(m, e.func)
+        for i in 0..needs.funcs.len() { if n.funcs[i] { needs.funcs[i] = true } }
+        for i in 0..needs.globals.len() { if n.globals[i] { needs.globals[i] = true } }
+        for i in 0..needs.consts.len() { if n.consts[i] { needs.consts[i] = true } }
+        for i in 0..needs.structs.len() { if n.structs[i] { needs.structs[i] = true } }
+    }
+    let w = Writer.with_abi(abi)
+    msl_smoothstep_and_helpers(mut w)
+    // Emit primitive-element array wrappers BEFORE structs so structs with array fields (e.g. Bender) compile cleanly.
+    msl_emit_array_wrappers_filtered(m, false, mut w)
+    msl_struct_defs(m, use_plans, needs, mut w)
+    // Emit struct-element array wrappers AFTER structs.
+    msl_emit_array_wrappers_filtered(m, true, mut w)
+    msl_const_defs(m, needs, mut w)
+    let order = func_order(m, needs)
+    for fi in order {
+        msl_emit_function(m, use_plans, fi, mut w)
+    }
+    for ei in 0..m.entries.len() {
+        msl_emit_entry(m, use_plans, ei.to_u32(), mut w)
+    }
+    (w.finish(), diags)
+}

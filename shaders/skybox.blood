@@ -1,0 +1,69 @@
+/// Skybox: cube sampling blended with a procedural gradient + sun disc
+/// (`namespace bgpu_shaders.skybox`, PLAN.md §5.9).
+///
+/// Frozen bindings (group 0 everywhere): cube tex @0, sampler @1, frame
+/// `FrameUbo` @2 (vertex: rotation-only `view_proj` supplied by the host so
+/// the view translation does not move the sky; fragment: horizon fog tint),
+/// `SkyUbo` @3 (fragment only). The fragment blend is documented in-file:
+/// procedural zenith/horizon/ground gradient (horizon pulled halfway
+/// toward `frame.fog_color` near eye level) is the base, the cube sample
+/// tints it at 25%, and a smoothstep sun disc around `sky.sun_dir` is
+/// added. The cube fetch is unconditional at the top of `fs`. Comma style
+/// throughout (front-end parser).
+namespace bgpu_shaders.skybox
+
+/// Cube-corner vertex stream: direction position @0 (object-space cube
+/// directions; the rasterized direction is the view direction).
+@derive(Copy)
+pub struct Vertex {
+    @gpu.location(0) pub position: gpu.Vec3,
+}
+
+/// Sky gradient uniform block, group 0 binding 3 (fragment stage):
+/// zenith/horizon/ground colours plus the direction *toward* the sun.
+/// `pad` rounds the block to 64 bytes under `@repr(C, nopad)`.
+@repr(C, nopad) @derive(Copy)
+pub struct SkyUbo {
+    pub zenith: simd<f32, 4>,
+    pub horizon: simd<f32, 4>,
+    pub ground: simd<f32, 4>,
+    pub sun_dir: gpu.Vec3,
+    pub pad: f32,
+}
+
+/// Vertex-to-fragment varying: clip position builtin, direction @0.
+@derive(Copy)
+pub struct Varying {
+    @gpu.builtin(position) pub position: simd<f32, 4>,
+    @gpu.location(0) pub dir: gpu.Vec3,
+}
+
+/// Fragment output: sky colour @0 plus the (never set) discard flag.
+@derive(Copy)
+pub struct FragOut {
+    @gpu.location(0) pub colour: simd<f32, 4>,
+    @gpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(v: Vertex, @gpu.group(0) @gpu.binding(2) frame: bgpu_shaders.common.FrameUbo) -> Varying {
+    let clip = frame.view_proj.mul_vec4(gpu.v4(v.position.x, v.position.y, v.position.z, 1.0))
+    Varying { position: clip, dir: v.position }
+}
+
+/// @fragment
+pub fn fs(@gpu.group(0) @gpu.binding(0) cube: gpu.TexCube, @gpu.group(0) @gpu.binding(1) samp: gpu.Sampler, @gpu.group(0) @gpu.binding(2) frame: bgpu_shaders.common.FrameUbo, @gpu.group(0) @gpu.binding(3) sky: SkyUbo, v: Varying) -> FragOut {
+    // Sample the cube unconditionally first (uniform control flow).
+    let dirn = v.dir.normalize()
+    let cube_col = gpu.sample_cube(cube, samp, dirn)
+    let t = dirn.y
+    let hz_mix = 1.0 - gpu.smoothstep_safe(0.0, 0.35, std.f32.abs(t))
+    let horizon = gpu.mix4(sky.horizon, frame.fog_color, hz_mix * 0.5)
+    let g_lo = gpu.mix4(sky.ground, horizon, gpu.smoothstep_safe(-0.4, 0.0, t))
+    let grad = gpu.mix4(g_lo, sky.zenith, gpu.smoothstep_safe(0.0, 0.4, t))
+    let sd = dirn.dot(sky.sun_dir.normalize())
+    let disc = gpu.smoothstep_safe(0.998, 0.9995, sd)
+    let sun_col = gpu.v4(2.0, 1.8, 1.4, 1.0) * disc
+    let col = gpu.mix4(grad, cube_col, 0.25) + sun_col
+    FragOut { colour: col, cut: false }
+}

@@ -1,0 +1,156 @@
+/// Yaw/pitch cameras and an orbit camera. Conventions: right-handed,
+/// Y-up; `yaw` rotates about `+Y` (positive yaw turns the view left,
+/// toward `-X` from the default `-Z`), `pitch` rotates about the camera
+/// right axis (positive pitch looks up).
+namespace scene3d
+
+/// Free-fly camera: position plus yaw/pitch orientation and lens params.
+@derive(Copy)
+pub struct Camera3D {
+    pub pos: gpu.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub fov_y_rad: f32
+    pub aspect: f32
+    pub near: f32
+    pub far: f32
+}
+
+/// Right/up/forward basis for a forward vector. Falls back to world `+X`
+/// (then `+Z`) as the up reference when `fwd` is parallel to world `+Y`,
+/// matching the fallback order in `Mat4.look_at`.
+@derive(Copy)
+struct CamBasis {
+    pub right: gpu.Vec3
+    pub up: gpu.Vec3
+    pub fwd: gpu.Vec3
+}
+
+fn cam_basis(fwd: gpu.Vec3) -> CamBasis {
+    let right_raw = fwd.cross(gpu.v3(0.0, 1.0, 0.0))
+    let right_raw = if right_raw.dot(right_raw) < 1.0e-12 { fwd.cross(gpu.v3(1.0, 0.0, 0.0)) } else { right_raw }
+    let right_raw = if right_raw.dot(right_raw) < 1.0e-12 { fwd.cross(gpu.v3(0.0, 0.0, 1.0)) } else { right_raw }
+    let right = right_raw.normalize()
+    let up = right.cross(fwd)
+    CamBasis { right, up, fwd }
+}
+
+/// Unit forward vector: `-Z` rotated by pitch about X, then yaw about Y:
+/// `(-sin(yaw)cos(pitch), sin(pitch), -cos(yaw)cos(pitch))`.
+pub fn Camera3D.forward(c: Camera3D) -> gpu.Vec3 {
+    let (sy, cy) = std.f32.sin_cos(c.yaw)
+    let (sp, cp) = std.f32.sin_cos(c.pitch)
+    gpu.v3(-sy * cp, sp, -cy * cp)
+}
+
+/// View matrix (world -> camera space; the camera looks along `-Z`).
+pub fn Camera3D.view_matrix(c: Camera3D) -> Mat4 {
+    let b = cam_basis(c.forward())
+    Mat4 {
+        c: [
+            gpu.v4(b.right.x, b.up.x, -b.fwd.x, 0.0),
+            gpu.v4(b.right.y, b.up.y, -b.fwd.y, 0.0),
+            gpu.v4(b.right.z, b.up.z, -b.fwd.z, 0.0),
+            gpu.v4(-b.right.dot(c.pos), -b.up.dot(c.pos), b.fwd.dot(c.pos), 1.0),
+        ]
+    }
+}
+
+/// Perspective projection for the given depth mode (see `Mat4.perspective`).
+pub fn Camera3D.proj_matrix(c: Camera3D, mode: DepthMode) -> Mat4 {
+    Mat4.perspective(c.fov_y_rad, c.aspect, c.near, c.far, mode)
+}
+
+/// `proj * view` (applies the view matrix first).
+pub fn Camera3D.view_proj(c: Camera3D, mode: DepthMode) -> Mat4 {
+    c.proj_matrix(mode).mul(c.view_matrix())
+}
+
+/// Frustum of this camera for the given depth mode (exact planes).
+pub fn Camera3D.frustum(c: Camera3D, mode: DepthMode) -> Frustum {
+    Frustum.from_view_proj_mode(c.view_proj(mode), mode)
+}
+
+/// Ray through NDC point `ndc` (`x, y` in `[-1, 1]`, `y` up). The center
+/// ray (`(0, 0)`) is exactly `forward`; the direction is unprojected
+/// through the camera basis, independent of the depth range.
+pub fn Camera3D.ray_from_ndc(c: Camera3D, ndc: simd<f32, 2>) -> Ray {
+    let nx = std.simd.f32x2.lane(ndc, 0u64)
+    let ny = std.simd.f32x2.lane(ndc, 1u64)
+    let (s, co) = std.f32.sin_cos(c.fov_y_rad * 0.5)
+    let tan_half = s / co
+    let b = cam_basis(c.forward())
+    let dir = b.right.scale(nx * c.aspect * tan_half)
+        .add(b.up.scale(ny * tan_half))
+        .add(b.fwd)
+    Ray.new(c.pos, dir)
+}
+
+/// Ray through pixel `px` (origin top-left, `y` down) in a `viewport` of
+/// the same pixel units. The viewport center pixel maps to `forward`.
+pub fn Camera3D.screen_ray(c: Camera3D, px: simd<f32, 2>, viewport: simd<f32, 2>) -> Ray {
+    let vw = std.simd.f32x2.lane(viewport, 0u64)
+    let vh = std.simd.f32x2.lane(viewport, 1u64)
+    let px_x = std.simd.f32x2.lane(px, 0u64)
+    let px_y = std.simd.f32x2.lane(px, 1u64)
+    let nx = if vw != 0.0 { 2.0 * px_x / vw - 1.0 } else { 0.0 }
+    let ny = if vh != 0.0 { 1.0 - 2.0 * px_y / vh } else { 0.0 }
+    c.ray_from_ndc(gpu.v2(nx, ny))
+}
+
+/// Orbit camera around a target point (same yaw/pitch convention as
+/// `Camera3D`; the camera sits at `target - forward * dist`).
+@derive(Copy)
+pub struct OrbitCam {
+    pub target: gpu.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub dist: f32
+    pub fov_y_rad: f32
+    pub aspect: f32
+    pub near: f32
+    pub far: f32
+}
+
+/// Camera position on the orbit sphere around `target`.
+pub fn OrbitCam.pos(o: OrbitCam) -> gpu.Vec3 {
+    let cam = Camera3D {
+        pos: o.target
+        yaw: o.yaw
+        pitch: o.pitch
+        fov_y_rad: o.fov_y_rad
+        aspect: o.aspect
+        near: o.near
+        far: o.far
+    }
+    o.target.sub(cam.forward().scale(o.dist))
+}
+
+/// The equivalent free-fly camera looking at `target`.
+pub fn OrbitCam.camera(o: OrbitCam) -> Camera3D {
+    Camera3D {
+        pos: o.pos()
+        yaw: o.yaw
+        pitch: o.pitch
+        fov_y_rad: o.fov_y_rad
+        aspect: o.aspect
+        near: o.near
+        far: o.far
+    }
+}
+
+/// Grab-the-world drag: `yaw -= dx * 0.005`, `pitch -= dy * 0.005`
+/// (dragging right orbits the camera left, dragging down orbits it up),
+/// with pitch clamped to `±1.45` rad so the camera never flips over.
+pub fn OrbitCam.apply_drag(mut o: OrbitCam, dx_px: f32, dy_px: f32) {
+    o.yaw = o.yaw - dx_px * 0.005
+    let p = o.pitch - dy_px * 0.005
+    o.pitch = std.f32.min(std.f32.max(p, -1.45), 1.45)
+}
+
+/// Zoom: `dist *= 1.1^(-delta)` (positive `delta` zooms in), clamped to
+/// `[0.1, 1000]`.
+pub fn OrbitCam.apply_wheel(mut o: OrbitCam, delta: f32) {
+    let d = o.dist * std.f32.pow(1.1, -delta)
+    o.dist = std.f32.min(std.f32.max(d, 0.1), 1000.0)
+}

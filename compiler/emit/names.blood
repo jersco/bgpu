@@ -1,0 +1,605 @@
+/// Shared naming, literal formatting, reachability and ordering helpers for every shader backend.
+/// Pure Blood, zero external dependencies (`caps: []`).
+namespace shader_emit
+
+// ── Backend Targets & Keyword Mangling ───────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum Target {
+    /// GLSL ES 3.00 and GLSL ES 3.10 share one reserved-word table.
+    Glsl
+    /// Metal Shading Language (C++14 based).
+    Msl
+    /// WebGPU Shading Language.
+    Wgsl
+}
+
+/// Identifiers that are ABI-fixed across every backend and must never be renamed.
+pub fn is_abi_fixed(name: str) -> bool {
+    match name {
+        "vs" | "fs" | "cs" | "door" | "numbers" => true
+        _ => false,
+    }
+}
+
+/// Reserved words in GLSL ES 3.00 / 3.10 (keywords, types, and reserved-for-future-use).
+priv fn is_glsl_reserved(name: str) -> bool {
+    match name {
+        // GLSL ES 3.00 keywords and predeclared types
+        "attribute" | "const" | "uniform" | "varying" | "layout" | "centroid" | "flat"
+        | "smooth" | "break" | "continue" | "do" | "for" | "while" | "switch" | "case"
+        | "default" | "if" | "else" | "in" | "out" | "inout" | "float" | "int" | "void"
+        | "bool" | "true" | "false" | "invariant" | "discard" | "return" | "mat2" | "mat3"
+        | "mat4" | "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2"
+        | "mat4x3" | "mat4x4" | "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4"
+        | "bvec2" | "bvec3" | "bvec4" | "uint" | "uvec2" | "uvec3" | "uvec4" | "lowp"
+        | "mediump" | "highp" | "precision" | "sampler2D" | "sampler3D" | "samplerCube"
+        | "sampler2DShadow" | "samplerCubeShadow" | "sampler2DArray" | "sampler2DArrayShadow"
+        | "isampler2D" | "isampler3D" | "isamplerCube" | "isampler2DArray" | "usampler2D"
+        | "usampler3D" | "usamplerCube" | "usampler2DArray" | "struct"
+        // GLSL ES 3.10 additions
+        | "atomic_uint" | "shared" | "buffer" | "readonly" | "writeonly" | "coherent"
+        | "restrict" | "volatile" | "precise" | "patch" | "sample"
+        // Reserved for future use
+        | "asm" | "class" | "union" | "enum" | "typedef" | "template" | "this" | "packed"
+        | "goto" | "inline" | "noinline" | "public" | "static" | "extern" | "external"
+        | "interface" | "long" | "short" | "double" | "half" | "fixed" | "unsigned" | "superp"
+        | "input" | "output" | "common" | "partition" | "active" | "filter" | "resource"
+        | "hvec2" | "hvec3" | "hvec4" | "dvec2" | "dvec3" | "dvec4" | "fvec2" | "fvec3"
+        | "fvec4" | "sampler1D" | "sampler1DShadow" | "sampler1DArray" | "sampler1DArrayShadow"
+        | "isampler1D" | "isampler1DArray" | "usampler1D" | "usampler1DArray"
+        | "sampler2DRect" | "sampler2DRectShadow" | "isampler2DRect" | "usampler2DRect"
+        | "samplerBuffer" | "isamplerBuffer" | "usamplerBuffer" | "sampler2DMS"
+        | "isampler2DMS" | "usampler2DMS" | "sampler2DMSArray" | "isampler2DMSArray"
+        | "usampler2DMSArray" | "samplerCubeArray" | "samplerCubeArrayShadow"
+        | "isamplerCubeArray" | "usamplerCubeArray" | "image1D" | "iimage1D" | "uimage1D"
+        | "image2D" | "iimage2D" | "uimage2D" | "image3D" | "iimage3D" | "uimage3D"
+        | "imageCube" | "iimageCube" | "uimageCube" | "imageBuffer" | "iimageBuffer"
+        | "uimageBuffer" | "image1DArray" | "iimage1DArray" | "uimage1DArray"
+        | "image2DArray" | "iimage2DArray" | "uimage2DArray" | "imageCubeArray"
+        | "iimageCubeArray" | "uimageCubeArray" | "image2DRect" | "iimage2DRect"
+        | "uimage2DRect" | "image1DShadow" | "image2DShadow" | "imageCubeShadow"
+        | "image1DArrayShadow" | "image2DArrayShadow" | "imageCubeArrayShadow" => true
+        _ => false,
+    }
+}
+
+/// Reserved words in Metal Shading Language: C++14 keywords plus Metal address-space,
+/// stage, and built-in type keywords.
+priv fn is_msl_reserved(name: str) -> bool {
+    match name {
+        // C++ keywords
+        "alignas" | "alignof" | "and" | "and_eq" | "asm" | "auto" | "bitand" | "bitor" | "bool"
+        | "break" | "case" | "catch" | "char" | "char16_t" | "char32_t" | "class" | "compl"
+        | "const" | "const_cast" | "constexpr" | "continue" | "decltype" | "default" | "delete"
+        | "do" | "double" | "dynamic_cast" | "else" | "enum" | "explicit" | "export" | "extern"
+        | "false" | "float" | "for" | "friend" | "goto" | "if" | "inline" | "int" | "long"
+        | "mutable" | "namespace" | "new" | "noexcept" | "not" | "not_eq" | "nullptr"
+        | "operator" | "or" | "or_eq" | "private" | "protected" | "public" | "register"
+        | "reinterpret_cast" | "return" | "short" | "signed" | "sizeof" | "static"
+        | "static_assert" | "static_cast" | "struct" | "switch" | "template" | "this"
+        | "thread_local" | "throw" | "true" | "try" | "typedef" | "typeid" | "typename"
+        | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile" | "wchar_t"
+        | "while" | "xor" | "xor_eq"
+        // Metal keywords, address spaces, and reserved type names
+        | "metal" | "constant" | "device" | "threadgroup" | "thread" | "threadgroup_imageblock"
+        | "kernel" | "vertex" | "fragment" | "half" | "uchar" | "ushort" | "uint" | "ulong"
+        | "size_t" | "ptrdiff_t" | "sampler" | "texture" | "imageblock" | "ray_data"
+        | "object_data" | "uniform" | "in" | "out" | "inout" | "main" => true
+        _ => false,
+    }
+}
+
+/// Reserved words in WGSL (keywords §15.2, reserved words §15.3, and predeclared type names).
+priv fn is_wgsl_reserved(name: str) -> bool {
+    match name {
+        // Keywords
+        "alias" | "break" | "case" | "const" | "const_assert" | "continue" | "continuing"
+        | "default" | "diagnostic" | "discard" | "else" | "enable" | "false" | "fn" | "for"
+        | "if" | "let" | "loop" | "override" | "requires" | "return" | "struct" | "switch"
+        | "true" | "var" | "while"
+        // Reserved words
+        | "NULL" | "Self" | "abstract" | "active" | "alignas" | "alignof" | "as" | "asm"
+        | "asm_fragment" | "async" | "attribute" | "auto" | "await" | "become" | "binding_array"
+        | "cast" | "catch" | "class" | "co_await" | "co_return" | "co_yield" | "coherent"
+        | "column_major" | "common" | "compile" | "compile_fragment" | "concept" | "const_cast"
+        | "consteval" | "constexpr" | "constinit" | "crate" | "debugger" | "decltype" | "delete"
+        | "demote" | "demote_to_helper" | "do" | "dynamic_cast" | "enum" | "explicit" | "export"
+        | "extends" | "extern" | "external" | "fallthrough" | "filter" | "final" | "finally"
+        | "friend" | "from" | "fxgroup" | "get" | "goto" | "groupshared" | "highp" | "impl"
+        | "implements" | "import" | "inline" | "instanceof" | "interface" | "layout" | "lowp"
+        | "macro" | "macro_rules" | "match" | "mediump" | "meta" | "mod" | "module" | "move"
+        | "mut" | "mutable" | "namespace" | "new" | "nil" | "noexcept" | "noinline"
+        | "nointerpolation" | "non_coherent" | "noncoherent" | "noperspective" | "null"
+        | "nullptr" | "of" | "operator" | "package" | "packoffset" | "partition" | "pass"
+        | "patch" | "pixelfragment" | "precise" | "precision" | "premerge" | "priv" | "protected"
+        | "pub" | "public" | "readonly" | "ref" | "regardless" | "register" | "reinterpret_cast"
+        | "require" | "resource" | "restrict" | "self" | "set" | "shared" | "sizeof" | "smooth"
+        | "snorm" | "static" | "static_assert" | "static_cast" | "std" | "subroutine" | "super"
+        | "superp" | "target" | "template" | "this" | "thread_local" | "throw" | "trait" | "try"
+        | "type" | "typedef" | "typeid" | "typename" | "typeof" | "union" | "unless" | "unorm"
+        | "unsafe" | "unsized" | "use" | "using" | "varying" | "virtual" | "volatile" | "wgsl"
+        | "where" | "with" | "writeonly" | "yield"
+        // Predeclared type names
+        | "array" | "atomic" | "bool" | "f16" | "f32" | "i32" | "ptr" | "sampler"
+        | "sampler_comparison" | "texture_1d" | "texture_2d" | "texture_2d_array"
+        | "texture_3d" | "texture_cube" | "texture_cube_array" | "texture_multisampled_2d"
+        | "texture_external" | "texture_storage_1d" | "texture_storage_2d"
+        | "texture_storage_2d_array" | "texture_storage_3d" | "texture_depth_2d"
+        | "texture_depth_2d_array" | "texture_depth_cube" | "texture_depth_cube_array"
+        | "texture_depth_multisampled_2d" | "u32" | "vec2" | "vec2f" | "vec2h" | "vec2i"
+        | "vec2u" | "vec3" | "vec3f" | "vec3h" | "vec3i" | "vec3u" | "vec4" | "vec4f"
+        | "vec4h" | "vec4i" | "vec4u" | "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3"
+        | "mat3x4" | "mat4x2" | "mat4x3" | "mat4x4" | "mat2x2f" | "mat2x3f" | "mat2x4f"
+        | "mat3x2f" | "mat3x3f" | "mat3x4f" | "mat4x2f" | "mat4x3f" | "mat4x4f"
+        | "mat2x2h" | "mat2x3h" | "mat2x4h" | "mat3x2h" | "mat3x3h" | "mat3x4h"
+        | "mat4x2h" | "mat4x3h" | "mat4x4h" => true
+        _ => false,
+    }
+}
+
+/// Whether `name` must be escaped for `target` (keywords, reserved prefixes, and double
+/// underscores reserved by GLSL / C++ or WGSL).
+pub fn is_reserved(name: str, target: Target) -> bool {
+    match target {
+        .Glsl => is_glsl_reserved(name) || name.starts_with("gl_") || name.starts_with("__")
+            || name.contains("__"),
+        .Msl => is_msl_reserved(name) || name.starts_with("__") || name.contains("__"),
+        .Wgsl => is_wgsl_reserved(name) || name.starts_with("__") || name.contains("__"),
+    }
+}
+
+/// Deterministic identifier mangling for `target`. ABI-fixed names (`vs`, `fs`, `cs`,
+/// `door`, `numbers`) are never changed. Keyword collisions append `_` (repeated until
+/// free); names carrying a reserved `gl_` / `__` prefix or `__` infix are prefixed `u_`.
+pub fn mangle(name: str, target: Target) -> str {
+    if is_abi_fixed(name) { return name.clone() }
+    if name.starts_with("gl_") || name.starts_with("__") || name.contains("__") {
+        // Reserve the `gl_` prefix and any `__` pair: prefix with `u` and rewrite every
+        // underscore that follows an underscore as `x_`, so the result never contains
+        // `__`, never starts with `gl_`, and stays deterministic.
+        let out = "u"
+        let prev_us = false
+        let i = 0u64
+        let n = name.len()
+        while i < n {
+            let b = name.byte(i)
+            if b == 95u8 && prev_us {
+                out.push("x_")
+            } else {
+                out.push_byte(b)
+                prev_us = b == 95u8
+            }
+            i += 1u64
+        }
+        while is_reserved(out, target) { out.push("_") }
+        return out
+    }
+    if !is_reserved(name, target) { return name.clone() }
+    let out = "${name}_"
+    while is_reserved(out, target) { out.push("_") }
+    out
+}
+
+// ── Scalar Text Formatting ───────────────────────────────────────────────────
+
+pub fn fmt_u32(x: u32) -> str {
+    let s = ""
+    s.push_u64(x.to_u64())
+    s
+}
+
+pub fn fmt_i32(x: i32) -> str {
+    if x == -2147483648i32 { return "(-2147483647 - 1)".clone() }
+    let s = ""
+    s.push_i64(x.to_i64())
+    s
+}
+
+/// Format `x` as a float literal that is valid in GLSL, MSL and WGSL: it always has a `.`
+/// or exponent, e.g. `1.0`, `0.0`, `-0.5`, `1.0e-5`. Non-finite values degrade to finite
+/// sentinel literals so the output stays syntactically valid on every backend.
+pub fn fmt_f32(x: f32) -> str {
+    if x.is_nan() { return "0.0" }
+    if x.is_infinite() {
+        if x < 0.0 { return "-1.0e38" }
+        return "1.0e38"
+    }
+    let out = ""
+    out.push_f32_shortest(x)
+    ensure_float_token(move out)
+}
+
+/// Ensure a shortest-formatted float has a decimal point before any exponent so it is
+/// never parsed as an integer (GLSL ES requires a `.` or explicit exponent; WGSL/MSL
+/// accept both, so the `.` form is the portable choice).
+fn ensure_float_token(move s: str) -> str {
+    let has_dot = s.contains(".")
+    let has_exp = s.contains("e") || s.contains("E")
+    if has_dot { return s }
+    if has_exp {
+        // Insert ".0" before the exponent marker.
+        let i = 0u64
+        let n = s.len()
+        let out = ""
+        let done = false
+        while i < n {
+            let b = s.byte(i)
+            if !done && (b == 101u8 || b == 69u8) {
+                out.push(".0")
+                done = true
+            }
+            s_push_byte(mut out, b)
+            i += 1u64
+        }
+        return out
+    }
+    "${s}.0"
+}
+
+priv fn s_push_byte(mut s: str, b: u8) {
+    // All bytes handled here are ASCII from float formatting output.
+    s.push_byte(b)
+}
+
+// ── Reachability (standalone from shader_ir.Module) ──────────────────────────
+
+/// Mark a type (and any nested struct/array element types) reachable.
+pub fn mark_type(m: shader_ir.Module, ty: shader_ir.TypeId, mut needs: shader_ir.Needs) {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Struct(sid) => {
+            if needs.structs[sid.index.to_u64()] { return }
+            needs.structs[sid.index.to_u64()] = true
+            let sd = m.structs[sid.index.to_u64()]
+            for f in sd.fields {
+                mark_type(m, f.ty, mut needs)
+            }
+        }
+        .Array { elem, len: _ } => mark_type(m, elem, mut needs)
+        _ => {}
+    }
+}
+
+pub fn mark_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut needs: shader_ir.Needs) {
+    let ex = m.exprs[e.index.to_u64()]
+    mark_type(m, ex.ty, mut needs)
+    match ex.kind {
+        .Literal(_) => {}
+        .Local(_) => {}
+        .Global(gid) => {
+            let gi = gid.index.to_u64()
+            if !needs.globals[gi] {
+                needs.globals[gi] = true
+                let g = m.globals[gi]
+                mark_type(m, g.ty, mut needs)
+                if g.init is .Some(init) { mark_expr(m, init, mut needs) }
+            }
+        }
+        .Const(cid) => {
+            let ci = cid.index.to_u64()
+            if !needs.consts[ci] {
+                needs.consts[ci] = true
+                let c = m.consts[ci]
+                mark_type(m, c.ty, mut needs)
+            }
+        }
+        .Field { base, field: _ } => mark_expr(m, base, mut needs)
+        .Swizzle { base, parts: _ } => mark_expr(m, base, mut needs)
+        .Index { base, index } => {
+            mark_expr(m, base, mut needs)
+            mark_expr(m, index, mut needs)
+        }
+        .Call { func, args } => {
+            for a in args { mark_expr(m, a, mut needs) }
+            mark_func(m, func, mut needs)
+        }
+        .Intrinsic { which: _, args } => {
+            for a in args { mark_expr(m, a, mut needs) }
+        }
+        .Convert { value, from, kind: _ } => {
+            mark_type(m, from, mut needs)
+            mark_expr(m, value, mut needs)
+        }
+        .Construct { kind: _, args } => {
+            for a in args { mark_expr(m, a, mut needs) }
+        }
+        .Unary { op: _, value } => mark_expr(m, value, mut needs)
+        .Binary { op: _, lhs, rhs } => {
+            mark_expr(m, lhs, mut needs)
+            mark_expr(m, rhs, mut needs)
+        }
+        .Select { cond, accept, reject } => {
+            mark_expr(m, cond, mut needs)
+            mark_expr(m, accept, mut needs)
+            mark_expr(m, reject, mut needs)
+        }
+        .Zero => {}
+    }
+}
+
+pub fn mark_block(m: shader_ir.Module, b: shader_ir.BlockId, mut needs: shader_ir.Needs) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        mark_stmt(m, s, mut needs)
+    }
+}
+
+pub fn mark_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut needs: shader_ir.Needs) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            mark_local_ty(m, local, mut needs)
+            mark_expr(m, init, mut needs)
+        }
+        .Var { local, init } => {
+            mark_local_ty(m, local, mut needs)
+            if init is .Some(e) { mark_expr(m, e, mut needs) }
+        }
+        .Assign { target, op: _, value } => {
+            mark_expr(m, target, mut needs)
+            mark_expr(m, value, mut needs)
+        }
+        .Expr(e) => mark_expr(m, e, mut needs)
+        .If { cond, then_, else_ } => {
+            mark_expr(m, cond, mut needs)
+            mark_block(m, then_, mut needs)
+            if else_ is .Some(eb) { mark_block(m, eb, mut needs) }
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(is) { mark_stmt(m, is, mut needs) }
+            if cond is .Some(ce) { mark_expr(m, ce, mut needs) }
+            if update is .Some(us) { mark_stmt(m, us, mut needs) }
+            mark_block(m, body, mut needs)
+        }
+        .While { cond, body } => {
+            mark_expr(m, cond, mut needs)
+            mark_block(m, body, mut needs)
+        }
+        .Switch { scrutinee, cases } => {
+            mark_expr(m, scrutinee, mut needs)
+            for c in cases { mark_block(m, c.body, mut needs) }
+        }
+        .Break | .Continue => {}
+        .Return { value } => {
+            if value is .Some(e) { mark_expr(m, e, mut needs) }
+        }
+        .Discard => {}
+    }
+}
+
+/// LocalId resolution convention: the first `params.len()` local ids are the function's
+/// parameters (when `locals` does not mirror them); otherwise ids index `locals` directly
+/// (with params optionally appended). `local_ty` supports both layouts.
+pub fn local_ty(f: shader_ir.Function, id: shader_ir.LocalId) -> shader_ir.TypeId {
+    let i = id.index.to_u64()
+    let p = f.params.len()
+    if locals_mirror_params(f) {
+        if i < f.locals.len() { return f.locals[i].ty }
+        if i - f.locals.len() < p { return f.params[i - f.locals.len()].ty }
+        return f.params[0].ty
+    }
+    if i < p { return f.params[i].ty }
+    let j = i - p
+    if j < f.locals.len() { return f.locals[j].ty }
+    if i < f.locals.len() { return f.locals[i].ty }
+    f.params[0].ty
+}
+
+pub fn local_name_raw(f: shader_ir.Function, id: shader_ir.LocalId) -> str {
+    let i = id.index.to_u64()
+    let p = f.params.len()
+    if locals_mirror_params(f) {
+        if i < f.locals.len() { return f.locals[i].name.clone() }
+        if i - f.locals.len() < p { return f.params[i - f.locals.len()].name.clone() }
+        return "v${i}".clone()
+    }
+    if i < p { return f.params[i].name.clone() }
+    let j = i - p
+    if j < f.locals.len() { return f.locals[j].name.clone() }
+    if i < f.locals.len() { return f.locals[i].name.clone() }
+    "v${i}"
+}
+
+/// Whether `fn.locals` starts with copies of the parameters (some lowerings store params
+/// in the unified local table; others keep only non-parameter locals there).
+pub fn locals_mirror_params(f: shader_ir.Function) -> bool {
+    let p = f.params.len()
+    if p == 0 || f.locals.len() < p { return false }
+    for k in 0..p {
+        let lp = f.locals[k]
+        let pp = f.params[k]
+        if lp.name != pp.name || lp.ty != pp.ty { return false }
+    }
+    true
+}
+
+/// Whether `id` refers to a parameter of `f`, and its parameter index.
+pub fn param_index_of(f: shader_ir.Function, id: shader_ir.LocalId) -> Option<u32> {
+    let i = id.index.to_u64()
+    let p = f.params.len()
+    if locals_mirror_params(f) {
+        if i < p { return .Some(i.to_u32()) }
+        return .None
+    }
+    if i < p { return .Some(i.to_u32()) }
+    .None
+}
+
+pub fn mark_local_ty(m: shader_ir.Module, local: shader_ir.LocalId, mut needs: shader_ir.Needs) {
+    // Local types are marked by mark_func from the owning function's tables.
+    let _ = m
+    let _ = local
+    let _ = needs
+}
+
+pub fn mark_func(m: shader_ir.Module, fid: shader_ir.FuncId, mut needs: shader_ir.Needs) {
+    let fi = fid.index.to_u64()
+    if needs.funcs[fi] { return }
+    needs.funcs[fi] = true
+    let f = m.funcs[fi]
+    for p in f.params { mark_type(m, p.ty, mut needs) }
+    mark_type(m, f.result, mut needs)
+    for l in f.locals { mark_type(m, l.ty, mut needs) }
+    mark_block(m, f.body, mut needs)
+}
+
+/// Transitive reachable functions, globals, consts, and structs from `entry`.
+pub fn compute_reachable(m: shader_ir.Module, entry: shader_ir.FuncId) -> shader_ir.Needs {
+    let needs = shader_ir.Needs {
+        funcs: Vec.filled<bool>(m.funcs.len(), false),
+        globals: Vec.filled<bool>(m.globals.len(), false),
+        consts: Vec.filled<bool>(m.consts.len(), false),
+        structs: Vec.filled<bool>(m.structs.len(), false),
+    }
+    mark_func(m, entry, mut needs)
+    needs
+}
+
+/// Per-function transitive reachability: entry `i` is `compute_reachable(m, FuncId { i })`.
+/// `compute_func_globals(m)[i].globals` is exactly the set of globals helper `i` needs
+/// threaded to it (MSL) and `compute_func_globals(m)[i].funcs` its transitive callees.
+pub fn compute_func_globals(m: shader_ir.Module) -> Vec<shader_ir.Needs> {
+    let out: Vec<shader_ir.Needs> = []
+    for i in 0..m.funcs.len() {
+        out.push(compute_reachable(m, shader_ir.FuncId { index: i.to_u32() }))
+    }
+    out
+}
+
+/// All function indices directly called from an expression (deduplicated, discovery order).
+pub fn direct_callees(m: shader_ir.Module, f: shader_ir.Function) -> Vec<u32> {
+    let out: Vec<u32> = []
+    collect_calls_block(m, f.body, mut out)
+    out
+}
+
+fn push_callee(mut out: Vec<u32>, fid: shader_ir.FuncId) {
+    let idx = fid.index
+    for x in out { if x == idx { return } }
+    out.push(idx)
+}
+
+pub fn collect_calls_block(m: shader_ir.Module, b: shader_ir.BlockId, mut out: Vec<u32>) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts { collect_calls_stmt(m, s, mut out) }
+}
+
+pub fn collect_calls_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut out: Vec<u32>) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local: _, init } => collect_calls_expr(m, init, mut out)
+        .Var { local: _, init } => {
+            if init is .Some(e) { collect_calls_expr(m, e, mut out) }
+        }
+        .Assign { target, op: _, value } => {
+            collect_calls_expr(m, target, mut out)
+            collect_calls_expr(m, value, mut out)
+        }
+        .Expr(e) => collect_calls_expr(m, e, mut out)
+        .If { cond, then_, else_ } => {
+            collect_calls_expr(m, cond, mut out)
+            collect_calls_block(m, then_, mut out)
+            if else_ is .Some(eb) { collect_calls_block(m, eb, mut out) }
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(is) { collect_calls_stmt(m, is, mut out) }
+            if cond is .Some(ce) { collect_calls_expr(m, ce, mut out) }
+            if update is .Some(us) { collect_calls_stmt(m, us, mut out) }
+            collect_calls_block(m, body, mut out)
+        }
+        .While { cond, body } => {
+            collect_calls_expr(m, cond, mut out)
+            collect_calls_block(m, body, mut out)
+        }
+        .Switch { scrutinee, cases } => {
+            collect_calls_expr(m, scrutinee, mut out)
+            for c in cases { collect_calls_block(m, c.body, mut out) }
+        }
+        .Break | .Continue | .Discard => {}
+        .Return { value } => {
+            if value is .Some(e) { collect_calls_expr(m, e, mut out) }
+        }
+    }
+}
+
+pub fn collect_calls_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut out: Vec<u32>) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(_) | .Local(_) | .Global(_) | .Const(_) | .Zero => {}
+        .Field { base, field: _ } => collect_calls_expr(m, base, mut out)
+        .Swizzle { base, parts: _ } => collect_calls_expr(m, base, mut out)
+        .Index { base, index } => {
+            collect_calls_expr(m, base, mut out)
+            collect_calls_expr(m, index, mut out)
+        }
+        .Call { func, args } => {
+            for a in args { collect_calls_expr(m, a, mut out) }
+            push_callee(mut out, func)
+        }
+        .Intrinsic { which: _, args } => {
+            for a in args { collect_calls_expr(m, a, mut out) }
+        }
+        .Convert { value, from: _, kind: _ } => collect_calls_expr(m, value, mut out)
+        .Construct { kind: _, args } => {
+            for a in args { collect_calls_expr(m, a, mut out) }
+        }
+        .Unary { op: _, value } => collect_calls_expr(m, value, mut out)
+        .Binary { op: _, lhs, rhs } => {
+            collect_calls_expr(m, lhs, mut out)
+            collect_calls_expr(m, rhs, mut out)
+        }
+        .Select { cond, accept, reject } => {
+            collect_calls_expr(m, cond, mut out)
+            collect_calls_expr(m, accept, mut out)
+            collect_calls_expr(m, reject, mut out)
+        }
+    }
+}
+
+/// Reverse-topological order (callees before callers) of all reachable functions.
+pub fn func_order(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32> {
+    let state = Vec.filled<u8>(m.funcs.len(), 0u8)
+    let order: Vec<u32> = []
+    for i in 0..m.funcs.len() {
+        if needs.funcs[i] { visit_func(m, i.to_u32(), mut state, mut order) }
+    }
+    order
+}
+
+fn visit_func(m: shader_ir.Module, fi: u32, mut state: Vec<u8>, mut order: Vec<u32>) {
+    let i = fi.to_u64()
+    if state[i] != 0u8 { return }
+    state[i] = 1u8
+    let callees = direct_callees(m, m.funcs[i])
+    for c in callees {
+        if state[c.to_u64()] == 0u8 { visit_func(m, c, mut state, mut order) }
+    }
+    state[i] = 2u8
+    order.push(fi)
+}
+
+/// Indices of globals reachable through `needs`, in ascending module order.
+pub fn needed_global_ids(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..m.globals.len() {
+        if needs.globals[i] { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Find the first entry point matching `stage`.
+pub fn find_entry(m: shader_ir.Module, stage: shader_ir.Stage) -> Option<u32> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].stage == stage { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Whether expression `e` (an lvalue candidate) is a direct alias of a by-ref parameter.
+pub fn is_var_or_member(e: shader_ir.Expr) -> bool {
+    match e.kind {
+        .Local(_) | .Index { .. } | .Field { .. } => true
+        _ => false,
+    }
+}

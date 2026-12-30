@@ -1,0 +1,63 @@
+/// Vein `ui.Shader` bundle assembler: exact wire string, FNV-1a content id, GLSL + MSL + WGSL.
+namespace shader_emit
+
+pub struct DoorBundle {
+    pub id: u64,
+    pub record: u32,
+    pub shape: u32,
+    pub code: str,
+    pub wgsl: str,
+}
+
+/// 64-bit FNV-1a (basis `0xcbf29ce484222325`, prime `0x100000001b3`), bit-identical to
+/// `vein/cli/shaders.blood`'s content id. Wrapping 32/64-bit multiply via `@overflow(wrap)`.
+@overflow(wrap)
+pub fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 0x100000001b3u64
+        i += 1u64
+    }
+    h
+}
+
+/// Assemble Vein's exact `ui.Shader.code` wire format:
+/// `layout_header + "--- vertex\n" + vs + "--- fragment\n" + fs + "--- metal\n" + msl`.
+/// Emit GLSL ES 3.00 vertex + fragment, MSL and WGSL for `m`, then assemble the Vein
+/// `ui.Shader.code` wire string and its content-addressed FNV-1a id.
+pub fn emit_door_bundle(m: shader_ir.Module, layout_header: str, record_bytes: u32, shape_bytes: u32) -> (DoorBundle, Vec<shader_ir.Diagnostic>) {
+    let diags: Vec<shader_ir.Diagnostic> = []
+    let (vs, vd) = emit_glsl(m, .Vertex)
+    let (fs, fd) = emit_glsl(m, .Fragment)
+    let (msl, md) = emit_msl(m)
+    let (wgsl, wd) = emit_wgsl(m)
+    for d in move vd { diags.push(d) }
+    for d in move fd { diags.push(d) }
+    for d in move md { diags.push(d) }
+    for d in move wd { diags.push(d) }
+
+    let code = ""
+    code.push(layout_header)
+    // C14: separator newline so `--- vertex` never glues onto the last header line.
+    if layout_header.len() > 0u64 && layout_header.byte(layout_header.len() - 1u64) != 10u8 {
+        code.push("\n")
+    }
+    code.push("--- vertex\n")
+    code.push(vs)
+    code.push("--- fragment\n")
+    code.push(fs)
+    code.push("--- metal\n")
+    code.push(msl)
+    let id = fnv1a_64(code)
+    let bundle = DoorBundle {
+        id,
+        record: record_bytes,
+        shape: shape_bytes,
+        code,
+        wgsl,
+    }
+    (bundle, diags)
+}

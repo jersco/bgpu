@@ -1,0 +1,183 @@
+/// Unit quaternion type for `scene3d`: Hamilton convention `(x, y, z, w)`
+/// with `w` the scalar part. `Quat.mul(a, b)` is the Hamilton product
+/// `a ⊗ b`, which applies `b` first and then `a` (matching `Mat4.mul`).
+namespace scene3d
+
+/// Hamilton quaternion. Unit quaternions represent rotations; `q` and `-q`
+/// are the same rotation.
+@derive(Copy)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+/// Negated quaternion (same rotation, opposite hemisphere).
+fn quat_neg(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+}
+
+/// Clamp `t` to `[0, 1]` (blend parameters never extrapolate here).
+fn quat_clamp01(t: f32) -> f32 {
+    std.f32.min(std.f32.max(t, 0.0), 1.0)
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+/// Rotation of `rad` radians about `axis` (right-hand rule). The axis is
+/// normalized internally; a zero axis yields the identity.
+pub fn Quat.from_axis_angle(axis: gpu.Vec3, rad: f32) -> Quat {
+    let a = axis.normalize()
+    let (s, c) = std.f32.sin_cos(rad * 0.5)
+    if a.dot(a) < 1.0e-24 { return Quat.identity() }
+    Quat { x: a.x * s, y: a.y * s, z: a.z * s, w: c }
+}
+
+/// Euler rotation from `rad = (x, y, z)` angles about the X, Y and Z axes.
+///
+/// The result is `Rz * Ry * Rx`: a vector is rotated by the X angle first,
+/// then Y, then Z (extrinsic X-then-Y-then-Z application, equivalently
+/// intrinsic Z-then-Y-then-X). I.e.
+/// `from_euler_xyz((x, y, z)) == qz ⊗ qy ⊗ qx`.
+pub fn Quat.from_euler_xyz(rad: gpu.Vec3) -> Quat {
+    let qx = Quat.from_axis_angle(gpu.v3(1.0, 0.0, 0.0), rad.x)
+    let qy = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), rad.y)
+    let qz = Quat.from_axis_angle(gpu.v3(0.0, 0.0, 1.0), rad.z)
+    qz.mul(qy.mul(qx))
+}
+
+/// Hamilton product `a ⊗ b`: applies `b`, then `a`.
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+/// Conjugate `(-x, -y, -z, w)`.
+pub fn Quat.conj(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// Inverse of a unit quaternion. The input is renormalized first, so this is
+/// the conjugate of the nearest unit quaternion (exact for unit inputs).
+pub fn Quat.inverse_unit(q: Quat) -> Quat {
+    q.normalize().conj()
+}
+
+/// Unit-length copy; a degenerate (near-zero) quaternion becomes the identity.
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if len2 < 1.0e-24 { return Quat.identity() }
+    let inv = 1.0 / std.f32.sqrt(len2)
+    Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// 4-component dot product (`cos` of the angle between the two quaternions).
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+/// Spherical interpolation along the shortest arc: `b` is flipped into the
+/// same hemisphere as `a` when `dot(a, b) < 0`, and `t` is clamped to
+/// `[0, 1]`. Near-parallel inputs fall back to `nlerp`.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let tc = quat_clamp01(t)
+    let qa = a.normalize()
+    let bn = b.normalize()
+    let qb = if qa.dot(bn) < 0.0 { quat_neg(bn) } else { bn }
+    let d = qa.dot(qb)
+    if d > 0.9995 { return qa.nlerp(qb, tc) }
+    let dc = std.f32.min(std.f32.max(d, -1.0), 1.0)
+    let theta = std.f32.acos(dc)
+    let (sin_theta, _) = std.f32.sin_cos(theta)
+    if std.f32.abs(sin_theta) < 1.0e-12 { return qa.nlerp(qb, tc) }
+    let sa = std.f32.sin((1.0 - tc) * theta) / sin_theta
+    let sb = std.f32.sin(tc * theta) / sin_theta
+    Quat {
+        x: qa.x * sa + qb.x * sb
+        y: qa.y * sa + qb.y * sb
+        z: qa.z * sa + qb.z * sb
+        w: qa.w * sa + qb.w * sb
+    }
+}
+
+/// Normalized linear interpolation with the same shortest-path hemisphere
+/// flip as `slerp`; `t` is clamped to `[0, 1]`.
+pub fn Quat.nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let tc = quat_clamp01(t)
+    let qa = a.normalize()
+    let bn = b.normalize()
+    let qb = if qa.dot(bn) < 0.0 { quat_neg(bn) } else { bn }
+    Quat {
+        x: qa.x + (qb.x - qa.x) * tc
+        y: qa.y + (qb.y - qa.y) * tc
+        z: qa.z + (qb.z - qa.z) * tc
+        w: qa.w + (qb.w - qa.w) * tc
+    }.normalize()
+}
+
+/// Rotate `v` by `q` (via `to_mat4`, so this always agrees with the matrix).
+pub fn Quat.rotate_vec3(q: Quat, v: gpu.Vec3) -> gpu.Vec3 {
+    q.to_mat4().mul_dir(v)
+}
+
+/// Rotation matrix of the normalized quaternion (column-major `m[row][col]`
+/// in row terms: column 0 is the image of `+X`, and so on).
+pub fn Quat.to_mat4(q: Quat) -> Mat4 {
+    let n = q.normalize()
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    let w = n.w
+    let xx = x * x
+    let yy = y * y
+    let zz = z * z
+    // Rows of the rotation matrix.
+    let m00 = 1.0 - 2.0 * (yy + zz)
+    let m01 = 2.0 * (x * y - z * w)
+    let m02 = 2.0 * (x * z + y * w)
+    let m10 = 2.0 * (x * y + z * w)
+    let m11 = 1.0 - 2.0 * (xx + zz)
+    let m12 = 2.0 * (y * z - x * w)
+    let m20 = 2.0 * (x * z - y * w)
+    let m21 = 2.0 * (y * z + x * w)
+    let m22 = 1.0 - 2.0 * (xx + yy)
+    Mat4 {
+        c: [
+            gpu.v4(m00, m10, m20, 0.0),
+            gpu.v4(m01, m11, m21, 0.0),
+            gpu.v4(m02, m12, m22, 0.0),
+            gpu.v4(0.0, 0.0, 0.0, 1.0),
+        ]
+    }
+}
+
+/// `(axis, angle)` of the normalized quaternion, with `angle` in `[0, pi]`
+/// (a negative scalar part is flipped into the positive hemisphere first).
+/// The identity's axis is reported as `+X` with angle 0.
+pub fn Quat.to_axis_angle(q: Quat) -> (gpu.Vec3, f32) {
+    let qn = q.normalize()
+    let n = if qn.w < 0.0 { quat_neg(qn) } else { qn }
+    let w = std.f32.min(std.f32.max(n.w, 0.0), 1.0)
+    let angle = 2.0 * std.f32.acos(w)
+    let s2 = 1.0 - w * w
+    if s2 < 1.0e-12 { return (gpu.v3(1.0, 0.0, 0.0), angle) }
+    let s = std.f32.sqrt(s2)
+    (gpu.v3(n.x / s, n.y / s, n.z / s).normalize(), angle)
+}
+
+/// Interop with `anim.BonePose` rotation lanes: `(x, y, z, w)` -> `Quat`.
+pub fn Quat.from_bone_vec4(v: simd<f32, 4>) -> Quat {
+    Quat { x: gpu.x(v), y: gpu.y(v), z: gpu.z(v), w: gpu.w(v) }
+}
+
+/// Interop with `anim.BonePose` rotation lanes: `Quat` -> `(x, y, z, w)`.
+pub fn Quat.to_bone_vec4(q: Quat) -> simd<f32, 4> {
+    gpu.v4(q.x, q.y, q.z, q.w)
+}

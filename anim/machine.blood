@@ -1,0 +1,636 @@
+namespace anim
+
+/// Policy applied when `Machine.request` targets a state while another state or
+/// transition is active.
+@derive(Copy, Eq)
+pub enum Interrupt {
+    /// Snapshot the current *blended* output as the new `from` pose, so
+    /// interrupting a half-finished transition has zero visual snap.
+    BlendFromCurrent,
+    /// Start a fresh crossfade from the current target state (drops any
+    /// in-flight blend; cheap, but a mid-blend request jumps to the target).
+    Crossfade,
+    /// Wait for the active blend to finish and (for a non-looping state) for
+    /// the current clip to reach its end, then enter the queued state.
+    Queue,
+    /// Hard-restart the clip timer to 0 when re-entering the current state;
+    /// otherwise transitions to the new state like `Crossfade`.
+    Restart,
+}
+
+/// Animator parameter block for guarded transitions: 8 floats, 8 bools and
+/// 8 trigger counters. `Copy`, zero heap; build with `Params.zero()`.
+@derive(Copy)
+pub struct Params {
+    pub f: [f32; 8],
+    pub b: [bool; 8],
+    pub trig: [u32; 8],
+}
+
+/// All-zero parameter block.
+pub fn Params.zero() -> Params {
+    Params { f: [0.0; 8], b: [false; 8], trig: [0u32; 8] }
+}
+
+/// Alias for `Params.zero()`.
+pub fn Params.new() -> Params {
+    Params.zero()
+}
+
+/// Fires trigger `index` (`trig[index] += 1`); out-of-range indices are a no-op.
+pub fn Params.fire(mut p: Params, index: u64) {
+    if index < 8u64 { p.trig[index] += 1u32 }
+}
+
+/// Consumes trigger `index`: returns `true` once if it was fired (then
+/// clears it to 0), `false` otherwise (including out-of-range indices).
+pub fn Params.consume(mut p: Params, index: u64) -> bool {
+    if index >= 8u64 { return false }
+    if p.trig[index] == 0u32 { return false }
+    p.trig[index] = 0u32
+    true
+}
+
+/// Transition request settings.
+@derive(Copy)
+pub struct Transition {
+    /// Blend length in seconds. `<= 0` means an instant cut.
+    pub duration_s: f32 = 0.2,
+    /// Easing applied to the blend fraction.
+    pub ease: Ease = .Smooth,
+    /// Interruption policy.
+    pub interrupt: Interrupt = .BlendFromCurrent,
+    /// Earliest normalized current-clip phase at which this transition may
+    /// start (`-1` = any phase, the default). Checked by
+    /// `Machine.request_guarded`.
+    pub exit_phase: f32 = -1.0,
+    /// `Params` slot for the guard below (`-1` = no param guard, default).
+    pub guard_param: i32 = -1,
+    /// Float guards require `params.f[guard_param] >= guard_min`.
+    pub guard_min: f32 = 0.0,
+    /// When true, `guard_param` indexes `params.trig` and requires a fired
+    /// trigger (trigger guards never consume the trigger).
+    pub guard_is_trigger: bool = false,
+}
+
+/// Instant (zero-duration) transition.
+pub fn Transition.cut() -> Transition {
+    Transition { duration_s: 0.0, ease: .Linear, interrupt: .BlendFromCurrent }
+}
+
+/// Transition of `duration_s` seconds using `ease` and `BlendFromCurrent`.
+pub fn Transition.over(duration_s: f32, ease: Ease) -> Transition {
+    Transition { duration_s, ease, interrupt: .BlendFromCurrent }
+}
+
+/// A timed event attached to a clip: `at` is the normalized phase in `[0, 1]`
+/// (e.g. `0.38` = blade impact) at which `event` should fire.
+@derive(Copy)
+pub struct Cue<E: Copy> {
+    pub at: f32,
+    pub event: E,
+}
+
+/// Cue at `at` phase carrying `event`.
+pub fn Cue.at<E: Copy>(at: f32, event: E) -> Cue<E> {
+    Cue { at, event }
+}
+
+// ---------------------------------------------------------------------------
+// PackedAnim — 16-byte GPU record for instanced GPU-evaluated blending.
+// ---------------------------------------------------------------------------
+
+/// Byte stride of `PackedAnim` on the GPU (`encode_le_16` output length).
+pub const PACKED_ANIM_BYTES: u64 = 16
+/// `PackedAnim.mode` bit 0: the current clip loops.
+pub const PACKED_ANIM_MODE_LOOPING: u8 = 1u8
+/// `PackedAnim.mode` bit 1: a state id exceeded 255 and saturated on encode.
+pub const PACKED_ANIM_MODE_TRUNCATED: u8 = 2u8
+/// Number of fired cues a single `Machine.advance` call can record.
+pub const MAX_FIRED_CUES: u64 = 8
+
+/// 16-byte, 4-byte-aligned record for crowd / instanced GPU blending.
+///
+/// Little-endian wire layout (`encode_le_16`):
+///
+/// ```text
+/// offset 0  u8       prev_state  (state discriminant saturated at 255)
+/// offset 1  u8       curr_state  (saturated at 255)
+/// offset 2  u8       mode        (1 = looping, 2 = truncated; see MODE consts)
+/// offset 3  u8       reserved (0)
+/// offset 4  unorm16  prev_phase  (round(clamp01(x) * 65535))
+/// offset 6  unorm16  curr_phase
+/// offset 8  unorm16  blend_w     (pre-eased on CPU)
+/// offset 10 u16      reserved (0)
+/// offset 12 u32      reserved (0)
+/// ```
+///
+/// The matching vertex input struct is
+/// `u8 prev_state, u8 curr_state, u16 pad, unorm16 prev_phase, unorm16 curr_phase, unorm16 blend_w, u16 pad2, u32 pad3`.
+@derive(Copy)
+pub struct PackedAnim {
+    pub prev_state: u32,
+    pub curr_state: u32,
+    pub prev_phase: f32,
+    pub curr_phase: f32,
+    pub blend_w: f32,
+    /// Mode bits (`PACKED_ANIM_MODE_LOOPING` / `PACKED_ANIM_MODE_TRUNCATED`).
+    pub mode: u8 = 0u8,
+}
+
+/// Encodes a phase / weight in `[0, 1]` as `unorm16` (NaN -> 0).
+pub fn unorm16(x: f32) -> u16 {
+    let c = clamp01(x)
+    let n = (c * 65535.0 + 0.5).to_u32()
+    if n > 65535u32 { 65535u16 } else { n.to_u16() }
+}
+
+/// Decodes a `unorm16` back to `[0, 1]`.
+pub fn unorm16_f32(n: u16) -> f32 {
+    n.to_f32() / 65535.0
+}
+
+/// Packs the record into its 16-byte little-endian GPU wire form. State ids
+/// above 255 saturate at 255 (never wrap) and set
+/// `PACKED_ANIM_MODE_TRUNCATED` in the mode byte (offset 2), on top of any
+/// mode bits already present in `a.mode`.
+pub fn PackedAnim.encode_le_16(a: PackedAnim) -> [u8; 16] {
+    let truncated = a.prev_state > 255u32 || a.curr_state > 255u32
+    let ps = if a.prev_state > 255u32 { 255u8 } else { a.prev_state.to_u8() }
+    let cs = if a.curr_state > 255u32 { 255u8 } else { a.curr_state.to_u8() }
+    let mode = if truncated { a.mode | PACKED_ANIM_MODE_TRUNCATED } else { a.mode }
+    let pp = unorm16(a.prev_phase)
+    let cp = unorm16(a.curr_phase)
+    let bw = unorm16(a.blend_w)
+    let b = [0u8; 16]
+    b[0] = ps
+    b[1] = cs
+    b[2] = mode
+    b[3] = 0u8
+    b[4] = (pp & 0xFFu16).to_u8()
+    b[5] = (pp >> 8u16).to_u8()
+    b[6] = (cp & 0xFFu16).to_u8()
+    b[7] = (cp >> 8u16).to_u8()
+    b[8] = (bw & 0xFFu16).to_u8()
+    b[9] = (bw >> 8u16).to_u8()
+    b[10] = 0u8
+    b[11] = 0u8
+    b[12] = 0u8
+    b[13] = 0u8
+    b[14] = 0u8
+    b[15] = 0u8
+    b
+}
+
+/// Checked encode: returns `.None` (encoding nothing) if either state id
+/// exceeds 255, instead of the saturating `encode_le_16` form.
+pub fn PackedAnim.encode_le_16_checked(a: PackedAnim) -> Option<[u8; 16]> {
+    let truncated = a.prev_state > 255u32 || a.curr_state > 255u32
+    if truncated { .None } else { .Some(a.encode_le_16()) }
+}
+
+/// Reads a 16-byte little-endian record back into a `PackedAnim` (restoring
+/// the stored mode byte). Reserved bytes are ignored. Useful for replay /
+/// deterministic round-trip tests.
+pub fn PackedAnim.decode_le_16(b: [u8; 16]) -> PackedAnim {
+    let pp = b[4].to_u16() | (b[5].to_u16() << 8u16)
+    let cp = b[6].to_u16() | (b[7].to_u16() << 8u16)
+    let bw = b[8].to_u16() | (b[9].to_u16() << 8u16)
+    PackedAnim {
+        prev_state: b[0].to_u32(),
+        curr_state: b[1].to_u32(),
+        prev_phase: unorm16_f32(pp),
+        curr_phase: unorm16_f32(cp),
+        blend_w: unorm16_f32(bw),
+        mode: b[2],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Machine<S, P> — zero-allocation, deterministic, replay-safe state machine.
+// ---------------------------------------------------------------------------
+
+/// Normalized clip phase for an elapsed time: `clamp(time / dur, 0, 1)`.
+/// Returns `0` for a non-positive duration.
+pub fn phase_of_time(time_s: f32, dur_s: f32) -> f32 {
+    if !(dur_s > 0.0) { return 0.0 }
+    clamp01(time_s / dur_s)
+}
+
+/// Largest `f32` strictly below a positive duration.
+@inline
+priv fn below_dur(dur_s: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(dur_s) - 1u32)
+}
+
+/// Fixed-size value-type animation / shader state machine.
+///
+/// * `prev` / `curr` are the outgoing and incoming states.
+/// * `curr_time_s` tracks the incoming clip; `prev_time_s` is the outgoing
+///   clip's phase, frozen while the transition runs.
+/// * `blend_s / blend_dur_s` track the active transition; `blend_dur_s == 0`
+///   means settled.
+/// * `frozen_from` is the `BlendFromCurrent` snapshot of the blended output.
+/// * `queued` / `queued_tr` hold a `Queue`d request until it can be promoted.
+///
+/// No wall-clock time, no RNG, no heap: identical step sequences produce
+/// bit-identical outputs on native and WASM.
+@derive(Copy)
+pub struct Machine<S: Eq + Copy, P: Blend + Copy> {
+    pub prev: S,
+    pub curr: S,
+    pub prev_time_s: f32,
+    pub curr_time_s: f32,
+    pub blend_s: f32,
+    pub blend_dur_s: f32,
+    pub ease: Ease,
+    pub queued: Option<S>,
+    pub queued_tr: Transition,
+    pub frozen_from: Option<P>,
+    /// Cached duration of the `prev` clip (seconds). Maintained at every
+    /// transition start / queued promotion (and on settle, when `prev`
+    /// mirrors `curr`) from the previously cached `curr_dur_s`; feeds
+    /// `pack_cached` so callers need not re-pass durations each frame.
+    pub prev_dur_s: f32 = 0.0,
+    /// Cached duration of the `curr` clip (seconds), stored by `advance`.
+    pub curr_dur_s: f32 = 0.0,
+    /// Whether the `curr` clip loops, as last passed to `advance`; feeds the
+    /// `PACKED_ANIM_MODE_LOOPING` bit in `pack` / `pack_cached`.
+    pub curr_looping: bool = false,
+}
+
+/// Settled machine in `initial` at time 0.
+pub fn Machine.new<S: Eq + Copy, P: Blend + Copy>(initial: S) -> Machine<S, P> {
+    Machine {
+        prev: initial,
+        curr: initial,
+        prev_time_s: 0.0,
+        curr_time_s: 0.0,
+        blend_s: 0.0,
+        blend_dur_s: 0.0,
+        ease: .Smooth,
+        queued: .None,
+        queued_tr: Transition {},
+        frozen_from: .None,
+        prev_dur_s: 0.0,
+        curr_dur_s: 0.0,
+        curr_looping: false,
+    }
+}
+
+/// Eased blend weight in `[0, 1]`: `0` at transition start, `1` when settled.
+pub fn Machine.blend_weight<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>) -> f32 {
+    if !(m.blend_dur_s > 0.0) { return 1.0 }
+    m.ease.eval(m.blend_s / m.blend_dur_s)
+}
+
+/// True while a transition is in flight.
+pub fn Machine.is_blending<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>) -> bool {
+    m.blend_dur_s > 0.0 && m.blend_s < m.blend_dur_s
+}
+
+/// Current clip phase in `[0, 1]` for a clip of `dur_s` seconds.
+pub fn Machine.phase<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, dur_s: f32) -> f32 {
+    phase_of_time(m.curr_time_s, dur_s)
+}
+
+/// Current phase snapped to the `beat` grid (sync-group alignment): the
+/// current clip time (from the cached `curr_dur_s`) is rounded to the
+/// nearest multiple of `beat` seconds and converted back to a phase in
+/// `[0, 1]`. Returns `0` when `beat <= 0` or no duration has been cached
+/// by `advance` yet.
+pub fn Machine.phase_aligned<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, beat: f32) -> f32 {
+    if !(beat > 0.0) { return 0.0 }
+    if !(m.curr_dur_s > 0.0) { return 0.0 }
+    let t = phase_of_time(m.curr_time_s, m.curr_dur_s) * m.curr_dur_s
+    let snapped = std.f32.floor(t / beat + 0.5) * beat
+    clamp01(snapped / m.curr_dur_s)
+}
+
+/// Applies a transition request unconditionally (interruption policy only).
+///
+/// `current_pose` is the pose the caller just sampled for the current
+/// state (i.e. the visible pose before this request); `BlendFromCurrent`
+/// stores it in `frozen_from` so mid-transition interruptions never snap.
+/// Every non-`Queue` branch is a transition start, so it first caches
+/// `prev_dur_s := curr_dur_s` (the outgoing clip's duration).
+priv fn machine_apply_request<S: Eq + Copy, P: Blend + Copy>(mut m: Machine<S, P>, next: S, tr: Transition, current_pose: P) {
+    let d = if tr.duration_s > 0.0 { tr.duration_s } else { 0.0 }
+    match tr.interrupt {
+        .BlendFromCurrent => {
+            m.prev_dur_s = m.curr_dur_s
+            m.queued = .None
+            m.queued_tr = tr
+            m.ease = tr.ease
+            if d <= 0.0 {
+                m.prev = next
+                m.prev_time_s = 0.0
+                m.curr = next
+                m.curr_time_s = 0.0
+                m.blend_s = 0.0
+                m.blend_dur_s = 0.0
+                m.frozen_from = .None
+            } else {
+                m.frozen_from = .Some(current_pose)
+                m.prev = m.curr
+                m.prev_time_s = m.curr_time_s
+                m.curr = next
+                m.curr_time_s = 0.0
+                m.blend_s = 0.0
+                m.blend_dur_s = d
+            }
+        }
+        .Crossfade => {
+            m.prev_dur_s = m.curr_dur_s
+            m.queued = .None
+            m.queued_tr = tr
+            m.frozen_from = .None
+            m.ease = tr.ease
+            if d <= 0.0 {
+                m.prev = next
+                m.prev_time_s = 0.0
+                m.curr = next
+                m.curr_time_s = 0.0
+                m.blend_s = 0.0
+                m.blend_dur_s = 0.0
+            } else {
+                m.prev = m.curr
+                m.prev_time_s = m.curr_time_s
+                m.curr = next
+                m.curr_time_s = 0.0
+                m.blend_s = 0.0
+                m.blend_dur_s = d
+            }
+        }
+        .Restart => {
+            m.prev_dur_s = m.curr_dur_s
+            m.queued = .None
+            m.queued_tr = tr
+            m.ease = tr.ease
+            if next == m.curr {
+                // Re-entry: hard-restart the current clip with no blend.
+                m.prev = next
+                m.prev_time_s = 0.0
+                m.curr_time_s = 0.0
+                m.blend_s = 0.0
+                m.blend_dur_s = 0.0
+                m.frozen_from = .None
+            } else {
+                m.frozen_from = .None
+                if d <= 0.0 {
+                    m.prev = next
+                    m.prev_time_s = 0.0
+                    m.curr = next
+                    m.curr_time_s = 0.0
+                    m.blend_s = 0.0
+                    m.blend_dur_s = 0.0
+                } else {
+                    m.prev = m.curr
+                    m.prev_time_s = m.curr_time_s
+                    m.curr = next
+                    m.curr_time_s = 0.0
+                    m.blend_s = 0.0
+                    m.blend_dur_s = d
+                }
+            }
+        }
+        .Queue => {
+            // Enters after the active blend and the current clip finish.
+            m.queued = .Some(next)
+            m.queued_tr = tr
+        }
+    }
+}
+
+/// Guard check for `Machine.request_guarded`: an `exit_phase >= 0` requires
+/// `curr_phase >= exit_phase`; a float guard (`guard_param >= 0`, not a
+/// trigger) requires `params.f[guard_param] >= guard_min`; a trigger guard
+/// requires `params.trig[guard_param] > 0` (never consumed here). Guard
+/// slots outside `0..8` read as zero.
+priv fn transition_guard_ok(tr: Transition, params: Params, curr_phase: f32) -> bool {
+    if tr.exit_phase >= 0.0 && curr_phase < tr.exit_phase { return false }
+    if tr.guard_param >= 0 {
+        let idx = tr.guard_param.to_u64()
+        if tr.guard_is_trigger {
+            let fired = if idx < 8u64 { params.trig[idx] } else { 0u32 }
+            if fired == 0u32 { return false }
+        } else {
+            let value = if idx < 8u64 { params.f[idx] } else { 0.0 }
+            if value < tr.guard_min { return false }
+        }
+    }
+    true
+}
+
+/// Applies a transition request.
+///
+/// `current_pose` is the pose the caller just sampled for the current
+/// state (i.e. the visible pose before this request); `BlendFromCurrent`
+/// stores it in `frozen_from` so mid-transition interruptions never snap.
+/// Delegates to the guarded path with `Params.zero()` and phase `0.0`, so
+/// default (unguarded) transitions always pass; a transition carrying
+/// guards is refused by this plain entry point until its guards are met
+/// through `Machine.request_guarded`.
+pub fn Machine.request<S: Eq + Copy, P: Blend + Copy>(mut m: Machine<S, P>, next: S, tr: Transition, current_pose: P) {
+    if transition_guard_ok(tr, Params.zero(), 0.0) {
+        machine_apply_request(mut m, next, tr, current_pose)
+    }
+}
+
+/// Guarded transition request: returns `false` — changing nothing at all,
+/// including not queueing — when the transition's `exit_phase` has not been
+/// reached or its `Params` guard (float threshold or fired trigger) is unmet.
+/// On success applies the request exactly like `Machine.request` and
+/// returns `true`. Trigger guards do not consume the trigger.
+pub fn Machine.request_guarded<S: Eq + Copy, P: Blend + Copy>(
+    mut m: Machine<S, P>,
+    next: S,
+    tr: Transition,
+    current_pose: P,
+    params: Params,
+    curr_phase: f32,
+) -> bool {
+    if !transition_guard_ok(tr, params, curr_phase) { return false }
+    machine_apply_request(mut m, next, tr, current_pose)
+    true
+}
+
+/// Advances the machine by `dt_s` seconds of the current clip of length
+/// `curr_dur_s` (`looping` wraps the clip and fires cues every lap).
+///
+/// Cues fire when their phase is crossed in `(prev_phase, curr_phase]`,
+/// including each loop wrap for looping clips (a cue at `at: 0.0` fires at
+/// the wrap boundary; cue `at: 1.0` is equivalent). `fired` is cleared and
+/// filled with at most 8 events in timeline order; the return value is the
+/// number of events written. Zero heap allocation.
+pub fn Machine.advance<S: Eq + Copy, P: Blend + Copy, E: Copy>(
+    mut m: Machine<S, P>,
+    dt_s: f32,
+    curr_dur_s: f32,
+    looping: bool,
+    cues: [Cue<E>],
+    mut fired: [Option<E>; 8],
+) -> u64 {
+    for i in 0..8u64 {
+        fired[i] = .None
+    }
+    let dt = if dt_s > 0.0 { dt_s } else { 0.0 }
+    let count: u64 = 0
+    // Cache this clip's duration / looping for pack_cached + phase_aligned.
+    m.curr_dur_s = curr_dur_s
+    m.curr_looping = looping
+
+    // 1. Advance the current clip's timer and fire any crossed cues.
+    if curr_dur_s > 0.0 && dt > 0.0 {
+        let prev_t = m.curr_time_s
+        let new_t = prev_t + dt
+        if looping {
+            let q0 = std.f32.floor(prev_t / curr_dur_s)
+            let q1 = std.f32.floor(new_t / curr_dur_s)
+            let p0 = prev_t / curr_dur_s - q0
+            let p1 = new_t / curr_dur_s - q1
+            let wraps = q1 - q0
+            if wraps > 0.5 {
+                count = fire_interval(cues, p0, 1.0, true, mut fired, mut count)
+                let extra = wraps.to_u64()
+                let full = if extra > 9u64 { 8u64 } else if extra > 1u64 { extra - 1u64 } else { 0u64 }
+                for _w in 0..full {
+                    count = fire_interval(cues, 0.0, 1.0, true, mut fired, mut count)
+                }
+                if p1 > 0.0 {
+                    count = fire_interval(cues, 0.0, p1, true, mut fired, mut count)
+                }
+                let rem = p1 * curr_dur_s
+                m.curr_time_s = if rem >= 0.0 && rem < curr_dur_s { rem } else { below_dur(curr_dur_s) }
+            } else {
+                count = fire_interval(cues, p0, p1, true, mut fired, mut count)
+                // `p1 * dur` can round up to `dur` for some durations (e.g.
+                // p1 = 1 - 2^-24, dur = 1.5 ties to 1.5). Keep the stored time
+                // strictly below `dur` so the next advance sees the wrap; the
+                // boundary cues still fire on the exact wrap step.
+                let t_next = p1 * curr_dur_s
+                m.curr_time_s = if t_next < curr_dur_s { t_next } else { below_dur(curr_dur_s) }
+            }
+        } else {
+            let p0 = clamp01(prev_t / curr_dur_s)
+            let p1 = clamp01(new_t / curr_dur_s)
+            count = fire_interval(cues, p0, p1, false, mut fired, mut count)
+            m.curr_time_s = if new_t < curr_dur_s { new_t } else { curr_dur_s }
+        }
+    }
+
+    // 2. Advance / settle the active transition.
+    if m.blend_dur_s > 0.0 {
+        m.blend_s = m.blend_s + dt
+        if m.blend_s >= m.blend_dur_s {
+            m.blend_s = 0.0
+            m.blend_dur_s = 0.0
+            m.prev = m.curr
+            m.prev_time_s = m.curr_time_s
+            // `prev` now mirrors the settled clip, so its cached duration does too.
+            m.prev_dur_s = m.curr_dur_s
+            m.frozen_from = .None
+        }
+    }
+
+    // 3. Promote a queued request once the blend and the clip are done.
+    match m.queued {
+        .Some(q) => {
+            let clip_done = looping || curr_dur_s <= 0.0 || m.curr_time_s >= curr_dur_s
+            if !m.is_blending() && clip_done {
+                let tr = m.queued_tr
+                let done_t = m.curr_time_s
+                m.queued = .None
+                m.ease = tr.ease
+                m.frozen_from = .None
+                m.blend_s = 0.0
+                m.curr_time_s = 0.0
+                if tr.duration_s > 0.0 {
+                    m.prev = m.curr
+                    m.prev_time_s = done_t
+                    m.prev_dur_s = m.curr_dur_s
+                    m.curr = q
+                    m.blend_dur_s = tr.duration_s
+                } else {
+                    m.prev = q
+                    m.prev_time_s = 0.0
+                    m.prev_dur_s = m.curr_dur_s
+                    m.curr = q
+                    m.blend_dur_s = 0.0
+                }
+            }
+        }
+        .None => {}
+    }
+
+    count
+}
+
+/// Pure pose evaluation: blends the outgoing pose (the `frozen_from`
+/// snapshot if present, else `prev_pose`) with `curr_pose` by
+/// `blend_weight()`. Settled machines return `curr_pose` unchanged.
+pub fn Machine.sample<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, prev_pose: P, curr_pose: P) -> P {
+    if !m.is_blending() { return curr_pose }
+    let from = match m.frozen_from {
+        .Some(p) => p,
+        .None => prev_pose,
+    }
+    Blend.blend<P>(from, curr_pose, m.blend_weight())
+}
+
+/// Mode bits for a packed record: LOOPING from the cached `curr_looping`,
+/// plus TRUNCATED when an id exceeds 255 (encode would saturate it anyway).
+priv fn pack_mode<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, prev_id: u32, curr_id: u32) -> u8 {
+    let looping_bit = if m.curr_looping { PACKED_ANIM_MODE_LOOPING } else { 0u8 }
+    let truncated_bit = if prev_id > 255u32 || curr_id > 255u32 { PACKED_ANIM_MODE_TRUNCATED } else { 0u8 }
+    looping_bit | truncated_bit
+}
+
+/// Packs the machine into a 16-byte GPU record. `prev_id` / `curr_id` are
+/// the exact state enum discriminants; phases are normalized by the
+/// respective clip durations and `blend_w` is pre-eased. The mode byte
+/// carries LOOPING from the cached `curr_looping` (and TRUNCATED for
+/// ids above 255).
+pub fn Machine.pack<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, prev_id: u32, curr_id: u32, prev_dur_s: f32, curr_dur_s: f32) -> PackedAnim {
+    PackedAnim {
+        prev_state: prev_id,
+        curr_state: curr_id,
+        prev_phase: phase_of_time(m.prev_time_s, prev_dur_s),
+        curr_phase: phase_of_time(m.curr_time_s, curr_dur_s),
+        blend_w: m.blend_weight(),
+        mode: pack_mode(m, prev_id, curr_id),
+    }
+}
+
+/// `pack` with the durations cached by `advance` / transition starts
+/// (`prev_dur_s` / `curr_dur_s`), so per-frame callers pass only the ids.
+pub fn Machine.pack_cached<S: Eq + Copy, P: Blend + Copy>(m: Machine<S, P>, prev_id: u32, curr_id: u32) -> PackedAnim {
+    Machine.pack(m, prev_id, curr_id, m.prev_dur_s, m.curr_dur_s)
+}
+
+/// Effective cue phase for interval checks. For looping clips a cue at `0.0`
+/// (or below / NaN) is treated as sitting on the wrap boundary `1.0`.
+priv fn cue_phase<E: Copy>(c: Cue<E>, looping: bool) -> f32 {
+    if c.at > 1.0 { 1.0 } else if c.at > 0.0 { c.at } else if looping { 1.0 } else { 0.0 }
+}
+
+/// Fires every cue whose effective phase lies in `(lo, hi]`, appending into
+/// `fired` (bounded at 8). Returns the updated count.
+priv fn fire_interval<E: Copy>(
+    cues: [Cue<E>],
+    lo: f32,
+    hi: f32,
+    looping: bool,
+    mut fired: [Option<E>; 8],
+    mut count: u64,
+) -> u64 {
+    let n = cues.len()
+    for i in 0..n {
+        let at = cue_phase(cues[i], looping)
+        if at > lo && at <= hi && count < 8u64 {
+            fired[count] = .Some(cues[i].event)
+            count += 1u64
+        }
+    }
+    count
+}

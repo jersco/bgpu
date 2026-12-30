@@ -1,0 +1,245 @@
+/// Arena / index based AST for pure-Blood shader sources. No `Box`, no reference cycles.
+namespace shader_front
+
+@derive(Copy, Eq) pub struct ExprId { pub index: u32 }
+@derive(Copy, Eq) pub struct StmtId { pub index: u32 }
+@derive(Copy, Eq) pub struct BlockId { pub index: u32 }
+@derive(Copy, Eq) pub struct TyId { pub index: u32 }
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg
+    Not
+    BitNot
+}
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    LogicalAnd
+    LogicalOr
+}
+
+@derive(Copy, Eq)
+pub enum AssignOp {
+    Assign
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+}
+
+// ── Attributes ───────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum AttrArgKind {
+    Int
+    Ident
+    Str
+}
+
+pub struct AttrArg {
+    pub kind: AttrArgKind
+    pub ival: u64
+    pub text: str
+    pub span: shader_ir.Span
+}
+
+pub struct Attr {
+    /// Dotted attribute name without the leading `@`, e.g. `gpu.location`, `derive`, `overflow`.
+    pub name: str
+    pub args: Vec<AttrArg>
+    pub span: shader_ir.Span
+}
+
+// ── Type references ──────────────────────────────────────────────────────────
+
+pub struct TyRef {
+    pub kind: TyRefKind
+    pub span: shader_ir.Span
+}
+
+pub enum TyRefKind {
+    /// `f32`, `gpu.Vec3`, `realm.scene.Cell`, `Vec<u64>`, ...
+    Path { qual: str, name: str }
+    /// `simd<lane, width>`
+    Simd { lane: TyId, width: u32 }
+    /// `[elem; len_expr]` or `[elem]` (storage slice when `len_expr` is `.None`)
+    Array { elem: TyId, len_expr: Option<ExprId> }
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+pub struct FieldInit {
+    pub name: str
+    pub value: ExprId
+    pub span: shader_ir.Span
+}
+
+@derive(Copy, Eq)
+pub enum Pattern {
+    Int(i64)
+    Bool(bool)
+    Wildcard
+}
+
+pub struct MatchArm {
+    pub patterns: Vec<Pattern>
+    pub body: BlockId
+    pub span: shader_ir.Span
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind
+    pub span: shader_ir.Span
+}
+
+pub enum ExprKind {
+    Error
+    Int { value: u64, suffix: LitSuffix }
+    Float { value: f32, suffix: LitSuffix }
+    Bool(bool)
+    Str
+    Ident(str)
+    Unary { op: UnOp, value: ExprId }
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId }
+    Call { callee: ExprId, args: Vec<ExprId> }
+    Field { base: ExprId, name: str }
+    Index { base: ExprId, index: ExprId }
+    StructLit { name: str, fields: Vec<FieldInit> }
+    ArrayLit { elems: Vec<ExprId> }
+    ArrayRepeat { value: ExprId, count: ExprId }
+    Block(BlockId)
+    If { cond: ExprId, then_: BlockId, else_: Option<BlockId> }
+    Match { scrutinee: ExprId, arms: Vec<MatchArm> }
+}
+
+// ── Statements & blocks ──────────────────────────────────────────────────────
+
+pub struct StmtNode {
+    pub kind: StmtKind
+    pub span: shader_ir.Span
+}
+
+pub enum StmtKind {
+    Let { name: str, name_span: shader_ir.Span, ty: Option<TyId>, init: ExprId }
+    Assign { target: ExprId, op: AssignOp, value: ExprId }
+    Expr(ExprId)
+    While { cond: ExprId, body: BlockId }
+    ForRange { var: str, var_span: shader_ir.Span, lo: ExprId, hi: ExprId, inclusive: bool, body: BlockId }
+    Break
+    Continue
+    Return { value: Option<ExprId> }
+}
+
+pub struct BlockNode {
+    pub stmts: Vec<StmtId>
+    pub tail: Option<ExprId>
+    pub span: shader_ir.Span
+}
+
+// ── Items ────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct Pragmas {
+    pub vertex: bool = false
+    pub fragment: bool = false
+    pub compute: bool = false
+    pub workgroup_size: Option<[u32; 3]> = .None
+}
+
+pub struct Item {
+    pub kind: ItemKind
+    pub span: shader_ir.Span
+}
+
+pub enum ItemKind {
+    Namespace { path: str }
+    Struct { def: StructItem }
+    Const { def: ConstItem }
+    Fn { def: FuncItem }
+}
+
+pub struct StructItem {
+    pub name: str
+    pub name_span: shader_ir.Span
+    pub span: shader_ir.Span
+    pub attrs: Vec<Attr>
+    pub fields: Vec<FieldItem>
+}
+
+pub struct FieldItem {
+    pub name: str
+    pub name_span: shader_ir.Span
+    pub span: shader_ir.Span
+    pub attrs: Vec<Attr>
+    pub ty: TyId
+}
+
+pub struct ConstItem {
+    pub name: str
+    pub name_span: shader_ir.Span
+    pub span: shader_ir.Span
+    pub ty: TyId
+    pub value: ExprId
+}
+
+pub struct ParamItem {
+    pub name: str
+    pub span: shader_ir.Span
+    pub attrs: Vec<Attr>
+    pub ty: TyId
+    pub by_ref: bool
+}
+
+pub struct FuncItem {
+    pub name: str
+    pub name_span: shader_ir.Span
+    pub span: shader_ir.Span
+    pub attrs: Vec<Attr>
+    pub pragmas: Pragmas
+    pub params: Vec<ParamItem>
+    pub result: Option<TyId>
+    pub body: BlockId
+}
+
+// ── AST root ─────────────────────────────────────────────────────────────────
+
+pub struct Ast {
+    pub exprs: Vec<ExprNode>
+    pub stmts: Vec<StmtNode>
+    pub blocks: Vec<BlockNode>
+    pub tys: Vec<TyRef>
+    pub items: Vec<Item>
+}
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        exprs: Vec.new<ExprNode>()
+        stmts: Vec.new<StmtNode>()
+        blocks: Vec.new<BlockNode>()
+        tys: Vec.new<TyRef>()
+        items: Vec.new<Item>()
+    }
+}

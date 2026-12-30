@@ -1,0 +1,1775 @@
+/// WebGPU Shading Language backend.
+namespace shader_emit
+
+// ── WGSL Type Spelling & Layout ──────────────────────────────────────────────
+
+pub fn wgsl_scalar_type(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "bool".clone()
+        .F32 => "f32".clone()
+        .I32 => "i32".clone()
+        .U32 => "u32".clone()
+    }
+}
+
+pub fn wgsl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+    if width <= 1u32 { return wgsl_scalar_type(s) }
+    "vec${fmt_u32(width)}<${wgsl_scalar_type(s)}>"
+}
+
+pub fn wgsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "void".clone()
+        .Scalar(s) => wgsl_scalar_type(s)
+        .Vec { lane, width } => wgsl_vec_type(lane, width.to_u32())
+        .Mat { cols, rows, lane: _ } => "mat${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}<f32>"
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => "array<${wgsl_type_name(m, elem)}, ${fmt_u32(n)}>"
+                .None => "array<${wgsl_type_name(m, elem)}>"
+            }
+        }
+        .Struct(sid) => mangle(m.structs[sid.index.to_u64()].name, .Wgsl)
+        .Texture { dim, arrayed, depth, sampled: _ } => {
+            if depth {
+                match dim {
+                    .D2 => if arrayed { "texture_depth_2d_array".clone() } else { "texture_depth_2d".clone() }
+                    .Cube => "texture_depth_cube".clone()
+                    _ => "texture_depth_2d".clone()
+                }
+            } else {
+                match dim {
+                    .D1 => "texture_2d<f32>".clone()
+                    .D2 => if arrayed { "texture_2d_array<f32>".clone() } else { "texture_2d<f32>".clone() }
+                    .D3 => "texture_3d<f32>".clone()
+                    .Cube => "texture_cube<f32>".clone()
+                }
+            }
+        }
+        .Sampler { comparison } => if comparison { "sampler_comparison".clone() } else { "sampler".clone() },
+        .Atomic(s) => match s {
+            .I32 => "atomic<i32>".clone()
+            _ => "atomic<u32>".clone()
+        }
+    }
+}
+
+pub fn wgsl_scalar_zero(s: shader_ir.Scalar) -> str {
+    match s {
+        .Bool => "false".clone()
+        .F32 => "0.0".clone()
+        .I32 => "0i".clone()
+        .U32 => "0u".clone()
+    }
+}
+
+pub fn wgsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Void => "".clone()
+        .Scalar(s) => wgsl_scalar_zero(s)
+        .Atomic(s) => wgsl_scalar_zero(s)
+        _ => "${wgsl_type_name(m, ty)}()",
+    }
+}
+
+pub fn wgsl_i32(x: i32) -> str {
+    if x == -2147483648i32 { return "(-2147483647i - 1i)".clone() }
+    "${fmt_i32(x)}i"
+}
+
+pub fn wgsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => wgsl_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        .Vec(items) => {
+            let out = wgsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(wgsl_const_scalar(items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Mat(items) => {
+            let col_ty = match m.types[ty.index.to_u64()].kind {
+                .Mat { cols: _, rows, lane: _ } => wgsl_vec_type(.F32, rows.to_u32()),
+                _ => "vec4<f32>".clone(),
+            }
+            let out = wgsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(col_ty.clone())
+                out.push("(")
+                match items[i] {
+                    .Vec(comps) => {
+                        let j = 0u64
+                        while j < comps.len() {
+                            if j > 0u64 { out.push(", ") }
+                            out.push(wgsl_const_scalar(comps[j]))
+                            j += 1u64
+                        }
+                    }
+                    _ => out.push(wgsl_const_scalar(items[i])),
+                }
+                out.push(")")
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Array(items) => {
+            let elem = match m.types[ty.index.to_u64()].kind {
+                .Array { elem, len: _ } => elem,
+                _ => ty,
+            }
+            let out = wgsl_type_name(m, ty)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(wgsl_const_value(m, elem, items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+        .Struct(items) => {
+            let sid = match m.types[ty.index.to_u64()].kind {
+                .Struct(sid) => sid,
+                _ => return "".clone(),
+            }
+            let sd = m.structs[sid.index.to_u64()]
+            let out = mangle(sd.name, .Wgsl)
+            out.push("(")
+            let i = 0u64
+            while i < items.len() && i < sd.fields.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(wgsl_const_value(m, sd.fields[i].ty, items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+fn wgsl_const_scalar(cv: shader_ir.ConstValue) -> str {
+    match cv {
+        .Bool(b) => if b { "true".clone() } else { "false".clone() }
+        .F32(x) => fmt_f32(x)
+        .I32(x) => wgsl_i32(x)
+        .U32(x) => "${fmt_u32(x)}u"
+        _ => "0".clone()
+    }
+}
+
+// ── WGSL Natural Layout (minimal @align/@size reconciliation) ────────────────
+
+fn wu32(x: u32, a: u32) -> u32 {
+    if a <= 1u32 { return x }
+    ((x + a - 1u32) / a) * a
+}
+
+fn wgsl_uniform_rule(r: shader_ir.LayoutRule) -> bool {
+    match r {
+        .Std140 | .WgslUniform => true
+        _ => false
+    }
+}
+
+fn wgsl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u32 {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Scalar(.Bool) => 1u32
+        .Scalar(_) => 4u32,
+        .Vec { lane: _, width } => match width {
+            2u8 => 8u32
+            3u8 | 4u8 => 16u32
+            _ => 4u32
+        },
+        .Mat { cols: _, rows, lane: _ } => match rows {
+            2u8 => 8u32
+            _ => 16u32
+        },
+        .Array { elem, len: _ } => {
+            let ea = wgsl_nat_align(m, elem, uniform)
+            if uniform { max_u32(ea, 16u32) } else { ea }
+        }
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let nested_uniform = wgsl_uniform_rule(sd.rule)
+            let a = 1u32
+            for f in sd.fields {
+                let fa = wgsl_nat_align(m, f.ty, nested_uniform)
+                if fa > a { a = fa }
+            }
+            if uniform { max_u32(a, 16u32) } else { a }
+        }
+        _ => 4u32
+    }
+}
+
+fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+fn wgsl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u32 {
+    let k = m.types[ty.index.to_u64()].kind
+    match k {
+        .Scalar(.Bool) => 1u32
+        .Scalar(_) => 4u32,
+        .Vec { lane: _, width } => match width {
+            2u8 => 8u32
+            3u8 => 12u32
+            4u8 => 16u32
+            _ => 4u32
+        },
+        .Mat { cols, rows, lane: _ } => {
+            let col = if rows == 2u8 { 8u32 } else { 16u32 }
+            cols.to_u32() * col
+        }
+        .Array { elem, len } => {
+            let ea = wgsl_nat_align(m, elem, uniform)
+            let es = wgsl_nat_size(m, elem, uniform)
+            let stride = if uniform { wu32(es, max_u32(ea, 16u32)) } else { wu32(es, ea) }
+            match len {
+                .Some(n) => stride * n,
+                .None => stride
+            }
+        }
+        .Struct(sid) => {
+            let sd = m.structs[sid.index.to_u64()]
+            let nu = wgsl_uniform_rule(sd.rule)
+            let cur = 0u32
+            for f in sd.fields {
+                let fa = wgsl_nat_align(m, f.ty, nu)
+                let off = wu32(cur, fa)
+                cur = off + wgsl_nat_size(m, f.ty, nu)
+            }
+            let a = wgsl_nat_align(m, ty, nu)
+            wu32(cur, a)
+        }
+        _ => 4u32
+    }
+}
+
+fn wgsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.structs.len() {
+        if !needs.structs[i] { continue }
+        let sd = m.structs[i]
+        let layout = wgsl_uniform_rule(sd.rule) || sd.rule == .Std430
+        let uniform = wgsl_uniform_rule(sd.rule)
+        w.push("struct ${mangle(sd.name, .Wgsl)} {\n")
+        let n = sd.fields.len()
+        for k in 0..n {
+            let f = sd.fields[k]
+            let na = wgsl_nat_align(m, f.ty, uniform)
+            let ns = wgsl_nat_size(m, f.ty, uniform)
+            let ea = na
+            let es = ns
+            if layout {
+                // Widen the field's @size so the next field lands on its canonical IR offset.
+                if k + 1u64 < n {
+                    let next_off = sd.fields[k + 1u64].offset
+                    let need = if next_off > f.offset { next_off - f.offset } else { ns }
+                    if need > es { es = need }
+                } else {
+                    if f.size > es { es = f.size }
+                    // Uniform structs must end on a 16-byte boundary.
+                    if uniform && (f.offset + es) % 16u32 != 0u32 {
+                        es = wu32(f.offset + es, 16u32) - f.offset
+                    }
+                }
+                if f.offset % ea != 0u32 {
+                    // Only a larger power-of-two alignment that divides the offset can help.
+                    let cand = f.offset & (0u32 - f.offset)
+                    if cand > ea && f.offset % cand == 0u32 { }
+                }
+            }
+            w.push("    ")
+            if layout {
+                if ea > na { w.push("@align(${fmt_u32(ea)}) ") }
+                if es > ns { w.push("@size(${fmt_u32(es)}) ") }
+            }
+            w.push("${mangle(f.name, .Wgsl)}: ${wgsl_type_name(m, f.ty)},\n")
+        }
+        w.push("};\n\n")
+    }
+}
+
+// ── Module Scope Globals & Consts ────────────────────────────────────────────
+
+fn wgsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+    for i in 0..m.consts.len() {
+        if !needs.consts[i] { continue }
+        let c = m.consts[i]
+        w.push("const ${mangle(c.name, .Wgsl)}: ${wgsl_type_name(m, c.ty)} = ${wgsl_const_value(m, c.ty, c.value)};\n")
+    }
+    if m.consts.len() > 0u64 { w.push("\n") }
+    for i in 0..m.globals.len() {
+        if !needs.globals[i] { continue }
+        let g = m.globals[i]
+        let name = mangle(g.name, .Wgsl)
+        let b = match g.binding { .Some(x) => x, .None => shader_ir.Binding { group: 0u32, binding: i.to_u32() } }
+        let ga = "@group(${fmt_u32(b.group)}) @binding(${fmt_u32(b.binding)})"
+        match g.space {
+            .Uniform => {
+                w.push("${ga} var<uniform> ${name}: ${wgsl_type_name(m, g.ty)};\n")
+            }
+            .Storage => {
+                let q = if g.access == .Read { "read" } else { "read_write" }
+                w.push("${ga} var<storage, ${q}> ${name}: ${wgsl_type_name(m, g.ty)};\n")
+            }
+            .Handle => {
+                let k = m.types[g.ty.index.to_u64()].kind
+                match k {
+                    .Texture { .. } | .Sampler { .. } => {
+                        w.push("${ga} var ${name}: ${wgsl_type_name(m, g.ty)};\n")
+                    }
+                    _ => {}
+                }
+            }
+            .Private => {
+                w.push("var<private> ${name}: ${wgsl_type_name(m, g.ty)} = ")
+                if g.init is .Some(init) {
+                    wgsl_expr_const(m, init, mut w)
+                } else {
+                    w.push(wgsl_zero(m, g.ty))
+                }
+                w.push(";\n")
+            }
+            .Workgroup => {
+                w.push("var<workgroup> ${name}: ${wgsl_type_name(m, g.ty)};\n")
+            }
+        }
+    }
+    w.push("\n")
+}
+
+fn wgsl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(wgsl_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Wgsl)),
+        .Zero => w.push(wgsl_zero(m, ex.ty)),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            wgsl_expr_const(m, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => {
+            let sep = match op {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " * "
+                .Div => " / "
+                _ => " + "
+            }
+            w.push("(")
+            wgsl_expr_const(m, lhs, mut w)
+            w.push(sep)
+            wgsl_expr_const(m, rhs, mut w)
+            w.push(")")
+        }
+        _ => w.push("0"),
+    }
+}
+
+fn wgsl_helpers(mut w: Writer) {
+    w.push("fn sh_smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {\n")
+    w.push("    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);\n")
+    w.push("    return t * t * (3.0 - 2.0 * t);\n}\n")
+    let i = 2u32
+    while i <= 4u32 {
+        let t = wgsl_vec_type(.F32, i)
+        w.push("fn sh_smoothstep_v${fmt_u32(i)}f(e0: ${t}, e1: ${t}, x: ${t}) -> ${t} {\n")
+        w.push("    let t = clamp((x - e0) / (e1 - e0), ${t}(0.0), ${t}(1.0));\n")
+        w.push("    return t * t * (${t}(3.0) - ${t}(2.0) * t);\n}\n")
+        i += 1u32
+    }
+    w.push("\n")
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+fn wgsl_swz_char(p: u8) -> str {
+    match p {
+        0u8 => "x".clone()
+        1u8 => "y".clone()
+        2u8 => "z".clone()
+        _ => "w".clone()
+    }
+}
+
+fn wgsl_swizzle_chars(parts: Vec<u8>) -> str {
+    let out = ""
+    for p in parts { out.push(wgsl_swz_char(p)) }
+    out
+}
+
+fn wgsl_local(m: shader_ir.Module, f: shader_ir.Function, id: shader_ir.LocalId, mut w: Writer) {
+    let name = mangle(local_name_raw(f, id), .Wgsl)
+    let byref = match param_index_of(f, id) {
+        .Some(pi) => f.params[pi.to_u64()].by_ref,
+        .None => false,
+    }
+    if byref {
+        w.push("(*${name})")
+    } else {
+        w.push(name)
+    }
+}
+
+fn wgsl_emit_arg_by_ref(m: shader_ir.Module, f: shader_ir.Function, arg: shader_ir.ExprId, mut w: Writer) {
+    let ae = m.exprs[arg.index.to_u64()]
+    match ae.kind {
+        .Local(id) => {
+            let is_byref = match param_index_of(f, id) {
+                .Some(pi) => f.params[pi.to_u64()].by_ref,
+                .None => false,
+            }
+            if is_byref {
+                w.push(mangle(local_name_raw(f, id), .Wgsl))
+            } else {
+                w.push("&")
+                w.push(mangle(local_name_raw(f, id), .Wgsl))
+            }
+        }
+        _ => {
+            w.push("&(")
+            wgsl_expr(m, f, arg, mut w)
+            w.push(")")
+        }
+    }
+}
+
+fn wgsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    let cf = m.funcs[func.index.to_u64()]
+    if cf.stage is .Some(_) {
+        w.push("sh_entry_${cf.name}")
+    } else {
+        w.push(mangle(cf.name, .Wgsl))
+    }
+    w.push("(")
+    let i = 0u64
+    while i < args.len() {
+        if i > 0u64 { w.push(", ") }
+        let by_ref = i < cf.params.len() && cf.params[i].by_ref
+        if by_ref {
+            wgsl_emit_arg_by_ref(m, f, args[i], mut w)
+        } else {
+            wgsl_expr(m, f, args[i], mut w)
+        }
+        i += 1u64
+    }
+    w.push(")")
+}
+
+pub fn wgsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+    let ex = m.exprs[e.index.to_u64()]
+    match ex.kind {
+        .Literal(lit) => match lit {
+            .Bool(b) => w.push(if b { "true".clone() } else { "false".clone() }),
+            .F32(x) => w.push(fmt_f32(x)),
+            .I32(x) => w.push(wgsl_i32(x)),
+            .U32(x) => w.push("${fmt_u32(x)}u"),
+        },
+        .Local(id) => wgsl_local(m, f, id, mut w),
+        .Global(gid) => w.push(mangle(m.globals[gid.index.to_u64()].name, .Wgsl)),
+        .Const(cid) => w.push(mangle(m.consts[cid.index.to_u64()].name, .Wgsl)),
+        .Field { base, field } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            let bsid = type_struct_sid(m, base_ty)
+            wgsl_expr(m, f, base, mut w)
+            w.push(".")
+            match bsid {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    if field.to_u64() < sd.fields.len() {
+                        w.push(mangle(sd.fields[field.to_u64()].name, .Wgsl))
+                    }
+                }
+                .None => w.push("_f${fmt_u32(field)}"),
+            }
+        }
+        .Swizzle { base, parts } => {
+            let base_ty = m.exprs[base.index.to_u64()].ty
+            wgsl_expr(m, f, base, mut w)
+            if type_is_vec(m, base_ty) {
+                w.push(".")
+                w.push(wgsl_swizzle_chars(parts))
+            }
+        }
+        .Index { base, index } => {
+            wgsl_expr(m, f, base, mut w)
+            w.push("[")
+            wgsl_expr(m, f, index, mut w)
+            w.push("]")
+        }
+        .Call { func, args } => wgsl_call(m, f, func, args, mut w),
+        .Intrinsic { which, args } => wgsl_intrinsic(m, f, ex.ty, which, args, mut w),
+        .Convert { value, from: _, kind } => {
+            if kind == .Bitcast {
+                w.push("bitcast<${wgsl_type_name(m, ex.ty)}>(")
+                wgsl_expr(m, f, value, mut w)
+                w.push(")")
+            } else {
+                w.push("${wgsl_type_name(m, ex.ty)}(")
+                wgsl_expr(m, f, value, mut w)
+                w.push(")")
+            }
+        }
+        .Construct { kind, args } => wgsl_construct(m, f, kind, args, ex.ty, mut w),
+        .Unary { op, value } => {
+            match op {
+                .Neg => w.push("(-")
+                .Not => w.push("(!")
+                .BitNot => w.push("(~")
+            }
+            wgsl_expr(m, f, value, mut w)
+            w.push(")")
+        }
+        .Binary { op, lhs, rhs } => wgsl_binary(m, f, op, lhs, rhs, ex.ty, mut w),
+        .Select { cond, accept, reject } => {
+            w.push("select(")
+            wgsl_expr(m, f, reject, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, accept, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, cond, mut w)
+            w.push(")")
+        }
+        .Zero => w.push(wgsl_zero(m, ex.ty)),
+    }
+}
+
+fn wgsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+    let lhs_ty = m.exprs[lhs.index.to_u64()].ty
+    let rhs_ty = m.exprs[rhs.index.to_u64()].ty
+    if op == .Shl || op == .Shr {
+        let is_u = type_lane(m, rhs_ty) == .U32
+        w.push("(")
+        wgsl_expr(m, f, lhs, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        if is_u {
+            wgsl_expr(m, f, rhs, mut w)
+            w.push(" & 31u)")
+        } else {
+            w.push("u32(")
+            wgsl_expr(m, f, rhs, mut w)
+            w.push(") & 31u)")
+        }
+        w.push(")")
+        return
+    }
+    let lhs_bool = type_is_bool_scalar(m, lhs_ty)
+    let sep = match op {
+        .Add => " + "
+        .Sub => " - "
+        .Mul => " * "
+        .Div => " / "
+        .Rem => " % "
+        .And => if lhs_bool { " && " } else { " & " }
+        .Or => if lhs_bool { " || " } else { " | " }
+        .Xor => if lhs_bool { " != " } else { " ^ " }
+        .Eq => " == "
+        .Ne => " != "
+        .Lt => " < "
+        .Le => " <= "
+        .Gt => " > "
+        .Ge => " >= "
+        .LogicalAnd => " && "
+        .LogicalOr => " || "
+        _ => " + "
+    }
+    w.push("(")
+    wgsl_expr(m, f, lhs, mut w)
+    w.push(sep)
+    wgsl_expr(m, f, rhs, mut w)
+    w.push(")")
+    let _ = result_ty
+}
+
+fn wgsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+    match kind {
+        .Vector | .Matrix | .Array => {
+            w.push(wgsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                wgsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Struct(sid) => {
+            w.push(mangle(m.structs[sid.index.to_u64()].name, .Wgsl))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                wgsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+    }
+}
+
+fn wgsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+    w.push(name)
+    w.push("(")
+    let i = from
+    while i < args.len() {
+        if i > from { w.push(", ") }
+        wgsl_expr(m, f, args[i], mut w)
+        i += 1u64
+    }
+    w.push(")")
+}
+
+fn wgsl_tex_sampler_idx(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+    if args.len() >= 3u64 && type_is_sampler(m, m.exprs[args[1u64].index.to_u64()].ty) { return 1u64 }
+    0u64
+}
+
+fn wgsl_emit_uv_and_layer(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+    let arrayed = type_tex_arrayed(m, tex_ty)
+    let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+    if arrayed {
+        if cw == 3u32 {
+            w.push("(")
+            wgsl_expr(m, f, args[ci], mut w)
+            w.push(").xy, i32((")
+            wgsl_expr(m, f, args[ci], mut w)
+            w.push(").z)")
+        } else {
+            wgsl_expr(m, f, args[ci], mut w)
+            w.push(", i32(")
+            if ci + 1u64 < args.len() {
+                wgsl_expr(m, f, args[ci + 1u64], mut w)
+            } else {
+                w.push("0u")
+            }
+            w.push(")")
+        }
+    } else {
+        wgsl_expr(m, f, args[ci], mut w)
+    }
+}
+
+fn wgsl_smoothstep_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+    let w = type_vec_width(m, ty)
+    if w <= 1u32 { return "sh_smoothstep_f32".clone() }
+    "sh_smoothstep_v${fmt_u32(w)}f"
+}
+
+fn wgsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    match which {
+        .Abs => wgsl_named_call(m, f, "abs", args, 0u64, mut w),
+        .Sign => wgsl_named_call(m, f, "sign", args, 0u64, mut w),
+        .Floor => wgsl_named_call(m, f, "floor", args, 0u64, mut w),
+        .Ceil => wgsl_named_call(m, f, "ceil", args, 0u64, mut w),
+        .Fract => wgsl_named_call(m, f, "fract", args, 0u64, mut w),
+        .Trunc => wgsl_named_call(m, f, "trunc", args, 0u64, mut w),
+        .Round => wgsl_named_call(m, f, "round", args, 0u64, mut w),
+        .Sqrt => wgsl_named_call(m, f, "sqrt", args, 0u64, mut w),
+        .InverseSqrt => wgsl_named_call(m, f, "inverseSqrt", args, 0u64, mut w),
+        .Exp => wgsl_named_call(m, f, "exp", args, 0u64, mut w),
+        .Exp2 => wgsl_named_call(m, f, "exp2", args, 0u64, mut w),
+        .Log => wgsl_named_call(m, f, "log", args, 0u64, mut w),
+        .Log2 => wgsl_named_call(m, f, "log2", args, 0u64, mut w),
+        .Pow => wgsl_named_call(m, f, "pow", args, 0u64, mut w),
+        .Sin => wgsl_named_call(m, f, "sin", args, 0u64, mut w),
+        .Cos => wgsl_named_call(m, f, "cos", args, 0u64, mut w),
+        .Tan => wgsl_named_call(m, f, "tan", args, 0u64, mut w),
+        .Asin => wgsl_named_call(m, f, "asin", args, 0u64, mut w),
+        .Acos => wgsl_named_call(m, f, "acos", args, 0u64, mut w),
+        .Atan => wgsl_named_call(m, f, "atan", args, 0u64, mut w),
+        .Atan2 => wgsl_named_call(m, f, "atan2", args, 0u64, mut w),
+        .Min => wgsl_named_call(m, f, "min", args, 0u64, mut w),
+        .Max => wgsl_named_call(m, f, "max", args, 0u64, mut w),
+        .Clamp => wgsl_named_call(m, f, "clamp", args, 0u64, mut w),
+        .Mix => wgsl_named_call(m, f, "mix", args, 0u64, mut w),
+        .Step => wgsl_named_call(m, f, "step", args, 0u64, mut w),
+        .Smoothstep => wgsl_named_call(m, f, wgsl_smoothstep_name(m, result_ty), args, 0u64, mut w),
+        .Fma => wgsl_named_call(m, f, "fma", args, 0u64, mut w),
+        .Distance => wgsl_named_call(m, f, "distance", args, 0u64, mut w),
+        .Length => wgsl_named_call(m, f, "length", args, 0u64, mut w),
+        .Normalize => wgsl_named_call(m, f, "normalize", args, 0u64, mut w),
+        .Dot => wgsl_named_call(m, f, "dot", args, 0u64, mut w),
+        .Cross => wgsl_named_call(m, f, "cross", args, 0u64, mut w),
+        .Reflect => wgsl_named_call(m, f, "reflect", args, 0u64, mut w),
+        .All => wgsl_named_call(m, f, "all", args, 0u64, mut w),
+        .Any => wgsl_named_call(m, f, "any", args, 0u64, mut w),
+        .Dpdx => wgsl_named_call(m, f, "dpdx", args, 0u64, mut w),
+        .Dpdy => wgsl_named_call(m, f, "dpdy", args, 0u64, mut w),
+        .Fwidth => wgsl_named_call(m, f, "fwidth", args, 0u64, mut w),
+        .TextureSample => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = wgsl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            w.push("textureSample(")
+            wgsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if si == 1u64 { wgsl_expr(m, f, args[1u64], mut w) } else { w.push("sampler") }
+            w.push(", ")
+            wgsl_emit_uv_and_layer(m, f, tex_ty, args, ci, mut w)
+            w.push(")")
+        }
+        .TextureSampleLevel => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = wgsl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let lvl = args.len() - 1u64
+            w.push("textureSampleLevel(")
+            wgsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if si == 1u64 { wgsl_expr(m, f, args[1u64], mut w) } else { w.push("sampler") }
+            w.push(", ")
+            wgsl_emit_uv_and_layer(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[lvl], mut w)
+            w.push(")")
+        }
+        .TextureSampleBias => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = wgsl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let bias = args.len() - 1u64
+            w.push("textureSampleBias(")
+            wgsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if si == 1u64 { wgsl_expr(m, f, args[1u64], mut w) } else { w.push("sampler") }
+            w.push(", ")
+            wgsl_emit_uv_and_layer(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[bias], mut w)
+            w.push(")")
+        }
+        .TextureSampleGrad => {
+            let tex = args[0u64]
+            let tex_ty = m.exprs[tex.index.to_u64()].ty
+            let si = wgsl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let n = args.len()
+            w.push("textureSampleGrad(")
+            wgsl_expr(m, f, tex, mut w)
+            w.push(", ")
+            if si == 1u64 { wgsl_expr(m, f, args[1u64], mut w) } else { w.push("sampler") }
+            w.push(", ")
+            wgsl_emit_uv_and_layer(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[n - 2u64], mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[n - 1u64], mut w)
+            w.push(")")
+        }
+        .TextureDimensions => {
+            let tex = args[0u64]
+            let raw = wgsl_type_name(m, result_ty) != "vec2<u32>"
+            if raw {
+                w.push("${wgsl_type_name(m, result_ty)}(")
+            }
+            w.push("textureDimensions(")
+            wgsl_expr(m, f, tex, mut w)
+            if args.len() >= 2u64 {
+                w.push(", i32(")
+                wgsl_expr(m, f, args[1u64], mut w)
+                w.push(")")
+            }
+            w.push(")")
+            if raw { w.push(")") }
+        }
+        .TextureSampleCompare => wgsl_named_call(m, f, "textureSampleCompare", args, 0u64, mut w),
+        .TextureSampleCompareLevel => {
+            // WGSL textureSampleCompareLevel(t, s, coords, depth_ref): exactly 4 args
+            // (base mip level); any IR level argument is intentionally dropped.
+            let tex_ty = m.exprs[args[0u64].index.to_u64()].ty
+            let si = wgsl_tex_sampler_idx(m, args)
+            let ci = if si == 1u64 { 2u64 } else { 1u64 }
+            let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
+            let ref_idx = if type_tex_arrayed(m, tex_ty) && cw == 2u32 { ci + 2u64 } else { ci + 1u64 }
+            w.push("textureSampleCompareLevel(")
+            wgsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            if si == 1u64 { wgsl_expr(m, f, args[1u64], mut w) } else { w.push("sampler") }
+            w.push(", ")
+            wgsl_emit_uv_and_layer(m, f, tex_ty, args, ci, mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[ref_idx], mut w)
+            w.push(")")
+        }
+        .Unpack2x16snorm => {
+            w.push("unpack2x16snorm(")
+            if type_lane(m, m.exprs[args[0u64].index.to_u64()].ty) != .U32 { w.push("u32(") }
+            wgsl_expr(m, f, args[0u64], mut w)
+            if type_lane(m, m.exprs[args[0u64].index.to_u64()].ty) != .U32 { w.push(")") }
+            w.push(")")
+        }
+        .Pack2x16snorm => {
+            w.push("pack2x16snorm(")
+            wgsl_expr(m, f, args[0u64], mut w)
+            w.push(")")
+        }
+        .WorkgroupBarrier => w.push("workgroupBarrier()"),
+        .StorageBarrier => w.push("storageBarrier()"),
+        .AtomicLoad => {
+            w.push("atomicLoad(&")
+            wgsl_expr(m, f, args[0u64], mut w)
+            w.push(")")
+        }
+        .AtomicStore => {
+            w.push("atomicStore(&")
+            wgsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[1u64], mut w)
+            w.push(")")
+        }
+        .AtomicAdd => wgsl_atomic_call(m, f, "atomicAdd", args, mut w),
+        .AtomicSub => wgsl_atomic_call(m, f, "atomicSub", args, mut w),
+        .AtomicMin => wgsl_atomic_call(m, f, "atomicMin", args, mut w),
+        .AtomicMax => wgsl_atomic_call(m, f, "atomicMax", args, mut w),
+        .AtomicAnd => wgsl_atomic_call(m, f, "atomicAnd", args, mut w),
+        .AtomicOr => wgsl_atomic_call(m, f, "atomicOr", args, mut w),
+        .AtomicXor => wgsl_atomic_call(m, f, "atomicXor", args, mut w),
+        .AtomicExchange => wgsl_atomic_call(m, f, "atomicExchange", args, mut w),
+        .AtomicCas => {
+            w.push("atomicCompareExchangeWeak(&")
+            wgsl_expr(m, f, args[0u64], mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[1u64], mut w)
+            w.push(", ")
+            wgsl_expr(m, f, args[2u64], mut w)
+            w.push(").old_value")
+        }
+    }
+}
+
+fn wgsl_atomic_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+    w.push(name)
+    w.push("(&")
+    wgsl_expr(m, f, args[0u64], mut w)
+    w.push(", ")
+    wgsl_expr(m, f, args[1u64], mut w)
+    w.push(")")
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+fn wgsl_assign_op_text(op: shader_ir.AssignOp) -> str {
+    match op {
+        .Assign => "=".clone()
+        .Add => "+=".clone()
+        .Sub => "-=".clone()
+        .Mul => "*=".clone()
+        .Div => "/=".clone()
+        .Rem => "%=".clone()
+        .And => "&=".clone()
+        .Or => "|=".clone()
+        .Xor => "^=".clone()
+        .Shl => "<<=".clone()
+        .Shr => ">>=".clone()
+    }
+}
+
+fn wgsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+    let tty = m.exprs[target.index.to_u64()].ty
+    let vty = m.exprs[value.index.to_u64()].ty
+    let tex = m.exprs[target.index.to_u64()]
+    // Decompose multi-component swizzle stores (WGSL forbids swizzle assignment).
+    match tex.kind {
+        .Swizzle { base, parts } => {
+            if parts.len() > 1u64 {
+                let k = w.fresh()
+                let tmp = "_sh_sw${fmt_u32(k)}"
+                let vw = type_vec_width(m, vty)
+                w.push("{ let ${tmp}: ${wgsl_type_name(m, vty)} = ")
+                wgsl_expr(m, f, value, mut w)
+                w.push("; ")
+                let i = 0u64
+                while i < parts.len() {
+                    let ch = wgsl_swz_char(parts[i])
+                    wgsl_expr(m, f, base, mut w)
+                    w.push(".${ch} ")
+                    if op == .Assign {
+                        w.push("= ${tmp}")
+                        if vw > 1u32 { w.push(".${ch}") }
+                    } else if op == .Rem {
+                        w.push("= ")
+                        wgsl_expr(m, f, base, mut w)
+                        w.push(".${ch} % ${tmp}")
+                        if vw > 1u32 { w.push(".${ch}") }
+                    } else if op == .Shl || op == .Shr {
+                        let is_u = type_lane(m, vty) == .U32
+                        w.push("= ")
+                        wgsl_expr(m, f, base, mut w)
+                        w.push(".${ch} ")
+                        w.push(if op == .Shl { "<< (" } else { ">> (" })
+                        if is_u { w.push("${tmp}.${ch}") } else { w.push("u32(${tmp}.${ch})") }
+                        w.push(" & 31u)")
+                    } else {
+                        w.push(wgsl_assign_op_text(op))
+                        w.push(" ${tmp}")
+                        if vw > 1u32 { w.push(".${ch}") }
+                    }
+                    w.push("; ")
+                    i += 1u64
+                }
+                w.push("}")
+                return
+            }
+        }
+        _ => {}
+    }
+    if op == .Shl || op == .Shr {
+        let is_u = type_lane(m, vty) == .U32
+        wgsl_expr(m, f, target, mut w)
+        w.push(" = ")
+        wgsl_expr(m, f, target, mut w)
+        w.push(if op == .Shl { " << (" } else { " >> (" })
+        if is_u {
+            wgsl_expr(m, f, value, mut w)
+            w.push(" & 31u)")
+        } else {
+            w.push("u32(")
+            wgsl_expr(m, f, value, mut w)
+            w.push(") & 31u)")
+        }
+        return
+    }
+    wgsl_expr(m, f, target, mut w)
+    w.push(" ")
+    w.push(wgsl_assign_op_text(op))
+    w.push(" ")
+    wgsl_expr(m, f, value, mut w)
+    let _ = tty
+}
+
+fn wgsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Wgsl)
+            let ty = local_ty(f, local)
+            w.push("var ${name}: ${wgsl_type_name(m, ty)} = ")
+            wgsl_expr(m, f, init, mut w)
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Wgsl)
+            let ty = local_ty(f, local)
+            w.push("var ${name}: ${wgsl_type_name(m, ty)} = ")
+            if init is .Some(e) {
+                wgsl_expr(m, f, e, mut w)
+            } else {
+                w.push(wgsl_zero(m, ty))
+            }
+        }
+        .Assign { target, op, value } => wgsl_assign(m, f, target, op, value, mut w),
+        .Expr(e) => wgsl_expr(m, f, e, mut w),
+        _ => {}
+    }
+}
+
+fn wgsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
+    let blk = m.blocks[b.index.to_u64()]
+    if blk.stmts.len() == 0u64 { return false }
+    let last = m.stmts[blk.stmts[blk.stmts.len() - 1u64].index.to_u64()]
+    match last.kind {
+        .Break | .Continue | .Return { .. } | .Discard => true,
+        .If { cond: _, then_, else_ } => {
+            match else_ {
+                .Some(eb) => wgsl_block_terminates(m, then_) && wgsl_block_terminates(m, eb),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn wgsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Let { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Wgsl)
+            let ty = local_ty(f, local)
+            w.indent(ind)
+            w.push("let ${name}: ${wgsl_type_name(m, ty)} = ")
+            wgsl_expr(m, f, init, mut w)
+            w.push(";\n")
+        }
+        .Var { local, init } => {
+            let name = mangle(local_name_raw(f, local), .Wgsl)
+            let ty = local_ty(f, local)
+            w.indent(ind)
+            w.push("var ${name}: ${wgsl_type_name(m, ty)} = ")
+            if init is .Some(e) {
+                wgsl_expr(m, f, e, mut w)
+            } else {
+                w.push(wgsl_zero(m, ty))
+            }
+            w.push(";\n")
+        }
+        .Assign { target, op, value } => {
+            w.indent(ind)
+            wgsl_assign(m, f, target, op, value, mut w)
+            w.push(";\n")
+        }
+        .Expr(e) => {
+            let ex = m.exprs[e.index.to_u64()]
+            w.indent(ind)
+            match ex.kind {
+                .Intrinsic { which: .WorkgroupBarrier, args: _ } => {
+                    w.push("workgroupBarrier();\n")
+                }
+                .Intrinsic { which: .StorageBarrier, args: _ } => {
+                    w.push("storageBarrier();\n")
+                }
+                _ => {
+                    wgsl_expr(m, f, e, mut w)
+                    w.push(";\n")
+                }
+            }
+        }
+        .If { cond, then_, else_ } => {
+            w.indent(ind)
+            w.push("if (")
+            wgsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            wgsl_block(m, f, then_, mut w, ind + 1u32)
+            w.indent(ind)
+            if else_ is .Some(eb) {
+                w.push("} else {\n")
+                wgsl_block(m, f, eb, mut w, ind + 1u32)
+                w.indent(ind)
+            }
+            w.push("}\n")
+        }
+        .For { init, cond, update, body } => {
+            w.indent(ind)
+            w.push("for (")
+            if init is .Some(is) { wgsl_partial(m, f, is, mut w) }
+            w.push("; ")
+            if cond is .Some(ce) { wgsl_expr(m, f, ce, mut w) }
+            w.push("; ")
+            if update is .Some(us) { wgsl_partial(m, f, us, mut w) }
+            w.push(") {\n")
+            wgsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .While { cond, body } => {
+            w.indent(ind)
+            w.push("while (")
+            wgsl_expr(m, f, cond, mut w)
+            w.push(") {\n")
+            wgsl_block(m, f, body, mut w, ind + 1u32)
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Switch { scrutinee, cases } => {
+            let sty = m.exprs[scrutinee.index.to_u64()].ty
+            let is_u = type_lane(m, sty) == .U32
+            w.indent(ind)
+            w.push("switch (")
+            wgsl_expr(m, f, scrutinee, mut w)
+            w.push(") {\n")
+            for c in cases {
+                w.indent(ind + 1u32)
+                if c.is_default {
+                    w.push("default: {\n")
+                } else {
+                    w.push("case ")
+                    let first = true
+                    for sel in c.selectors {
+                        if !first { w.push(", ") }
+                        first = false
+                        if is_u { w.push("${fmt_u32(sel.to_u32())}u") } else { w.push(wgsl_i32(sel)) }
+                    }
+                    w.push(": {\n")
+                }
+                wgsl_block(m, f, c.body, mut w, ind + 2u32)
+                if !wgsl_block_terminates(m, c.body) {
+                    w.indent(ind + 2u32)
+                    w.push("break;\n")
+                }
+                w.indent(ind + 1u32)
+                w.push("}\n")
+            }
+            w.indent(ind)
+            w.push("}\n")
+        }
+        .Break => { w.indent(ind); w.push("break;\n") }
+        .Continue => { w.indent(ind); w.push("continue;\n") }
+        .Return { value } => {
+            w.indent(ind)
+            if value is .Some(e) {
+                w.push("return ")
+                wgsl_expr(m, f, e, mut w)
+                w.push(";\n")
+            } else {
+                w.push("return;\n")
+            }
+        }
+        .Discard => { w.indent(ind); w.push("discard;\n") }
+    }
+}
+
+fn wgsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        wgsl_stmt(m, f, s, mut w, ind)
+    }
+}
+
+fn wgsl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+    for e in m.entries {
+        if e.func.index == fi { return true }
+    }
+    false
+}
+
+fn wgsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
+    let f = m.funcs[fi.to_u64()]
+    let fname = if wgsl_is_entry_func(m, fi) { "sh_entry_${f.name}" } else { mangle(f.name, .Wgsl) }
+    w.push("fn ${fname}(")
+    let i = 0u64
+    while i < f.params.len() {
+        if i > 0u64 { w.push(", ") }
+        let p = f.params[i]
+        let pn = mangle(p.name, .Wgsl)
+        if p.by_ref {
+            w.push("${pn}: ptr<function, ${wgsl_type_name(m, p.ty)}>")
+        } else {
+            w.push("${pn}: ${wgsl_type_name(m, p.ty)}")
+        }
+        i += 1u64
+    }
+    w.push(")")
+    let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+    if has_result {
+        w.push(" -> ${wgsl_type_name(m, f.result)}")
+    }
+    w.push(" {\n")
+    wgsl_block(m, f, f.body, mut w, 1u32)
+    w.push("}\n\n")
+}
+
+// ── Entry Point Wrappers ─────────────────────────────────────────────────────
+
+fn wgsl_builtin_sig(b: shader_ir.Builtin, name: str) -> str {
+    match b {
+        .GlobalInvocationId => "@builtin(global_invocation_id) ${name}: vec3<u32>".clone()
+        .LocalInvocationId => "@builtin(local_invocation_id) ${name}: vec3<u32>".clone()
+        .LocalInvocationIndex => "@builtin(local_invocation_index) ${name}: u32".clone()
+        .WorkgroupId => "@builtin(workgroup_id) ${name}: vec3<u32>".clone()
+        .NumWorkgroups => "@builtin(num_workgroups) ${name}: vec3<u32>".clone()
+        .VertexIndex => "@builtin(vertex_index) ${name}: u32".clone()
+        .InstanceIndex => "@builtin(instance_index) ${name}: u32".clone()
+        .FrontFacing => "@builtin(front_facing) ${name}: bool".clone()
+        .Position | .FragCoord => "@builtin(position) ${name}: vec4<f32>".clone()
+        .FragDepth => "@builtin(frag_depth) ${name}: f32".clone()
+    }
+}
+
+fn wgsl_attr_type(kind: u8, width: u32) -> str {
+    let base = if kind == 0u8 { "f32" } else if kind == 1u8 { "u32" } else { "i32" }
+    if width <= 1u32 { return base.clone() }
+    "vec${fmt_u32(width)}<${base}>"
+}
+
+fn wgsl_attr_kind_of_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> u8 {
+    let lane = type_lane(m, ty)
+    if lane == .U32 { 1u8 } else if lane == .I32 { 2u8 } else { 0u8 }
+}
+
+fn wgsl_attr_decode(m: shader_ir.Module, ty: shader_ir.TypeId, kind: u8, loc: u32) -> str {
+    let raw = "_sh_in._p2vs_location${fmt_u32(loc)}"
+    if wgsl_attr_kind_of_type(m, ty) == kind { return raw }
+    "${wgsl_type_name(m, ty)}(${raw})"
+}
+
+fn wgsl_needs_flat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+    let lane = type_lane(m, ty)
+    lane == .I32 || lane == .U32
+}
+
+fn wgsl_interp_attr(m: shader_ir.Module, fld: shader_ir.FieldDef) -> str {
+    match fld.interp {
+        .Some(.Flat) => " @interpolate(flat)".clone()
+        .Some(.NoPerspective) => " @interpolate(linear)".clone()
+        .None => if wgsl_needs_flat(m, fld.ty) { " @interpolate(flat)".clone() } else { "" }
+    }
+}
+
+fn wgsl_collect_attrs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+    let locs: Vec<u32> = []
+    let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, true) }
+    let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, false) }
+    if rec is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    if sha is .Some(sid) {
+        for fld in m.structs[sid.index.to_u64()].fields {
+            if fld.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    for slot in e.io.inputs {
+        if slot.builtin is .None {
+            if slot.location is .Some(loc) { if !locs.contains(loc) { locs.push(loc) } }
+        }
+    }
+    locs
+}
+
+fn wgsl_entry_io_name(e: shader_ir.EntryPoint, which: str) -> str {
+    if e.name == "vs" || e.name == "fs" || e.name == "cs" {
+        return "${e.name}${which}"
+    }
+    "${e.name}${which}"
+}
+
+fn wgsl_emit_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+    let e = m.entries[ei.to_u64()]
+    let f = m.funcs[e.func.index.to_u64()]
+    let impl_name = "sh_entry_${f.name}"
+    let var_sid = entry_varying_sid(m, e, f)
+    let has_result = match m.types[f.result.index.to_u64()].kind { .Void => false, _ => true }
+    let res = wgsl_entry_io_name(e, "Result")
+
+    match e.stage {
+        .Vertex => {
+            let in_name = wgsl_entry_io_name(e, "Input")
+            let out_name = wgsl_entry_io_name(e, "Output")
+            // vsInput
+            w.push("struct ${in_name} {\n")
+            let locs = wgsl_collect_attrs(m, e, f)
+            for j in 0..locs.len() {
+                let loc = locs[j]
+                // Find kind/width for this location.
+                let kind = 0u8
+                let width = 1u32
+                let found = false
+                let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, true) }
+                let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, false) }
+                if rec is .Some(sid) {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.location is .Some(fl) && fl == loc && !found {
+                            kind = glsl_attr_kind(fld, fld.ty, m)
+                            width = type_vec_width(m, fld.ty)
+                            found = true
+                        }
+                    }
+                }
+                if sha is .Some(sid) {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.location is .Some(fl) && fl == loc && !found {
+                            kind = glsl_attr_kind(fld, fld.ty, m)
+                            width = type_vec_width(m, fld.ty)
+                            found = true
+                        }
+                    }
+                }
+                for slot in e.io.inputs {
+                    if slot.builtin is .None && !found {
+                        if slot.location is .Some(fl) && fl == loc {
+                            kind = wgsl_attr_kind_of_type(m, slot.ty)
+                            width = type_vec_width(m, slot.ty)
+                            found = true
+                        }
+                    }
+                }
+                w.push("    @location(${fmt_u32(loc)}) _p2vs_location${fmt_u32(loc)}: ${wgsl_attr_type(kind, width)},\n")
+            }
+            for pi in 0..f.params.len() {
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    match slot.builtin {
+                        .Some(.VertexIndex) => w.push("    @builtin(vertex_index) vertex_index: u32,\n"),
+                        .Some(.InstanceIndex) => w.push("    @builtin(instance_index) instance_index: u32,\n"),
+                        _ => {}
+                    }
+                }
+            }
+            w.push("};\n\n")
+            // vsOutput
+            w.push("struct ${out_name} {\n    @builtin(position) position: vec4<f32>,\n")
+            match var_sid {
+                .Some(sid) => {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.builtin is .Some(_) { continue }
+                        if fld.location is .Some(loc) {
+                            w.push("    @location(${fmt_u32(loc)})${wgsl_interp_attr(m, fld)} _vs2fs_location${fmt_u32(loc)}: ${wgsl_type_name(m, fld.ty)},\n")
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.outputs {
+                        if slot.builtin is .None {
+                            if slot.location is .Some(loc) {
+                                let ia = match slot.interp { .Some(.Flat) => " @interpolate(flat)".clone(), .Some(.NoPerspective) => " @interpolate(linear)".clone(), .None => if wgsl_needs_flat(m, slot.ty) { " @interpolate(flat)".clone() } else { "" } }
+                                w.push("    @location(${fmt_u32(loc)})${ia} _vs2fs_location${fmt_u32(loc)}: ${wgsl_type_name(m, slot.ty)},\n")
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("};\n\n")
+            // Wrapper
+            w.push("@vertex fn ${e.name}(_sh_in: ${in_name}) -> ${out_name} {\n")
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                let pn = mangle(p.name, .Wgsl)
+                if pi > 0u32 { call_args.push(", ") }
+                let mut_handled = false
+                if find_param_slot(e, pi) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    match slot.builtin {
+                        .Some(.VertexIndex) => {
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${wgsl_type_name(m, p.ty)}(_sh_in.vertex_index);\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        .Some(.InstanceIndex) => {
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${wgsl_type_name(m, p.ty)}(_sh_in.instance_index);\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        _ => {
+                            if slot.location is .Some(loc) {
+                                let raw = "_sh_in._p2vs_location${fmt_u32(loc)}"
+                                let val = if wgsl_attr_kind_of_type(m, p.ty) == wgsl_attr_kind_of_type(m, p.ty) { raw } else { raw }
+                                let _ = val
+                                w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${wgsl_type_name(m, p.ty)}(_sh_in._p2vs_location${fmt_u32(loc)});\n")
+                                call_args.push(pn.clone())
+                                mut_handled = true
+                            }
+                        }
+                    }
+                }
+                if !mut_handled {
+                    if type_struct_sid(m, p.ty) is .Some(sid) {
+                        let sd = m.structs[sid.index.to_u64()]
+                        w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${mangle(sd.name, .Wgsl)}(")
+                        let k = 0u64
+                        while k < sd.fields.len() {
+                            if k > 0u64 { w.push(", ") }
+                            let fld = sd.fields[k]
+                            if fld.location is .Some(loc) {
+                                w.push(wgsl_attr_decode(m, fld.ty, glsl_attr_kind(fld, fld.ty, m), loc))
+                            } else {
+                                w.push(wgsl_zero(m, fld.ty))
+                            }
+                            k += 1u64
+                        }
+                        w.push(");\n")
+                        call_args.push(pn.clone())
+                        mut_handled = true
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            let gn = mangle(m.globals[gi.to_u64()].name, .Wgsl)
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${gn};\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled {
+                    w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${wgsl_zero(m, p.ty)};\n")
+                    call_args.push(pn.clone())
+                }
+                pi += 1u32
+            }
+            if has_result {
+                w.push("    let _sh_r: ${wgsl_type_name(m, f.result)} = ${impl_name}(${call_args});\n")
+            } else {
+                w.push("    ${impl_name}(${call_args});\n")
+            }
+            w.push("    var _sh_o: ${out_name};\n")
+            if has_result {
+                match type_struct_sid(m, f.result) {
+                    .Some(sid) => {
+                        let sd = m.structs[sid.index.to_u64()]
+                        for k in 0..sd.fields.len() {
+                            let fld = sd.fields[k]
+                            let fnm = mangle(fld.name, .Wgsl)
+                            if fld.builtin is .Some(.Position) {
+                                w.push("    _sh_o.position = _sh_r.${fnm};\n")
+                            } else if fld.builtin is .None {
+                                if fld.location is .Some(loc) {
+                                    w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                if slot.builtin is .Some(.Position) {
+                                    w.push("    _sh_o.position = _sh_r;\n")
+                                } else if slot.location is .Some(loc) {
+                                    w.push("    _sh_o._vs2fs_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("    return _sh_o;\n}\n\n")
+        }
+        .Fragment => {
+            let in_name = wgsl_entry_io_name(e, "Input")
+            let out_name = wgsl_entry_io_name(e, "Output")
+            w.push("struct ${in_name} {\n    @builtin(position) position: vec4<f32>,\n")
+            let mut_need_ff = false
+            for pi in 0..f.params.len() {
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(.FrontFacing) { mut_need_ff = true }
+                }
+            }
+            if var_sid is .Some(sid) {
+                for fld in m.structs[sid.index.to_u64()].fields {
+                    if fld.builtin is .Some(.FrontFacing) { mut_need_ff = true }
+                }
+            }
+            if mut_need_ff {
+                w.push("    @builtin(front_facing) front_facing: bool,\n")
+            }
+            match var_sid {
+                .Some(sid) => {
+                    for fld in m.structs[sid.index.to_u64()].fields {
+                        if fld.builtin is .Some(_) { continue }
+                        if fld.location is .Some(loc) {
+                            w.push("    @location(${fmt_u32(loc)})${wgsl_interp_attr(m, fld)} _vs2fs_location${fmt_u32(loc)}: ${wgsl_type_name(m, fld.ty)},\n")
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.inputs {
+                        if slot.builtin is .None {
+                            if slot.location is .Some(loc) {
+                                let ia = match slot.interp { .Some(.Flat) => " @interpolate(flat)".clone(), _ => if wgsl_needs_flat(m, slot.ty) { " @interpolate(flat)".clone() } else { "" } }
+                                w.push("    @location(${fmt_u32(loc)})${ia} _vs2fs_location${fmt_u32(loc)}: ${wgsl_type_name(m, slot.ty)},\n")
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("};\n\n")
+            // fsOutput
+            w.push("struct ${out_name} {\n")
+            let mut_has_out = false
+            match type_struct_sid(m, f.result) {
+                .Some(sid) => {
+                    let sd = m.structs[sid.index.to_u64()]
+                    for fld in sd.fields {
+                        if fld.is_discard { continue }
+                        if fld.builtin is .Some(.FragDepth) {
+                            w.push("    @builtin(frag_depth) frag_depth: f32,\n")
+                            mut_has_out = true
+                        } else if fld.builtin is .None {
+                            if fld.location is .Some(loc) {
+                                w.push("    @location(${fmt_u32(loc)}) _fs2p_location${fmt_u32(loc)}: ${wgsl_type_name(m, fld.ty)},\n")
+                                mut_has_out = true
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    for slot in e.io.outputs {
+                        if slot.builtin is .None {
+                            let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                            w.push("    @location(${fmt_u32(loc)}) _fs2p_location${fmt_u32(loc)}: ${wgsl_type_name(m, slot.ty)},\n")
+                            mut_has_out = true
+                        }
+                    }
+                }
+            }
+            if !mut_has_out {
+                w.push("    @location(0) _fs2p_location0: vec4<f32>,\n")
+            }
+            w.push("};\n\n")
+            w.push("@fragment fn ${e.name}(_sh_in: ${in_name}) -> ${out_name} {\n")
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                let pn = mangle(p.name, .Wgsl)
+                if pi > 0u32 { call_args.push(", ") }
+                let mut_handled = false
+                if find_param_slot(e, pi) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    match slot.builtin {
+                        .Some(.FrontFacing) => {
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = _sh_in.front_facing;\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        .Some(.Position) => {
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = _sh_in.position;\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        .Some(.FragCoord) => {
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = _sh_in.position;\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        _ => {
+                            if slot.location is .Some(loc) {
+                                w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = _sh_in._vs2fs_location${fmt_u32(loc)};\n")
+                                call_args.push(pn.clone())
+                                mut_handled = true
+                            }
+                        }
+                    }
+                }
+                if !mut_handled {
+                    if type_struct_sid(m, p.ty) is .Some(sid) {
+                        let vsid = entry_varying_sid(m, e, f)
+                        let is_var = match vsid { .Some(v) => v == sid, .None => false }
+                        if is_var {
+                            let sd = m.structs[sid.index.to_u64()]
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${mangle(sd.name, .Wgsl)}(")
+                            let k = 0u64
+                            while k < sd.fields.len() {
+                                if k > 0u64 { w.push(", ") }
+                                let fld = sd.fields[k]
+                                if fld.builtin is .Some(.Position) || fld.builtin is .Some(.FragCoord) {
+                                    w.push("_sh_in.position")
+                                } else if fld.builtin is .Some(.FrontFacing) {
+                                    w.push("_sh_in.front_facing")
+                                } else if fld.builtin is .Some(.FragDepth) {
+                                    w.push("_sh_in.position.z")
+                                } else if fld.location is .Some(loc) {
+                                    w.push("_sh_in._vs2fs_location${fmt_u32(loc)}")
+                                } else {
+                                    w.push(wgsl_zero(m, fld.ty))
+                                }
+                                k += 1u64
+                            }
+                            w.push(");\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            let gn = mangle(m.globals[gi.to_u64()].name, .Wgsl)
+                            w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${gn};\n")
+                            call_args.push(pn.clone())
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled {
+                    w.push("    let ${pn}: ${wgsl_type_name(m, p.ty)} = ${wgsl_zero(m, p.ty)};\n")
+                    call_args.push(pn.clone())
+                }
+                pi += 1u32
+            }
+            if has_result {
+                w.push("    let _sh_r: ${wgsl_type_name(m, f.result)} = ${impl_name}(${call_args});\n")
+            } else {
+                w.push("    ${impl_name}(${call_args});\n")
+            }
+            w.push("    var _sh_o: ${out_name};\n")
+            if has_result {
+                match type_struct_sid(m, f.result) {
+                    .Some(sid) => {
+                        let sd = m.structs[sid.index.to_u64()]
+                        for fld in sd.fields {
+                            let fnm = mangle(fld.name, .Wgsl)
+                            if fld.is_discard {
+                                w.push("    if (_sh_r.${fnm}) { discard; }\n")
+                            } else if fld.builtin is .Some(.FragDepth) {
+                                w.push("    _sh_o.frag_depth = _sh_r.${fnm};\n")
+                            } else if fld.builtin is .None {
+                                if fld.location is .Some(loc) {
+                                    w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r.${fnm};\n")
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        for slot in e.io.outputs {
+                            if slot.source == .Result {
+                                if slot.builtin is .Some(.FragDepth) {
+                                    w.push("    _sh_o.frag_depth = _sh_r;\n")
+                                } else {
+                                    let loc = match slot.location { .Some(l) => l, .None => 0u32 }
+                                    w.push("    _sh_o._fs2p_location${fmt_u32(loc)} = _sh_r;\n")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            w.push("    return _sh_o;\n}\n\n")
+        }
+        .Compute => {
+            let wg = match e.workgroup { .Some(x) => x, .None => [64u32, 1u32, 1u32] }
+            w.push("@compute @workgroup_size(${fmt_u32(wg[0u64])}, ${fmt_u32(wg[1u64])}, ${fmt_u32(wg[2u64])})\n")
+            w.push("fn ${e.name}(")
+            let first = true
+            for pi in 0..f.params.len() {
+                let p = f.params[pi]
+                if find_param_slot(e, pi.to_u32()) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        if !first { w.push(", ") }
+                        first = false
+                        w.push(wgsl_builtin_sig(b, "_sh_b${fmt_u32(pi.to_u32())}"))
+                    }
+                }
+            }
+            w.push(") {\n")
+            let call_args = ""
+            let pi = 0u32
+            while pi < f.params.len() {
+                let p = f.params[pi.to_u64()]
+                if pi > 0u32 { call_args.push(", ") }
+                let mut_handled = false
+                if find_param_slot(e, pi) is .Some(si) {
+                    let slot = e.io.inputs[si.to_u64()]
+                    if slot.builtin is .Some(b) {
+                        let bn = "_sh_b${fmt_u32(pi)}"
+                        let bt = match b {
+                            .GlobalInvocationId | .LocalInvocationId | .WorkgroupId | .NumWorkgroups => "vec3<u32>".clone(),
+                            .FrontFacing => "bool".clone(),
+                            _ => "u32".clone(),
+                        }
+                        let want = wgsl_type_name(m, p.ty)
+                        if bt == want {
+                            call_args.push(bn)
+                        } else if bt == "vec3<u32>" && type_is_array(m, p.ty) {
+                            call_args.push("${want}(${bn}.x, ${bn}.y, ${bn}.z)")
+                        } else {
+                            call_args.push("${want}(${bn})")
+                        }
+                        mut_handled = true
+                    }
+                }
+                if !mut_handled {
+                    match find_global_by_name(m, p.name) {
+                        .Some(gi) => {
+                            call_args.push(mangle(m.globals[gi.to_u64()].name, .Wgsl))
+                            mut_handled = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_handled { call_args.push(wgsl_zero(m, p.ty)) }
+                pi += 1u32
+            }
+            w.push("    ${impl_name}(${call_args});\n}\n\n")
+            let _ = (res, var_sid)
+        }
+    }
+}
+
+// ── WGSL Switch Default Check (C10) ──────────────────────────────────────────
+
+fn wgsl_check_switch_block(m: shader_ir.Module, b: shader_ir.BlockId, mut diags: Vec<shader_ir.Diagnostic>) {
+    let blk = m.blocks[b.index.to_u64()]
+    for s in blk.stmts {
+        wgsl_check_switch_stmt(m, s, mut diags)
+    }
+}
+
+fn wgsl_check_switch_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut diags: Vec<shader_ir.Diagnostic>) {
+    let st = m.stmts[s.index.to_u64()]
+    match st.kind {
+        .Switch { scrutinee: _, cases } => {
+            let has_default = false
+            for c in cases {
+                if c.is_default { has_default = true }
+                wgsl_check_switch_block(m, c.body, mut diags)
+            }
+            if !has_default {
+                diags.push(shader_ir.diag_err("WGSL switch requires a default case", st.span))
+            }
+        }
+        .If { cond: _, then_, else_ } => {
+            wgsl_check_switch_block(m, then_, mut diags)
+            if else_ is .Some(eb) { wgsl_check_switch_block(m, eb, mut diags) }
+        }
+        .For { init, cond: _, update, body } => {
+            if init is .Some(is) { wgsl_check_switch_stmt(m, is, mut diags) }
+            wgsl_check_switch_block(m, body, mut diags)
+            if update is .Some(us) { wgsl_check_switch_stmt(m, us, mut diags) }
+        }
+        .While { cond: _, body } => wgsl_check_switch_block(m, body, mut diags),
+        _ => {}
+    }
+}
+
+// ── Driver ───────────────────────────────────────────────────────────────────
+
+/// Emit a single WGSL module containing every entry point (`@vertex`, `@fragment`, `@compute`),
+/// reachable structs/consts/globals/helpers, and synthesized stage IO structs.
+pub fn emit_wgsl(m: shader_ir.Module) -> (str, Vec<shader_ir.Diagnostic>) {
+    let diags: Vec<shader_ir.Diagnostic> = []
+    let needs = shader_ir.Needs {
+        funcs: Vec.filled<bool>(m.funcs.len(), false),
+        globals: Vec.filled<bool>(m.globals.len(), false),
+        consts: Vec.filled<bool>(m.consts.len(), false),
+        structs: Vec.filled<bool>(m.structs.len(), false),
+    }
+    for e in m.entries {
+        let n = compute_reachable(m, e.func)
+        for i in 0..needs.funcs.len() { if n.funcs[i] { needs.funcs[i] = true } }
+        for i in 0..needs.globals.len() { if n.globals[i] { needs.globals[i] = true } }
+        for i in 0..needs.consts.len() { if n.consts[i] { needs.consts[i] = true } }
+        for i in 0..needs.structs.len() { if n.structs[i] { needs.structs[i] = true } }
+    }
+    // C10: WGSL requires every switch to have a default case; fail closed.
+    for i in 0..m.funcs.len() {
+        if needs.funcs[i] { wgsl_check_switch_block(m, m.funcs[i].body, mut diags) }
+    }
+    if diags.len() > 0u64 { return ("", diags) }
+    let w = Writer.new()
+    wgsl_struct_defs(m, needs, mut w)
+    wgsl_helpers(mut w)
+    wgsl_globals(m, needs, mut w)
+    let order = func_order(m, needs)
+    for fi in order {
+        wgsl_emit_function(m, fi, mut w)
+    }
+    for ei in 0..m.entries.len() {
+        wgsl_emit_entry(m, ei.to_u32(), mut w)
+    }
+    (w.finish(), diags)
+}

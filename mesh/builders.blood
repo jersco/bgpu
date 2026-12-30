@@ -1,0 +1,813 @@
+/// Procedural mesh builders and geometry operations (PLAN.md §5.8).
+/// All builders produce CCW-outward triangles in a right-handed Y-up
+/// frame, compute their AABB, and clamp degenerate sizes/segment counts
+/// instead of trapping. Normals are analytic where the surface is known,
+/// smooth-flat elsewhere, and tangents always go through the Lengyel
+/// pipeline (`compute_tangents`, handedness sign stored in `pad`).
+namespace mesh
+
+// ── Small helpers ────────────────────────────────────────────────────────────
+
+fn finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// `abs(x)` (non-finite treated as 0), clamped to at least `lo`.
+fn clamp_nonneg(x: f32, lo: f32) -> f32 {
+    let a = std.f32.abs(finite_or(x, 0.0))
+    if a < lo { lo } else { a }
+}
+
+fn clamp_seg(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn mkv(pos: gpu.Vec3, normal: gpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
+    VertexStatic { pos, normal, tangent: gpu.v3s(0.0), uv, pad: 0.0 }
+}
+
+fn push_tri(mut m: StaticMesh, a: u32, b: u32, c: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+/// Finalize a builder mesh: bounds + Lengyel tangents.
+fn finish(mut m: StaticMesh) {
+    compute_tangents(mut m)
+    assign_aabb(mut m)
+}
+
+/// Store `compute_aabb_static(m)` into `m.aabb` (in-place; avoids holding a
+/// borrow of `m` across a field write at the call site).
+fn assign_aabb(mut m: StaticMesh) {
+    let res = scene3d.Aabb.empty()
+    for i in 0..m.verts.len() {
+        res = res.expand(m.verts[i].pos)
+    }
+    m.aabb = res
+}
+
+/// Face normal (unit, CCW) of triangle `a,b,c`; zero for degenerate faces.
+fn face_normal(a: gpu.Vec3, b: gpu.Vec3, c: gpu.Vec3) -> gpu.Vec3 {
+    let cr = b.sub(a).cross(c.sub(a))
+    let l = cr.length()
+    if l > 0.0 { cr.scale(1.0 / l) } else { gpu.v3s(0.0) }
+}
+
+fn uv_lane(uv: simd<f32, 2>, lane: u64) -> f32 {
+    std.simd.f32x2.lane(uv, lane)
+}
+
+// ── Bounds ───────────────────────────────────────────────────────────────────
+
+/// Tight AABB over the vertex positions (empty for an empty mesh).
+pub fn compute_aabb_static(m: StaticMesh) -> scene3d.Aabb {
+    let res = scene3d.Aabb.empty()
+    for i in 0..m.verts.len() {
+        res = res.expand(m.verts[i].pos)
+    }
+    res
+}
+
+// ── Smooth normals (exact-position weld, f64 area-weighted) ─────────────────
+
+/// Recompute vertex normals by f64 area-weighted accumulation of face
+/// cross products. Vertices sharing an exact position (duplicated seam /
+/// pole corners) form one weld group and receive the group's summed normal.
+/// Vertices untouched by any triangle keep their normalized prior normal
+/// (or +Y when that is zero/degenerate).
+pub fn compute_smooth_normals(mut m: StaticMesh) {
+    let n = m.verts.len()
+    let ax: Vec<f64> = []
+    let ay: Vec<f64> = []
+    let az: Vec<f64> = []
+    for _ in 0..n {
+        ax.push(0.0)
+        ay.push(0.0)
+        az.push(0.0)
+    }
+    let tris = m.indices.len() / 3u64
+    for t in 0..tris {
+        let i0 = m.indices[t * 3u64]
+        let i1 = m.indices[t * 3u64 + 1u64]
+        let i2 = m.indices[t * 3u64 + 2u64]
+        if i0.to_u64() >= n || i1.to_u64() >= n || i2.to_u64() >= n { continue }
+        let p0 = m.verts[i0.to_u64()].pos
+        let p1 = m.verts[i1.to_u64()].pos
+        let p2 = m.verts[i2.to_u64()].pos
+        let e1x = p1.x.to_f64() - p0.x.to_f64()
+        let e1y = p1.y.to_f64() - p0.y.to_f64()
+        let e1z = p1.z.to_f64() - p0.z.to_f64()
+        let e2x = p2.x.to_f64() - p0.x.to_f64()
+        let e2y = p2.y.to_f64() - p0.y.to_f64()
+        let e2z = p2.z.to_f64() - p0.z.to_f64()
+        let cx = e1y * e2z - e1z * e2y
+        let cy = e1z * e2x - e1x * e2z
+        let cz = e1x * e2y - e1y * e2x
+        ax[i0.to_u64()] = ax[i0.to_u64()] + cx
+        ay[i0.to_u64()] = ay[i0.to_u64()] + cy
+        az[i0.to_u64()] = az[i0.to_u64()] + cz
+        ax[i1.to_u64()] = ax[i1.to_u64()] + cx
+        ay[i1.to_u64()] = ay[i1.to_u64()] + cy
+        az[i1.to_u64()] = az[i1.to_u64()] + cz
+        ax[i2.to_u64()] = ax[i2.to_u64()] + cx
+        ay[i2.to_u64()] = ay[i2.to_u64()] + cy
+        az[i2.to_u64()] = az[i2.to_u64()] + cz
+    }
+    for i in 0..n {
+        // Weld group sum: every vertex at this exact position.
+        let pi = m.verts[i].pos
+        let gx0: f64 = 0.0
+        let gy0: f64 = 0.0
+        let gz0: f64 = 0.0
+        for j in 0..n {
+            let pj = m.verts[j].pos
+            if pj.x == pi.x && pj.y == pi.y && pj.z == pi.z {
+                gx0 += ax[j]
+                gy0 += ay[j]
+                gz0 += az[j]
+            }
+        }
+        let gl = std.f64.sqrt(gx0 * gx0 + gy0 * gy0 + gz0 * gz0)
+        let old = m.verts[i].normal
+        let newn = if gl > 0.0 && std.f64.is_finite(gl) {
+            gpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
+        } else if old.length() > 1.0e-12 {
+            old.normalize()
+        } else {
+            gpu.v3(0.0, 1.0, 0.0)
+        }
+        let v = m.verts[i]
+        m.verts[i] = VertexStatic { pos: v.pos, normal: newn, tangent: v.tangent, uv: v.uv, pad: v.pad }
+    }
+}
+
+// ── Creased normals ──────────────────────────────────────────────────────────
+
+/// Split vertices where incident face normals differ by more than
+/// `angle_deg` (0 = fully flat facets, 180 = fully smooth where connected).
+/// Triangles are grouped per original vertex by face-normal angle against
+/// the group's representative normal; each group gets a new vertex whose
+/// normal is the group's f64 area-weighted sum. Vertices referenced by no
+/// triangle are carried over unchanged. Degenerate angles clamp to
+/// [0, 180]; a non-finite angle behaves as 60 degrees.
+pub fn compute_creased_normals(mut m: StaticMesh, angle_deg: f32) {
+    let deg = if std.f32.is_finite(angle_deg) {
+        std.f32.min(std.f32.max(angle_deg, 0.0), 180.0)
+    } else {
+        60.0
+    }
+    let cos_t = std.f32.cos(deg * std.f32.PI / 180.0)
+    let n = m.verts.len()
+    let grp_orig: Vec<u32> = []
+    let grp_rx: Vec<f32> = []
+    let grp_ry: Vec<f32> = []
+    let grp_rz: Vec<f32> = []
+    let grp_ax: Vec<f64> = []
+    let grp_ay: Vec<f64> = []
+    let grp_az: Vec<f64> = []
+    let referenced: Vec<bool> = []
+    for _ in 0..n { referenced.push(false) }
+    let out_idx: Vec<u32> = []
+    let tris = m.indices.len() / 3u64
+    for t in 0..tris {
+        let i0 = m.indices[t * 3u64]
+        let i1 = m.indices[t * 3u64 + 1u64]
+        let i2 = m.indices[t * 3u64 + 2u64]
+        if i0.to_u64() >= n || i1.to_u64() >= n || i2.to_u64() >= n { continue }
+        let p0 = m.verts[i0.to_u64()].pos
+        let p1 = m.verts[i1.to_u64()].pos
+        let p2 = m.verts[i2.to_u64()].pos
+        let fnorm = face_normal(p0, p1, p2)
+        let pl0 = p0
+        let pl1 = p1
+        let pl2 = p2
+        let e1x = pl1.x.to_f64() - pl0.x.to_f64()
+        let e1y = pl1.y.to_f64() - pl0.y.to_f64()
+        let e1z = pl1.z.to_f64() - pl0.z.to_f64()
+        let e2x = pl2.x.to_f64() - pl0.x.to_f64()
+        let e2y = pl2.y.to_f64() - pl0.y.to_f64()
+        let e2z = pl2.z.to_f64() - pl0.z.to_f64()
+        let cx = e1y * e2z - e1z * e2y
+        let cy = e1z * e2x - e1x * e2z
+        let cz = e1x * e2y - e1y * e2x
+        let corners: [u32; 3] = [i0, i1, i2]
+        let mapped: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0..3u64 {
+            let orig = corners[k]
+            referenced[orig.to_u64()] = true
+            // Find or create this vertex's group for this face normal.
+            let gfound: i64 = -1i64
+            for g in 0..grp_orig.len() {
+                if grp_orig[g] == orig {
+                    let d = grp_rx[g] * fnorm.x + grp_ry[g] * fnorm.y + grp_rz[g] * fnorm.z
+                    if d >= cos_t { gfound = g.to_i64() }
+                }
+                if gfound >= 0i64 { break }
+            }
+            let gidx: u64 = 0u64
+            if gfound >= 0i64 {
+                gidx = gfound.to_u64()
+            } else {
+                gidx = grp_orig.len()
+                grp_orig.push(orig)
+                grp_rx.push(fnorm.x)
+                grp_ry.push(fnorm.y)
+                grp_rz.push(fnorm.z)
+                grp_ax.push(0.0)
+                grp_ay.push(0.0)
+                grp_az.push(0.0)
+            }
+            grp_ax[gidx] = grp_ax[gidx] + cx
+            grp_ay[gidx] = grp_ay[gidx] + cy
+            grp_az[gidx] = grp_az[gidx] + cz
+            mapped[k] = gidx.to_u32()
+        }
+        out_idx.push(mapped[0])
+        out_idx.push(mapped[1])
+        out_idx.push(mapped[2])
+    }
+    let out_verts: Vec<VertexStatic> = []
+    for g in 0..grp_orig.len() {
+        let src = m.verts[grp_orig[g].to_u64()]
+        let gx0 = grp_ax[g]
+        let gy0 = grp_ay[g]
+        let gz0 = grp_az[g]
+        let gl = std.f64.sqrt(gx0 * gx0 + gy0 * gy0 + gz0 * gz0)
+        let newn = if gl > 0.0 && std.f64.is_finite(gl) {
+            gpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
+        } else if src.normal.length() > 1.0e-12 {
+            src.normal.normalize()
+        } else {
+            gpu.v3(0.0, 1.0, 0.0)
+        }
+        out_verts.push(VertexStatic { pos: src.pos, normal: newn, tangent: src.tangent, uv: src.uv, pad: src.pad })
+    }
+    // Vertices used by no triangle keep their place at the end, unchanged.
+    for i in 0..n {
+        if !referenced[i] { out_verts.push(m.verts[i]) }
+    }
+    m.verts = out_verts
+    m.indices = out_idx
+    assign_aabb(mut m)
+}
+
+// ── Lengyel tangents ─────────────────────────────────────────────────────────
+
+/// Per-vertex tangent frames (Lengyel et al., "Tangent Space Calculation"):
+/// accumulate per-triangle tangents/bitangents in f64, orthogonalize against
+/// the vertex normal, and store the handedness sign
+/// `sign(dot(cross(N, T), B))` in `VertexStatic.pad`.
+pub fn compute_tangents(mut m: StaticMesh) {
+    let n = m.verts.len()
+    let txv: Vec<f64> = []
+    let tyv: Vec<f64> = []
+    let tzv: Vec<f64> = []
+    let bxv: Vec<f64> = []
+    let byv: Vec<f64> = []
+    let bzv: Vec<f64> = []
+    for _ in 0..n {
+        txv.push(0.0)
+        tyv.push(0.0)
+        tzv.push(0.0)
+        bxv.push(0.0)
+        byv.push(0.0)
+        bzv.push(0.0)
+    }
+    let tris = m.indices.len() / 3u64
+    for t in 0..tris {
+        let i0 = m.indices[t * 3u64]
+        let i1 = m.indices[t * 3u64 + 1u64]
+        let i2 = m.indices[t * 3u64 + 2u64]
+        if i0.to_u64() >= n || i1.to_u64() >= n || i2.to_u64() >= n { continue }
+        let v0 = m.verts[i0.to_u64()]
+        let v1 = m.verts[i1.to_u64()]
+        let v2 = m.verts[i2.to_u64()]
+        let e1x = v1.pos.x.to_f64() - v0.pos.x.to_f64()
+        let e1y = v1.pos.y.to_f64() - v0.pos.y.to_f64()
+        let e1z = v1.pos.z.to_f64() - v0.pos.z.to_f64()
+        let e2x = v2.pos.x.to_f64() - v0.pos.x.to_f64()
+        let e2y = v2.pos.y.to_f64() - v0.pos.y.to_f64()
+        let e2z = v2.pos.z.to_f64() - v0.pos.z.to_f64()
+        let d1x = uv_lane(v1.uv, 0u64).to_f64() - uv_lane(v0.uv, 0u64).to_f64()
+        let d1y = uv_lane(v1.uv, 1u64).to_f64() - uv_lane(v0.uv, 1u64).to_f64()
+        let d2x = uv_lane(v2.uv, 0u64).to_f64() - uv_lane(v0.uv, 0u64).to_f64()
+        let d2y = uv_lane(v2.uv, 1u64).to_f64() - uv_lane(v0.uv, 1u64).to_f64()
+        let det = d1x * d2y - d2x * d1y
+        if !(std.f64.is_finite(det)) || std.f64.abs(det) < 1.0e-12 { continue }
+        let r = 1.0 / det
+        let sxv = (e1x * d2y - e2x * d1y) * r
+        let syv = (e1y * d2y - e2y * d1y) * r
+        let szv = (e1z * d2y - e2z * d1y) * r
+        let tx2 = (e2x * d1x - e1x * d2x) * r
+        let ty2 = (e2y * d1x - e1y * d2x) * r
+        let tz2 = (e2z * d1x - e1z * d2x) * r
+        txv[i0.to_u64()] = txv[i0.to_u64()] + sxv
+        tyv[i0.to_u64()] = tyv[i0.to_u64()] + syv
+        tzv[i0.to_u64()] = tzv[i0.to_u64()] + szv
+        bxv[i0.to_u64()] = bxv[i0.to_u64()] + tx2
+        byv[i0.to_u64()] = byv[i0.to_u64()] + ty2
+        bzv[i0.to_u64()] = bzv[i0.to_u64()] + tz2
+        txv[i1.to_u64()] = txv[i1.to_u64()] + sxv
+        tyv[i1.to_u64()] = tyv[i1.to_u64()] + syv
+        tzv[i1.to_u64()] = tzv[i1.to_u64()] + szv
+        bxv[i1.to_u64()] = bxv[i1.to_u64()] + tx2
+        byv[i1.to_u64()] = byv[i1.to_u64()] + ty2
+        bzv[i1.to_u64()] = bzv[i1.to_u64()] + tz2
+        txv[i2.to_u64()] = txv[i2.to_u64()] + sxv
+        tyv[i2.to_u64()] = tyv[i2.to_u64()] + syv
+        tzv[i2.to_u64()] = tzv[i2.to_u64()] + szv
+        bxv[i2.to_u64()] = bxv[i2.to_u64()] + tx2
+        byv[i2.to_u64()] = byv[i2.to_u64()] + ty2
+        bzv[i2.to_u64()] = bzv[i2.to_u64()] + tz2
+    }
+    for i in 0..n {
+        let v = m.verts[i]
+        let nlen = v.normal.length()
+        let nn = if nlen > 1.0e-12 { v.normal.normalize() } else { gpu.v3(0.0, 1.0, 0.0) }
+        let nx = nn.x.to_f64()
+        let ny = nn.y.to_f64()
+        let nz = nn.z.to_f64()
+        let tax = txv[i]
+        let tay = tyv[i]
+        let taz = tzv[i]
+        let dotnt = nx * tax + ny * tay + nz * taz
+        let ox0 = tax - nx * dotnt
+        let oy0 = tay - ny * dotnt
+        let oz0 = taz - nz * dotnt
+        let olen = std.f64.sqrt(ox0 * ox0 + oy0 * oy0 + oz0 * oz0)
+        let (ox, oy, oz) = if olen > 1.0e-12 && std.f64.is_finite(olen) {
+            (ox0 / olen, oy0 / olen, oz0 / olen)
+        } else {
+            // Degenerate UVs: any unit vector orthogonal to the normal.
+            let ax0: f64 = if std.f64.abs(nx) < 0.9 { 1.0 } else { 0.0 }
+            let ay0: f64 = if std.f64.abs(nx) < 0.9 { 0.0 } else { 1.0 }
+            let az0: f64 = 0.0
+            let dd = nx * ax0 + ny * ay0 + nz * az0
+            let px = ax0 - nx * dd
+            let py = ay0 - ny * dd
+            let pz = az0 - nz * dd
+            let pl = std.f64.sqrt(px * px + py * py + pz * pz)
+            if pl > 1.0e-12 { (px / pl, py / pl, pz / pl) } else { (px, py, pz) }
+        }
+        // Handedness: sign of dot(cross(N, T_acc), B_acc).
+        let crx = ny * taz - nz * tay
+        let cry = nz * tax - nx * taz
+        let crz = nx * tay - ny * tax
+        let handed = crx * bxv[i] + cry * byv[i] + crz * bzv[i]
+        let wsign: f32 = if handed < 0.0 { -1.0 } else { 1.0 }
+        m.verts[i] = VertexStatic {
+            pos: v.pos
+            normal: v.normal
+            tangent: gpu.v3(ox.to_f32(), oy.to_f32(), oz.to_f32())
+            uv: v.uv
+            pad: wsign
+        }
+    }
+}
+
+// ── Welding ──────────────────────────────────────────────────────────────────
+
+fn same_vertex(a: VertexStatic, b: VertexStatic) -> bool {
+    a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z
+        && a.normal.x == b.normal.x && a.normal.y == b.normal.y && a.normal.z == b.normal.z
+        && uv_lane(a.uv, 0u64) == uv_lane(b.uv, 0u64)
+        && uv_lane(a.uv, 1u64) == uv_lane(b.uv, 1u64)
+}
+
+/// Merge vertices with identical position + normal + uv (exact equality),
+/// remapping indices. The first occurrence's full vertex data (including
+/// tangent) wins. Out-of-range indices are dropped.
+pub fn weld_static(m: StaticMesh) -> StaticMesh {
+    let out_verts: Vec<VertexStatic> = []
+    let remap: Vec<u32> = []
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        let found: i64 = -1i64
+        for j in 0..out_verts.len() {
+            if same_vertex(out_verts[j], v) { found = j.to_i64() }
+            if found >= 0i64 { break }
+        }
+        if found >= 0i64 {
+            remap.push(found.to_u32())
+        } else {
+            remap.push(out_verts.len().to_u32())
+            out_verts.push(v)
+        }
+    }
+    let out_idx: Vec<u32> = []
+    for k in 0..m.indices.len() {
+        let ix = m.indices[k]
+        if ix.to_u64() < m.verts.len() { out_idx.push(remap[ix.to_u64()]) }
+    }
+    let res = StaticMesh { name: m.name.clone(), verts: out_verts, indices: out_idx, aabb: scene3d.Aabb.empty() }
+    assign_aabb(mut res)
+    res
+}
+
+// ── Box ──────────────────────────────────────────────────────────────────────
+
+fn quad_pt(c: gpu.Vec3, u: gpu.Vec3, v: gpu.Vec3, su: f32, sv: f32) -> gpu.Vec3 {
+    c.add(u.scale(su)).add(v.scale(sv))
+}
+
+/// One box face: `u x v` is the outward normal; corners CCW seen from outside.
+fn add_face(mut m: StaticMesh, c: gpu.Vec3, u: gpu.Vec3, v: gpu.Vec3, normal: gpu.Vec3) {
+    let base = m.verts.len().to_u32()
+    m.verts.push(mkv(quad_pt(c, u, v, -1.0, -1.0), normal, gpu.v2(0.0, 0.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, 1.0, -1.0), normal, gpu.v2(1.0, 0.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, 1.0, 1.0), normal, gpu.v2(1.0, 1.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, -1.0, 1.0), normal, gpu.v2(0.0, 1.0)))
+    push_tri(mut m, base, base + 1u32, base + 2u32)
+    push_tri(mut m, base, base + 2u32, base + 3u32)
+}
+
+/// Axis-aligned box centered on the origin (24 verts, flat facets).
+/// Negative half-extents fold to their absolute value; tiny extents clamp
+/// to a small positive size.
+pub fn box_mesh(half_extents: gpu.Vec3) -> StaticMesh {
+    let hx = clamp_nonneg(half_extents.x, 0.001)
+    let hy = clamp_nonneg(half_extents.y, 0.001)
+    let hz = clamp_nonneg(half_extents.z, 0.001)
+    let m = StaticMesh { name: "box", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    // +X, -X, +Y, -Y, +Z, -Z (u x v == outward normal in each row).
+    add_face(mut m, gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, -hz), gpu.v3(0.0, hy, 0.0), gpu.v3(1.0, 0.0, 0.0))
+    add_face(mut m, gpu.v3(-hx, 0.0, 0.0), gpu.v3(0.0, 0.0, hz), gpu.v3(0.0, hy, 0.0), gpu.v3(-1.0, 0.0, 0.0))
+    add_face(mut m, gpu.v3(0.0, hy, 0.0), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, -hz), gpu.v3(0.0, 1.0, 0.0))
+    add_face(mut m, gpu.v3(0.0, -hy, 0.0), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, hz), gpu.v3(0.0, -1.0, 0.0))
+    add_face(mut m, gpu.v3(0.0, 0.0, hz), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, hy, 0.0), gpu.v3(0.0, 0.0, 1.0))
+    add_face(mut m, gpu.v3(0.0, 0.0, -hz), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, -hy, 0.0), gpu.v3(0.0, 0.0, -1.0))
+    finish(mut m)
+    m
+}
+
+// ── Plane / grid ─────────────────────────────────────────────────────────────
+
+/// Flat XZ plane at y=0 (+Y normal, CCW seen from above), centered on the
+/// origin. `width` spans X, `height` spans Z.
+pub fn plane_mesh(width: f32, height: f32, seg_x: u32, seg_y: u32) -> StaticMesh {
+    let w = clamp_nonneg(width, 0.001)
+    let h = clamp_nonneg(height, 0.001)
+    let sx = clamp_seg(seg_x, 1u32, 1024u32)
+    let sy = clamp_seg(seg_y, 1u32, 1024u32)
+    let sxu = sx.to_u64()
+    let syu = sy.to_u64()
+    let m = StaticMesh { name: "plane", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    for iy in 0..(syu + 1u64) {
+        for ix in 0..(sxu + 1u64) {
+            let fx = ix.to_f32() / sxu.to_f32()
+            let fy = iy.to_f32() / syu.to_f32()
+            let pos = gpu.v3(-w * 0.5 + w * fx, 0.0, -h * 0.5 + h * fy)
+            m.verts.push(mkv(pos, gpu.v3(0.0, 1.0, 0.0), gpu.v2(fx, fy)))
+        }
+    }
+    let stride = sxu + 1u64
+    for iy in 0..syu {
+        for ix in 0..sxu {
+            let a = (iy * stride + ix).to_u32()
+            let b = a + 1u32
+            let c = a + stride.to_u32()
+            let d = c + 1u32
+            push_tri(mut m, a, d, b)
+            push_tri(mut m, a, c, d)
+        }
+    }
+    finish(mut m)
+    m
+}
+
+/// Alias of `plane_mesh`.
+pub fn grid_mesh(width: f32, height: f32, seg_x: u32, seg_y: u32) -> StaticMesh {
+    plane_mesh(width, height, seg_x, seg_y)
+}
+
+// ── Sphere ───────────────────────────────────────────────────────────────────
+
+/// UV sphere (poles duplicated per slice, seam duplicated; analytic normals).
+pub fn sphere_mesh(radius: f32, stacks: u32, slices: u32) -> StaticMesh {
+    let r = clamp_nonneg(radius, 0.001)
+    let stacks_c = clamp_seg(stacks, 1u32, 512u32)
+    let slices_c = clamp_seg(slices, 3u32, 1024u32)
+    let rows = stacks_c.to_u64() + 1u64
+    let cols = slices_c.to_u64() + 1u64
+    let m = StaticMesh { name: "sphere", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    for i in 0..rows {
+        let phi = std.f32.PI * i.to_f32() / stacks_c.to_f32()
+        let (sp, cp) = std.f32.sin_cos(phi)
+        for j in 0..cols {
+            let theta = std.f32.TAU * j.to_f32() / slices_c.to_f32()
+            let (st, ct) = std.f32.sin_cos(theta)
+            let pos = gpu.v3(r * sp * ct, r * cp, r * sp * st)
+            let nor = gpu.v3(sp * ct, cp, sp * st)
+            let uv = gpu.v2(j.to_f32() / slices_c.to_f32(), i.to_f32() / stacks_c.to_f32())
+            m.verts.push(mkv(pos, nor, uv))
+        }
+    }
+    for i in 0..(rows - 1u64) {
+        for j in 0..(cols - 1u64) {
+            let a = (i * cols + j).to_u32()
+            let b = a + 1u32
+            let c = a + cols.to_u32()
+            let d = c + 1u32
+            push_tri(mut m, a, b, c)
+            push_tri(mut m, b, d, c)
+        }
+    }
+    finish(mut m)
+    m
+}
+
+// ── Cylinder ─────────────────────────────────────────────────────────────────
+
+/// Y-axis cylinder centered on the origin, optional flat caps (separate cap
+/// vertices so the rim stays creased). Side seam duplicated.
+pub fn cylinder_mesh(radius: f32, height: f32, sides: u32, cap_top: bool, cap_bottom: bool) -> StaticMesh {
+    let r = clamp_nonneg(radius, 0.001)
+    let h = clamp_nonneg(height, 0.001)
+    let sides_c = clamp_seg(sides, 3u32, 1024u32)
+    let cols = sides_c.to_u64() + 1u64
+    let m = StaticMesh { name: "cylinder", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    for row in 0..2u64 {
+        let y = if row == 0u64 { -h * 0.5 } else { h * 0.5 }
+        for j in 0..cols {
+            let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
+            let (st, ct) = std.f32.sin_cos(theta)
+            let pos = gpu.v3(r * ct, y, r * st)
+            m.verts.push(mkv(pos, gpu.v3(ct, 0.0, st), gpu.v2(j.to_f32() / sides_c.to_f32(), row.to_f32())))
+        }
+    }
+    for j in 0..(cols - 1u64) {
+        let a = j.to_u32()
+        let b = a + 1u32
+        let c = a + cols.to_u32()
+        let d = c + 1u32
+        push_tri(mut m, a, c, b)
+        push_tri(mut m, b, c, d)
+    }
+    if cap_top {
+        let base = m.verts.len().to_u32()
+        m.verts.push(mkv(gpu.v3(0.0, h * 0.5, 0.0), gpu.v3(0.0, 1.0, 0.0), gpu.v2(0.5, 0.5)))
+        for j in 0..sides_c.to_u64() {
+            let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
+            let (st, ct) = std.f32.sin_cos(theta)
+            let pos = gpu.v3(r * ct, h * 0.5, r * st)
+            m.verts.push(mkv(pos, gpu.v3(0.0, 1.0, 0.0), gpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
+        }
+        for j in 0..sides_c.to_u64() {
+            let cur = base + 1u32 + j.to_u32()
+            let nxt = base + 1u32 + (((j + 1u64) % sides_c.to_u64()).to_u32())
+            push_tri(mut m, base, nxt, cur)
+        }
+    }
+    if cap_bottom {
+        let base = m.verts.len().to_u32()
+        m.verts.push(mkv(gpu.v3(0.0, -h * 0.5, 0.0), gpu.v3(0.0, -1.0, 0.0), gpu.v2(0.5, 0.5)))
+        for j in 0..sides_c.to_u64() {
+            let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
+            let (st, ct) = std.f32.sin_cos(theta)
+            let pos = gpu.v3(r * ct, -h * 0.5, r * st)
+            m.verts.push(mkv(pos, gpu.v3(0.0, -1.0, 0.0), gpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
+        }
+        for j in 0..sides_c.to_u64() {
+            let cur = base + 1u32 + j.to_u32()
+            let nxt = base + 1u32 + (((j + 1u64) % sides_c.to_u64()).to_u32())
+            push_tri(mut m, base, cur, nxt)
+        }
+    }
+    finish(mut m)
+    m
+}
+
+// ── Torus ────────────────────────────────────────────────────────────────────
+
+/// Torus around the Y axis (`radius` = ring radius, `tube` = tube radius).
+/// Seam duplicated on both cycles; analytic normals.
+pub fn torus_mesh(radius: f32, tube: f32, ring_seg: u32, tube_seg: u32) -> StaticMesh {
+    let big_r = clamp_nonneg(radius, 0.001)
+    let tube_r = clamp_nonneg(tube, 0.001)
+    let ring_c = clamp_seg(ring_seg, 3u32, 1024u32)
+    let tube_c = clamp_seg(tube_seg, 3u32, 1024u32)
+    let rows = ring_c.to_u64() + 1u64
+    let cols = tube_c.to_u64() + 1u64
+    let m = StaticMesh { name: "torus", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    for j in 0..rows {
+        let theta = std.f32.TAU * j.to_f32() / ring_c.to_f32()
+        let (st, ct) = std.f32.sin_cos(theta)
+        for k in 0..cols {
+            let phi = std.f32.TAU * k.to_f32() / tube_c.to_f32()
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let rr = big_r + tube_r * cp
+            let pos = gpu.v3(rr * ct, tube_r * sp, rr * st)
+            let nor = gpu.v3(cp * ct, sp, cp * st)
+            let uv = gpu.v2(j.to_f32() / ring_c.to_f32(), k.to_f32() / tube_c.to_f32())
+            m.verts.push(mkv(pos, nor, uv))
+        }
+    }
+    for j in 0..(rows - 1u64) {
+        for k in 0..(cols - 1u64) {
+            let a = (j * cols + k).to_u32()
+            let b = a + cols.to_u32()
+            let c = a + 1u32
+            let d = b + 1u32
+            push_tri(mut m, a, c, b)
+            push_tri(mut m, b, c, d)
+        }
+    }
+    finish(mut m)
+    m
+}
+
+// ── Icosphere ────────────────────────────────────────────────────────────────
+
+fn find_midpoint(mut pts: Vec<gpu.Vec3>, pa: gpu.Vec3, pb: gpu.Vec3, r: f32) -> u32 {
+    let mid = pa.add(pb).normalize().scale(r)
+    for i in 0..pts.len() {
+        let q = pts[i]
+        if q.x == mid.x && q.y == mid.y && q.z == mid.z { return i.to_u32() }
+    }
+    pts.push(mid)
+    (pts.len() - 1u64).to_u32()
+}
+
+/// Icosahedron subdivided `subdiv` times (20 * 4^subdiv faces), vertices
+/// welded by exact position+normal+uv, then smooth normals applied.
+pub fn icosphere_mesh(radius: f32, subdiv: u32) -> StaticMesh {
+    let r = clamp_nonneg(radius, 0.001)
+    let sub = clamp_seg(subdiv, 0u32, 6u32)
+    let t = (1.0 + std.f32.sqrt(5.0)) * 0.5
+    let raw: [gpu.Vec3; 12] = [
+        gpu.v3(-1.0, t, 0.0), gpu.v3(1.0, t, 0.0), gpu.v3(-1.0, -t, 0.0), gpu.v3(1.0, -t, 0.0),
+        gpu.v3(0.0, -1.0, t), gpu.v3(0.0, 1.0, t), gpu.v3(0.0, -1.0, -t), gpu.v3(0.0, 1.0, -t),
+        gpu.v3(t, 0.0, -1.0), gpu.v3(t, 0.0, 1.0), gpu.v3(-t, 0.0, -1.0), gpu.v3(-t, 0.0, 1.0),
+    ]
+    let pts: Vec<gpu.Vec3> = []
+    for i in 0..12u64 {
+        pts.push(raw[i].normalize().scale(r))
+    }
+    // Faces = triples at unit edge distance (d^2 == 4 in raw coords),
+    // oriented outward relative to the centroid.
+    let faces: Vec<u32> = []
+    for i in 0..12u64 {
+        for j in (i + 1u64)..12u64 {
+            for k in (j + 1u64)..12u64 {
+                let a = raw[i]
+                let b = raw[j]
+                let c = raw[k]
+                let d_ab = b.sub(a).dot(b.sub(a))
+                let d_bc = c.sub(b).dot(c.sub(b))
+                let d_ca = a.sub(c).dot(a.sub(c))
+                if d_ab > 3.9 && d_ab < 4.1 && d_bc > 3.9 && d_bc < 4.1 && d_ca > 3.9 && d_ca < 4.1 {
+                    let cr = b.sub(a).cross(c.sub(a))
+                    let outward = a.add(b).add(c)
+                    if cr.dot(outward) < 0.0 {
+                        faces.push(i.to_u32())
+                        faces.push(k.to_u32())
+                        faces.push(j.to_u32())
+                    } else {
+                        faces.push(i.to_u32())
+                        faces.push(j.to_u32())
+                        faces.push(k.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    // Subdivide: each face -> 4, midpoints shared through `find_midpoint`.
+    for _level in 0..sub.to_u64() {
+        let next_faces: Vec<u32> = []
+        for f in 0..(faces.len() / 3u64) {
+            let ia = faces[f * 3u64]
+            let ib = faces[f * 3u64 + 1u64]
+            let ic = faces[f * 3u64 + 2u64]
+            let mab = find_midpoint(mut pts, pts[ia.to_u64()], pts[ib.to_u64()], r)
+            let mbc = find_midpoint(mut pts, pts[ib.to_u64()], pts[ic.to_u64()], r)
+            let mca = find_midpoint(mut pts, pts[ic.to_u64()], pts[ia.to_u64()], r)
+            next_faces.push(ia)
+            next_faces.push(mab)
+            next_faces.push(mca)
+            next_faces.push(mab)
+            next_faces.push(ib)
+            next_faces.push(mbc)
+            next_faces.push(mca)
+            next_faces.push(mbc)
+            next_faces.push(ic)
+            next_faces.push(mab)
+            next_faces.push(mbc)
+            next_faces.push(mca)
+        }
+        faces = next_faces
+    }
+    let m = StaticMesh { name: "icosphere", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let nor = p.scale(1.0 / r)
+        let u = 0.5 + std.f32.atan2(p.z, p.x) / std.f32.TAU
+        let yy = std.f32.min(std.f32.max(nor.y, -1.0), 1.0)
+        let v = 0.5 - std.f32.asin(yy) / std.f32.PI
+        m.verts.push(mkv(p, nor, gpu.v2(u, v)))
+    }
+    for f in 0..faces.len() {
+        m.indices.push(faces[f])
+    }
+    let welded = weld_static(m)
+    finish(mut welded)
+    welded
+}
+
+// ── Lathe ────────────────────────────────────────────────────────────────────
+
+fn sanitize_profile(p: simd<f32, 2>) -> simd<f32, 2> {
+    let rr = uv_lane(p, 0u64)
+    let yy = uv_lane(p, 1u64)
+    let r2 = if std.f32.is_finite(rr) && rr > 0.0 { rr } else { 0.0 }
+    gpu.v2(r2, finite_or(yy, 0.0))
+}
+
+/// Surface of revolution about Y. `profile` holds (radius, y) pairs ordered
+/// bottom-to-top; normals come from the profile tangent (central
+/// differences), so a profile that turns inward at the top closes with an
+/// up-facing cap. Segment seam duplicated.
+pub fn lathe_mesh(profile: Vec<simd<f32, 2>>, segments: u32) -> StaticMesh {
+    let seg = clamp_seg(segments, 3u32, 1024u32)
+    let rows = profile.len()
+    let cols = seg.to_u64() + 1u64
+    let m = StaticMesh { name: "lathe", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    if rows == 0u64 { finish(mut m); return m }
+    for i in 0..rows {
+        let cur = sanitize_profile(profile[i])
+        let lo = if i == 0u64 { 0u64 } else { i - 1u64 }
+        let hi = if i + 1u64 >= rows { rows - 1u64 } else { i + 1u64 }
+        let plo = sanitize_profile(profile[lo])
+        let phi2 = sanitize_profile(profile[hi])
+        let dr = uv_lane(phi2, 0u64) - uv_lane(plo, 0u64)
+        let dy = uv_lane(phi2, 1u64) - uv_lane(plo, 1u64)
+        // Outward 2D normal of the profile curve: (dy, -dr).
+        let nl = std.f32.sqrt(dy * dy + dr * dr)
+        let n2x: f32 = if nl > 1.0e-12 { dy / nl } else { 1.0 }
+        let n2y: f32 = if nl > 1.0e-12 { -dr / nl } else { 0.0 }
+        let rr = uv_lane(cur, 0u64)
+        let yy = uv_lane(cur, 1u64)
+        for j in 0..cols {
+            let theta = std.f32.TAU * j.to_f32() / seg.to_f32()
+            let (st, ct) = std.f32.sin_cos(theta)
+            let pos = gpu.v3(rr * ct, yy, rr * st)
+            let nor = gpu.v3(n2x * ct, n2y, n2x * st)
+            let vv = if rows > 1u64 { i.to_f32() / (rows - 1u64).to_f32() } else { 0.0 }
+            m.verts.push(mkv(pos, nor, gpu.v2(j.to_f32() / seg.to_f32(), vv)))
+        }
+    }
+    if rows > 1u64 {
+        for i in 0..(rows - 1u64) {
+            for j in 0..(cols - 1u64) {
+                let a = (i * cols + j).to_u32()
+                let b = a + 1u32
+                let c = a + cols.to_u32()
+                let d = c + 1u32
+                push_tri(mut m, a, c, b)
+                push_tri(mut m, b, c, d)
+            }
+        }
+    }
+    finish(mut m)
+    m
+}
+
+// ── Heightfield ──────────────────────────────────────────────────────────────
+
+/// Regular XZ grid (`nx` by `nz` vertices, missing heights read as 0),
+/// centered on the origin with `cell` spacing. Smooth normals from the
+/// welded area-weighted pass. Empty input yields an empty mesh.
+pub fn heightfield_mesh(heights: Vec<f32>, nx: u32, nz: u32, cell: f32) -> StaticMesh {
+    let m = StaticMesh { name: "heightfield", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    if nx == 0u32 || nz == 0u32 || heights.len() == 0u64 { finish(mut m); return m }
+    let cell_c = clamp_nonneg(cell, 0.001)
+    let nxu = nx.to_u64()
+    let nzu = nz.to_u64()
+    for iz in 0..nzu {
+        for ix in 0..nxu {
+            let hidx = iz * nxu + ix
+            let hh = if hidx < heights.len() { finite_or(heights[hidx], 0.0) } else { 0.0 }
+            let px = (ix.to_f32() - (nxu - 1u64).to_f32() * 0.5) * cell_c
+            let pz = (iz.to_f32() - (nzu - 1u64).to_f32() * 0.5) * cell_c
+            let uu = if nxu > 1u64 { ix.to_f32() / (nxu - 1u64).to_f32() } else { 0.0 }
+            let vv = if nzu > 1u64 { iz.to_f32() / (nzu - 1u64).to_f32() } else { 0.0 }
+            m.verts.push(mkv(gpu.v3(px, hh, pz), gpu.v3(0.0, 1.0, 0.0), gpu.v2(uu, vv)))
+        }
+    }
+    if nxu > 1u64 && nzu > 1u64 {
+        for iz in 0..(nzu - 1u64) {
+            for ix in 0..(nxu - 1u64) {
+                let a = (iz * nxu + ix).to_u32()
+                let b = a + 1u32
+                let c = a + nxu.to_u32()
+                let d = c + 1u32
+                push_tri(mut m, a, d, b)
+                push_tri(mut m, a, c, d)
+            }
+        }
+    }
+    compute_smooth_normals(mut m)
+    finish(mut m)
+    m
+}

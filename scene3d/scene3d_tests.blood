@@ -1,0 +1,787 @@
+/// Unit tests for the `scene3d` math layer: Mat4 / Quat / Transform3D,
+/// depth-mode NDC pinning, bounds & frustums, rays, cameras and the scene
+/// graph. Run with `blood test -k "scene3d."`.
+namespace scene3d
+
+const PI: f32 = 3.14159265
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+fn v3_near(a: gpu.Vec3, b: gpu.Vec3, eps: f32) -> bool {
+    a.near(b, eps)
+}
+
+fn mat_near(a: Mat4, b: Mat4, eps: f32) -> bool {
+    let x = a.to_array16()
+    let y = b.to_array16()
+    for i in 0..16u64 {
+        if std.f32.abs(x[i] - y[i]) > eps { return false }
+    }
+    true
+}
+
+/// Same rotation, sign-insensitive (for unit quaternions).
+fn quat_same_rotation(a: Quat, b: Quat, eps: f32) -> bool {
+    near(std.f32.abs(a.normalize().dot(b.normalize())), 1.0, eps)
+}
+
+fn opt_f32_near(o: Option<f32>, expected: f32, eps: f32) -> bool {
+    match o {
+        .Some(t) => near(t, expected, eps),
+        .None => false,
+    }
+}
+
+fn opt_f32_none(o: Option<f32>) -> bool {
+    match o {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+fn box_at(center: gpu.Vec3, half: f32) -> Aabb {
+    let h = gpu.v3s(half)
+    Aabb { min: center.sub(h), max: center.add(h) }
+}
+
+fn test_cam() -> Camera3D {
+    Camera3D {
+        pos: gpu.v3s(0.0)
+        yaw: 0.0
+        pitch: 0.0
+        fov_y_rad: PI * 0.5
+        aspect: 1.0
+        near: 1.0
+        far: 10.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mat4 basics
+// ---------------------------------------------------------------------------
+
+test "mat4 identity mul and transpose" {
+    let id = Mat4.identity()
+    let t = Mat4.translation(gpu.v3(1.0, 2.0, 3.0))
+    let s = Mat4.scaling(gpu.v3(2.0, 2.0, 2.0))
+    assert mat_near(id.mul(t), t, 0.0)
+    assert mat_near(t.mul(id), t, 0.0)
+    assert v3_near(id.mul_vec3(gpu.v3(4.0, 5.0, 6.0)), gpu.v3(4.0, 5.0, 6.0), 0.0)
+    // mul applies the right operand first.
+    assert v3_near(t.mul(s).mul_vec3(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(3.0, 2.0, 3.0), 1.0e-6)
+    assert v3_near(s.mul(t).mul_vec3(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(4.0, 4.0, 6.0), 1.0e-6)
+    // Directions ignore the translation column.
+    assert v3_near(t.mul_dir(gpu.v3(1.0, 2.0, 3.0)), gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert v3_near(t.mul_vec3(gpu.v3(1.0, 2.0, 3.0)), gpu.v3(2.0, 4.0, 6.0), 0.0)
+    // Transpose swaps rows/columns exactly.
+    let seq = Mat4.from_array16([
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+        13.0, 14.0, 15.0, 16.0,
+    ])
+    let tr = seq.transpose().to_array16()
+    let expect: [f32; 16] = [
+        1.0, 5.0, 9.0, 13.0,
+        2.0, 6.0, 10.0, 14.0,
+        3.0, 7.0, 11.0, 15.0,
+        4.0, 8.0, 12.0, 16.0,
+    ]
+    for i in 0..16u64 { assert tr[i] == expect[i] }
+    assert mat_near(seq.transpose().transpose(), seq, 0.0)
+}
+
+test "mat4 to_array16 from_array16 round trip is column-major" {
+    let t = Mat4.translation(gpu.v3(7.0, 8.0, 9.0))
+    let a = t.to_array16()
+    let expect: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        7.0, 8.0, 9.0, 1.0,
+    ]
+    for i in 0..16u64 { assert a[i] == expect[i] }
+    assert mat_near(Mat4.from_array16(a), t, 0.0)
+}
+
+test "mat4 determinant signs and magnitudes" {
+    assert near(Mat4.identity().determinant(), 1.0, 1.0e-6)
+    assert near(Mat4.scaling(gpu.v3(2.0, 3.0, 4.0)).determinant(), 24.0, 1.0e-5)
+    assert near(Mat4.scaling(gpu.v3(0.0, 3.0, 4.0)).determinant(), 0.0, 1.0e-6)
+    // Swapping two columns flips the determinant sign.
+    let swap = Mat4.new(
+        gpu.v4(0.0, 1.0, 0.0, 0.0),
+        gpu.v4(1.0, 0.0, 0.0, 0.0),
+        gpu.v4(0.0, 0.0, 1.0, 0.0),
+        gpu.v4(0.0, 0.0, 0.0, 1.0)
+    )
+    assert near(swap.determinant(), -1.0, 1.0e-6)
+    // Translation does not change the determinant.
+    let m = Mat4.translation(gpu.v3(5.0, -3.0, 2.0)).mul(Mat4.scaling(gpu.v3(2.0, 0.5, 4.0)))
+    assert near(m.determinant(), 4.0, 1.0e-5)
+}
+
+test "mat4 inverse round trips and rejects singular matrices" {
+    let t = Transform3D {
+        pos: gpu.v3(3.0, -2.0, 5.0)
+        rot: Quat.from_euler_xyz(gpu.v3(0.2, -0.5, 0.9))
+        scale: gpu.v3(2.0, 3.0, 4.0)
+    }
+    let m = t.local_matrix()
+    match m.inverse() {
+        .Some(inv) => {
+            assert mat_near(m.mul(inv), Mat4.identity(), 1.0e-4)
+            assert mat_near(inv.mul(m), Mat4.identity(), 1.0e-4)
+        }
+        .None => assert false,
+    }
+    // Singular matrices have no inverse.
+    match Mat4.scaling(gpu.v3(1.0, 0.0, 1.0)).inverse() {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    let zero = Mat4.new(gpu.v4s(0.0), gpu.v4s(0.0), gpu.v4s(0.0), gpu.v4s(0.0))
+    match zero.inverse() {
+        .Some(_) => assert false,
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Depth modes: NDC pinning
+// ---------------------------------------------------------------------------
+
+test "perspective depth modes pin near and far NDC z" {
+    let near_p = 0.5
+    let far_p = 100.0
+    // ZeroToOne: -near -> 0, -far -> 1.
+    let z01 = Mat4.perspective(1.0, 1.5, near_p, far_p, .ZeroToOne)
+    assert near(z01.mul_point(gpu.v3(0.0, 0.0, -near_p)).z, 0.0, 1.0e-5)
+    assert near(z01.mul_point(gpu.v3(0.0, 0.0, -far_p)).z, 1.0, 1.0e-5)
+    // ReverseZ: -near -> 1, -far -> 0.
+    let rz = Mat4.perspective(1.0, 1.5, near_p, far_p, .ReverseZ)
+    assert near(rz.mul_point(gpu.v3(0.0, 0.0, -near_p)).z, 1.0, 1.0e-5)
+    assert near(rz.mul_point(gpu.v3(0.0, 0.0, -far_p)).z, 0.0, 1.0e-5)
+    // NegOneToOne: -near -> -1, -far -> 1.
+    let n11 = Mat4.perspective(1.0, 1.5, near_p, far_p, .NegOneToOne)
+    assert near(n11.mul_point(gpu.v3(0.0, 0.0, -near_p)).z, -1.0, 1.0e-5)
+    assert near(n11.mul_point(gpu.v3(0.0, 0.0, -far_p)).z, 1.0, 1.0e-5)
+    // Depth increases monotonically toward the far plane in every mode that
+    // keeps near < far in NDC (ZeroToOne / NegOneToOne), and decreases for
+    // ReverseZ by design.
+    let mid = -10.0
+    assert z01.mul_point(gpu.v3(0.0, 0.0, mid)).z > 0.0 && z01.mul_point(gpu.v3(0.0, 0.0, mid)).z < 1.0
+    assert n11.mul_point(gpu.v3(0.0, 0.0, mid)).z > -1.0 && n11.mul_point(gpu.v3(0.0, 0.0, mid)).z < 1.0
+    assert rz.mul_point(gpu.v3(0.0, 0.0, mid)).z > 0.0 && rz.mul_point(gpu.v3(0.0, 0.0, mid)).z < 1.0
+    // Convenience constructors agree with the mode forms exactly.
+    assert mat_near(Mat4.perspective_reverse_z(1.0, 1.5, near_p, far_p), rz, 0.0)
+    assert mat_near(Mat4.perspective_zero_to_one(1.0, 1.5, near_p, far_p), z01, 0.0)
+    assert DepthMode.ReverseZ != DepthMode.ZeroToOne
+    assert DepthMode.ZeroToOne != DepthMode.NegOneToOne
+}
+
+test "perspective xy mapping at the near plane" {
+    // fov_y = 90deg, aspect 2, near 1: x_ndc = x / (2 * -z), y_ndc = y / -z.
+    let p = Mat4.perspective(PI * 0.5, 2.0, 1.0, 10.0, .ZeroToOne)
+    assert v3_near(p.mul_point(gpu.v3(2.0, 0.0, -1.0)), gpu.v3(1.0, 0.0, 0.0), 1.0e-5)
+    assert v3_near(p.mul_point(gpu.v3(0.0, 1.0, -1.0)), gpu.v3(0.0, 1.0, 0.0), 1.0e-5)
+    assert v3_near(p.mul_point(gpu.v3(-2.0, -1.0, -1.0)), gpu.v3(-1.0, -1.0, 0.0), 1.0e-5)
+}
+
+test "ortho depth modes pin near and far NDC z" {
+    let modes: [DepthMode; 3] = [.ZeroToOne, .ReverseZ, .NegOneToOne]
+    let near_z: [f32; 3] = [0.0, 1.0, -1.0]
+    let far_z: [f32; 3] = [1.0, 0.0, 1.0]
+    for k in 0..3u64 {
+        let m = Mat4.ortho(-2.0, 2.0, -1.0, 1.0, 1.0, 3.0, modes[k])
+        assert near(m.mul_point(gpu.v3(0.0, 0.0, -1.0)).z, near_z[k], 1.0e-6)
+        assert near(m.mul_point(gpu.v3(0.0, 0.0, -3.0)).z, far_z[k], 1.0e-6)
+        // XY extremes map to the cube faces in every mode.
+        assert near(m.mul_point(gpu.v3(2.0, 1.0, -2.0)).x, 1.0, 1.0e-6)
+        assert near(m.mul_point(gpu.v3(-2.0, -1.0, -2.0)).y, -1.0, 1.0e-6)
+        assert near(m.mul_point(gpu.v3(0.0, 0.0, -2.0)).x, 0.0, 1.0e-6)
+    }
+}
+
+test "look_at builds a right-handed view matrix" {
+    // Looking down -Z from the origin with +Y up is the identity.
+    let v = Mat4.look_at(gpu.v3s(0.0), gpu.v3(0.0, 0.0, -1.0), gpu.v3(0.0, 1.0, 0.0))
+    assert mat_near(v, Mat4.identity(), 1.0e-6)
+    // Translated eye: the world origin lands at (0, 0, -5).
+    let v2 = Mat4.look_at(gpu.v3(0.0, 0.0, 5.0), gpu.v3s(0.0), gpu.v3(0.0, 1.0, 0.0))
+    assert v3_near(v2.mul_point(gpu.v3s(0.0)), gpu.v3(0.0, 0.0, -5.0), 1.0e-6)
+    assert v3_near(v2.mul_point(gpu.v3(0.0, 0.0, 5.0)), gpu.v3s(0.0), 1.0e-6)
+    // Looking along -X: right is -Z, up stays +Y.
+    let v3 = Mat4.look_at(gpu.v3(2.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v3(0.0, 1.0, 0.0))
+    assert v3_near(v3.mul_point(gpu.v3s(0.0)), gpu.v3(0.0, 0.0, -2.0), 1.0e-6)
+    assert v3_near(v3.mul_point(gpu.v3(2.0, 1.0, 0.0)), gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+    assert v3_near(v3.mul_point(gpu.v3(2.0, 0.0, -1.0)), gpu.v3(1.0, 0.0, 0.0), 1.0e-6)
+    // Eye == target degenerates to the default -Z view instead of NaNs.
+    let v4 = Mat4.look_at(gpu.v3s(1.0), gpu.v3s(1.0), gpu.v3(0.0, 1.0, 0.0))
+    assert v3_near(v4.mul_point(gpu.v3(1.0, 1.0, -2.0)), gpu.v3(0.0, 0.0, -3.0), 1.0e-6)
+}
+
+// ---------------------------------------------------------------------------
+// Quat
+// ---------------------------------------------------------------------------
+
+test "quat axis angle rotation and inverse" {
+    let qy = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+    assert v3_near(qy.rotate_vec3(gpu.v3(0.0, 0.0, 1.0)), gpu.v3(1.0, 0.0, 0.0), 1.0e-6)
+    assert v3_near(qy.rotate_vec3(gpu.v3(1.0, 0.0, 0.0)), gpu.v3(0.0, 0.0, -1.0), 1.0e-6)
+    let qx = Quat.from_axis_angle(gpu.v3(1.0, 0.0, 0.0), PI * 0.5)
+    assert v3_near(qx.rotate_vec3(gpu.v3(0.0, 1.0, 0.0)), gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+    // Axis is normalized internally.
+    let qy_big = Quat.from_axis_angle(gpu.v3(0.0, 7.0, 0.0), PI * 0.5)
+    assert quat_same_rotation(qy_big, qy, 1.0e-6)
+    // Zero axis -> identity.
+    assert quat_same_rotation(Quat.from_axis_angle(gpu.v3s(0.0), 1.0), Quat.identity(), 1.0)
+    // Inverse undoes the rotation.
+    let q = Quat.from_euler_xyz(gpu.v3(0.3, -0.7, 1.2))
+    let v = gpu.v3(2.0, -1.0, 0.5)
+    assert v3_near(q.inverse_unit().rotate_vec3(q.rotate_vec3(v)), v, 1.0e-5)
+    assert quat_same_rotation(q.mul(q.inverse_unit()), Quat.identity(), 1.0e-6)
+    // Degenerate normalize -> identity.
+    let z = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }.normalize()
+    assert z.x == 0.0 && z.y == 0.0 && z.z == 0.0 && z.w == 1.0
+}
+
+test "quat mul applies the right operand first" {
+    let qy = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+    let qx = Quat.from_axis_angle(gpu.v3(1.0, 0.0, 0.0), PI * 0.5)
+    let v = gpu.v3(1.0, 2.0, 3.0)
+    assert v3_near(qy.mul(qx).rotate_vec3(v), qy.rotate_vec3(qx.rotate_vec3(v)), 1.0e-5)
+    // Hamilton basis sanity: i * j == k.
+    let qi = Quat { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    let qj = Quat { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    let qk = qi.mul(qj)
+    assert qk.x == 0.0 && qk.y == 0.0 && qk.z == 1.0 && qk.w == 0.0
+    // The matching matrices compose in the same order.
+    assert mat_near(qy.mul(qx).to_mat4(), qy.to_mat4().mul(qx.to_mat4()), 1.0e-6)
+}
+
+test "quat euler xyz applies x then y then z" {
+    let e = gpu.v3(0.4, -0.9, 1.3)
+    let q = Quat.from_euler_xyz(e)
+    let v = gpu.v3(1.0, -2.0, 0.5)
+    let step = Quat.from_axis_angle(gpu.v3(1.0, 0.0, 0.0), e.x).rotate_vec3(v)
+    let step = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), e.y).rotate_vec3(step)
+    let step = Quat.from_axis_angle(gpu.v3(0.0, 0.0, 1.0), e.z).rotate_vec3(step)
+    assert v3_near(q.rotate_vec3(v), step, 1.0e-5)
+    // Single-axis cases match from_axis_angle.
+    assert quat_same_rotation(
+        Quat.from_euler_xyz(gpu.v3(0.0, 0.0, 1.1)),
+        Quat.from_axis_angle(gpu.v3(0.0, 0.0, 1.0), 1.1),
+        1.0e-6
+    )
+    assert quat_same_rotation(Quat.from_euler_xyz(gpu.v3s(0.0)), Quat.identity(), 1.0)
+}
+
+test "quat slerp and nlerp take the shortest path" {
+    let id = Quat.identity()
+    let q90 = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+    let nq90 = Quat { x: -q90.x, y: -q90.y, z: -q90.z, w: -q90.w }
+    let v = gpu.v3(0.0, 0.0, 1.0)
+    // -q is the same rotation: slerp/nlerp results must agree with q.
+    let expected = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5 * 0.3)
+    assert v3_near(Quat.slerp(id, nq90, 0.3).rotate_vec3(v), expected.rotate_vec3(v), 1.0e-5)
+    assert v3_near(Quat.nlerp(id, nq90, 0.3).rotate_vec3(v), Quat.nlerp(id, q90, 0.3).rotate_vec3(v), 1.0e-6)
+    // Midpoint of identity -> Y3.0rad is the Y1.5rad rotation. (A full
+    // pi endpoint is antipodal: both midpoints are equally short, so the
+    // hemisphere flip legitimately picks either; stay just below pi.)
+    let q180 = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), 3.0)
+    assert v3_near(
+        Quat.slerp(id, q180, 0.5).rotate_vec3(v),
+        Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), 1.5).rotate_vec3(v),
+        1.0e-5
+    )
+    // Endpoints and t clamping.
+    assert quat_same_rotation(Quat.slerp(id, q90, 0.0), id, 1.0e-6)
+    assert quat_same_rotation(Quat.slerp(id, q90, 1.0), q90, 1.0e-6)
+    assert quat_same_rotation(Quat.slerp(id, q90, 2.0), q90, 1.0e-6)
+    assert quat_same_rotation(Quat.slerp(id, q90, -1.0), id, 1.0e-6)
+    assert quat_same_rotation(Quat.nlerp(id, q90, 7.0), q90, 1.0e-6)
+    // Results stay unit length.
+    let mid = Quat.slerp(id, q180, 0.37)
+    assert near(mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w, 1.0, 1.0e-5)
+}
+
+test "quat axis angle round trip" {
+    let axis = gpu.v3(1.0, 2.0, 3.0).normalize()
+    let q = Quat.from_axis_angle(axis, 1.1)
+    let (axis2, angle2) = q.to_axis_angle()
+    assert v3_near(axis2, axis, 1.0e-5)
+    assert near(angle2, 1.1, 1.0e-5)
+    // Angles beyond pi come back as the equivalent shorter rotation.
+    let q2 = Quat.from_axis_angle(axis, 4.0)
+    let (axis3, angle3) = q2.to_axis_angle()
+    assert near(angle3, 2.0 * PI - 4.0, 1.0e-5)
+    assert v3_near(axis3, axis.neg(), 1.0e-5)
+    assert quat_same_rotation(Quat.from_axis_angle(axis3, angle3), q2, 1.0e-6)
+    // Identity: angle 0.
+    let (_, angle0) = Quat.identity().to_axis_angle()
+    assert near(angle0, 0.0, 1.0e-6)
+}
+
+test "quat rotate_vec3 matches to_mat4 mul_dir" {
+    let q = Quat.from_euler_xyz(gpu.v3(0.3, -0.7, 1.2))
+    let v = gpu.v3(2.0, -1.0, 0.5)
+    assert v3_near(q.rotate_vec3(v), q.to_mat4().mul_dir(v), 1.0e-6)
+    assert mat_near(Mat4.from_quat(q), q.to_mat4(), 0.0)
+    // Bone-lane interop round trip.
+    let bv = q.to_bone_vec4()
+    assert gpu.x(bv) == q.x && gpu.y(bv) == q.y && gpu.z(bv) == q.z && gpu.w(bv) == q.w
+    let back = Quat.from_bone_vec4(bv)
+    assert back.x == q.x && back.y == q.y && back.z == q.z && back.w == q.w
+    assert near(q.dot(q), 1.0, 1.0e-6)
+    assert near(Quat.dot(Quat.identity(), Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }), 1.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Transform3D
+// ---------------------------------------------------------------------------
+
+test "transform local matrix decompose round trip" {
+    let t = Transform3D {
+        pos: gpu.v3(1.0, 2.0, 3.0)
+        rot: Quat.from_euler_xyz(gpu.v3(0.2, -0.5, 0.9))
+        scale: gpu.v3(2.0, 0.5, 3.0)
+    }
+    let m = t.local_matrix()
+    let d = Transform3D.decompose(m)
+    assert v3_near(d.pos, t.pos, 1.0e-5)
+    assert v3_near(d.scale, t.scale, 1.0e-5)
+    assert quat_same_rotation(d.rot, t.rot, 1.0e-5)
+    assert mat_near(d.local_matrix(), m, 1.0e-4)
+    // local_matrix is T * R * S.
+    let manual = Mat4.translation(t.pos).mul(t.rot.to_mat4().mul(Mat4.scaling(t.scale)))
+    assert mat_near(m, manual, 0.0)
+    // Points agree under both.
+    let p = gpu.v3(0.7, -1.2, 2.0)
+    assert v3_near(t.transform_point(p), m.mul_point(p), 1.0e-5)
+    assert v3_near(t.transform_dir(p), t.rot.rotate_vec3(p.mul(t.scale)), 0.0)
+    // Mirrored scale survives decompose (negative X scale, matrix rebuilds).
+    let tm = Transform3D { pos: gpu.v3s(0.0), rot: Quat.identity(), scale: gpu.v3(-2.0, 1.0, 1.0) }
+    let dm = Transform3D.decompose(tm.local_matrix())
+    assert dm.scale.x < 0.0 && near(std.f32.abs(dm.scale.x), 2.0, 1.0e-5)
+    assert mat_near(dm.local_matrix(), tm.local_matrix(), 1.0e-5)
+}
+
+test "transform compose and inverse" {
+    let outer = Transform3D {
+        pos: gpu.v3(1.0, 0.0, 0.0)
+        rot: Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+        scale: gpu.v3s(2.0)
+    }
+    let inner = Transform3D {
+        pos: gpu.v3(0.0, 1.0, 0.0)
+        rot: Quat.from_axis_angle(gpu.v3(1.0, 0.0, 0.0), 0.5)
+        scale: gpu.v3(1.0, 2.0, 3.0)
+    }
+    let composed = Transform3D.compose(outer, inner)
+    let p = gpu.v3(0.5, -1.0, 2.0)
+    assert v3_near(composed.transform_point(p), outer.transform_point(inner.transform_point(p)), 1.0e-5)
+    assert quat_same_rotation(composed.rot, outer.rot.mul(inner.rot), 1.0e-6)
+    // Inverse undoes the transform point by point and composes to identity.
+    // (Exact for uniform scale with any rotation; rotated non-uniform scale
+    // would need shear, which TRS cannot represent — see Transform3D.inverse.)
+    let t = Transform3D {
+        pos: gpu.v3(3.0, -2.0, 5.0)
+        rot: Quat.from_euler_xyz(gpu.v3(-0.4, 0.8, 0.1))
+        scale: gpu.v3s(2.0)
+    }
+    let inv = t.inverse()
+    assert v3_near(inv.transform_point(t.transform_point(p)), p, 1.0e-4)
+    let id = Transform3D.compose(t, inv)
+    assert v3_near(id.pos, gpu.v3s(0.0), 1.0e-4)
+    assert v3_near(id.scale, gpu.v3s(1.0), 1.0e-5)
+    assert quat_same_rotation(id.rot, Quat.identity(), 1.0e-5)
+    // Non-uniform scale with an axis-aligned (180deg) rotation also inverts
+    // exactly.
+    let t2 = Transform3D {
+        pos: gpu.v3(1.0, 2.0, 3.0)
+        rot: Quat.from_axis_angle(gpu.v3(0.0, 0.0, 1.0), PI)
+        scale: gpu.v3(2.0, 0.5, 3.0)
+    }
+    assert v3_near(t2.inverse().transform_point(t2.transform_point(p)), p, 1.0e-4)
+    assert v3_near(t2.inverse().scale, gpu.v3(0.5, 2.0, 1.0 / 3.0), 1.0e-6)
+    // Identity helpers.
+    let ident = Transform3D.identity()
+    assert v3_near(ident.transform_point(p), p, 0.0)
+    assert v3_near(Transform3D.from_pos(gpu.v3(1.0, 1.0, 1.0)).pos, gpu.v3s(1.0), 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Bounds
+// ---------------------------------------------------------------------------
+
+test "aabb empty union expand center size" {
+    let empty = Aabb.empty()
+    assert empty.is_empty()
+    assert Aabb.is_empty(empty)
+    let a = Aabb { min: gpu.v3(-1.0, -2.0, -3.0), max: gpu.v3(1.0, 2.0, 3.0) }
+    assert !a.is_empty()
+    assert v3_near(a.center(), gpu.v3s(0.0), 0.0)
+    assert v3_near(a.size(), gpu.v3(2.0, 4.0, 6.0), 0.0)
+    // Empty is the union identity on both sides.
+    let u1 = Aabb.union(empty, a)
+    assert v3_near(u1.min, a.min, 0.0) && v3_near(u1.max, a.max, 0.0)
+    let u2 = Aabb.union(a, empty)
+    assert v3_near(u2.min, a.min, 0.0) && v3_near(u2.max, a.max, 0.0)
+    assert Aabb.union(empty, empty).is_empty()
+    // Real union takes component extremes.
+    let b = Aabb { min: gpu.v3(0.0, -5.0, 0.5), max: gpu.v3(9.0, 0.0, 3.0) }
+    let u = a.union(b)
+    assert v3_near(u.min, gpu.v3(-1.0, -5.0, -3.0), 0.0)
+    assert v3_near(u.max, gpu.v3(9.0, 2.0, 3.0), 0.0)
+    // Expand from empty collapses to the point, then grows.
+    let e1 = Aabb.expand(empty, gpu.v3(1.0, 2.0, 3.0))
+    assert v3_near(e1.min, gpu.v3(1.0, 2.0, 3.0), 0.0) && v3_near(e1.max, gpu.v3(1.0, 2.0, 3.0), 0.0)
+    let e2 = a.expand(gpu.v3(5.0, 0.0, -9.0))
+    assert e2.max.x == 5.0 && e2.min.z == -9.0 && e2.min.y == -2.0
+    // Containment and overlap.
+    assert a.contains_point(gpu.v3(0.5, -1.0, 2.0))
+    assert a.contains_point(a.max)
+    assert !a.contains_point(gpu.v3(1.5, 0.0, 0.0))
+    assert !empty.contains_point(gpu.v3s(0.0))
+    assert a.intersects(b)
+    assert !a.intersects(box_at(gpu.v3(100.0, 0.0, 0.0), 1.0))
+    assert !empty.intersects(a)
+    assert !a.intersects(Aabb.empty())
+}
+
+test "aabb transform moves and rotates corners" {
+    let a = Aabb { min: gpu.v3(-1.0, -1.0, -1.0), max: gpu.v3(1.0, 1.0, 1.0) }
+    let moved = a.transform(Mat4.translation(gpu.v3(10.0, 0.0, 0.0)).mul(Mat4.scaling(gpu.v3(2.0, 1.0, 1.0))))
+    assert v3_near(moved.min, gpu.v3(8.0, -1.0, -1.0), 1.0e-6)
+    assert v3_near(moved.max, gpu.v3(12.0, 1.0, 1.0), 1.0e-6)
+    // Ry(90deg) swaps the x/z extents of a (-1..1, -2..2, -3..3) box.
+    let wide = Aabb { min: gpu.v3(-1.0, -2.0, -3.0), max: gpu.v3(1.0, 2.0, 3.0) }
+    let rot = Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5).to_mat4()
+    let turned = wide.transform(rot)
+    assert v3_near(turned.min, gpu.v3(-3.0, -2.0, -1.0), 1.0e-5)
+    assert v3_near(turned.max, gpu.v3(3.0, 2.0, 1.0), 1.0e-5)
+    // Empty stays empty.
+    assert Aabb.transform(Aabb.empty(), rot).is_empty()
+    // Plane signed distance.
+    let pl = Plane { n: gpu.v3(0.0, 1.0, 0.0), d: 0.5 }
+    assert near(pl.signed_dist(gpu.v3(0.0, 1.5, 0.0)), 2.0, 1.0e-6)
+    assert near(pl.signed_dist(gpu.v3(0.0, -0.5, 0.0)), 0.0, 1.0e-6)
+}
+
+test "frustum culling agrees across all depth modes" {
+    let cam = test_cam()
+    let modes: [DepthMode; 3] = [.ZeroToOne, .ReverseZ, .NegOneToOne]
+    for k in 0..3u64 {
+        let f = cam.frustum(modes[k])
+        // Inside: in front, within near/far and the fov cone.
+        assert f.intersects_aabb(box_at(gpu.v3(0.0, 0.0, -5.0), 0.5))
+        assert f.intersects_sphere(Sphere { center: gpu.v3(0.0, 0.0, -5.0), radius: 0.5 })
+        // Behind the camera.
+        assert !f.intersects_aabb(box_at(gpu.v3(0.0, 0.0, 5.0), 0.5))
+        assert !f.intersects_sphere(Sphere { center: gpu.v3(0.0, 0.0, 5.0), radius: 0.5 })
+        // Far outside the side cone and beyond the far plane.
+        assert !f.intersects_aabb(box_at(gpu.v3(100.0, 0.0, -5.0), 1.0))
+        assert !f.intersects_aabb(box_at(gpu.v3(0.0, 0.0, -20.0), 1.0))
+        assert !f.intersects_sphere(Sphere { center: gpu.v3(0.0, 0.0, -20.0), radius: 1.0 })
+        // Between the camera and the near plane (near = 1).
+        assert !f.intersects_aabb(box_at(gpu.v3(0.0, 0.0, -0.5), 0.1))
+        assert !f.intersects_sphere(Sphere { center: gpu.v3(0.0, 0.0, -0.5), radius: 0.1 })
+        // Straddling a frustum edge still intersects (conservative).
+        assert f.intersects_aabb(box_at(gpu.v3(5.5, 0.0, -5.0), 1.0))
+        assert f.intersects_sphere(Sphere { center: gpu.v3(0.0, 0.0, -1.0), radius: 0.5 })
+        // Empty box never intersects.
+        assert !f.intersects_aabb(Aabb.empty())
+    }
+}
+
+test "frustum from_view_proj defaults to the neg-one-to-one planes" {
+    let cam = test_cam()
+    let vp = cam.view_proj(.NegOneToOne)
+    let f1 = Frustum.from_view_proj(vp)
+    let f2 = Frustum.from_view_proj_mode(vp, .NegOneToOne)
+    for i in 0..6u64 {
+        assert f1.planes[i].n.near(f2.planes[i].n, 1.0e-6)
+        assert near(f1.planes[i].d, f2.planes[i].d, 1.0e-6)
+    }
+    // And it culls correctly on its own.
+    assert f1.intersects_aabb(box_at(gpu.v3(0.0, 0.0, -5.0), 0.5))
+    assert !f1.intersects_aabb(box_at(gpu.v3(0.0, 0.0, 5.0), 0.5))
+    // Normalized planes: unit normals.
+    for i in 0..6u64 {
+        assert near(f2.planes[i].n.length(), 1.0, 1.0e-5)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ray
+// ---------------------------------------------------------------------------
+
+test "ray aabb hits misses and inside origin" {
+    let b = Aabb { min: gpu.v3(-1.0, -1.0, -1.0), max: gpu.v3(1.0, 1.0, 1.0) }
+    let r = Ray.new(gpu.v3(0.0, 0.0, 5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_near(r.intersect_aabb(b), 4.0, 1.0e-6)
+    // Misses: parallel offset, and pointing away.
+    let miss = Ray.new(gpu.v3(5.0, 0.0, 5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_none(miss.intersect_aabb(b))
+    let away = Ray.new(gpu.v3(0.0, 0.0, -5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_none(away.intersect_aabb(b))
+    // Origin inside the box reports t == 0.
+    let inside = Ray.new(gpu.v3s(0.0), gpu.v3(1.0, 0.0, 0.0))
+    assert opt_f32_near(inside.intersect_aabb(b), 0.0, 0.0)
+    // Empty box never hits.
+    assert opt_f32_none(r.intersect_aabb(Aabb.empty()))
+    // Diagonal entry: from (-5, -5, 0) along (1, 1, 0) the box face x=-1 is
+    // reached after travelling 4 / cos(45deg).
+    let diag = Ray.new(gpu.v3(-5.0, -5.0, 0.0), gpu.v3(1.0, 1.0, 0.0))
+    assert opt_f32_near(diag.intersect_aabb(b), 5.6568542, 1.0e-4)
+    // Direction normalized by Ray.new; at() walks the ray.
+    assert near(r.dir.length(), 1.0, 1.0e-6)
+    assert v3_near(r.at(2.0), gpu.v3(0.0, 0.0, 3.0), 0.0)
+}
+
+test "ray sphere hits tangent miss and inside origin" {
+    let s = Sphere { center: gpu.v3s(0.0), radius: 1.0 }
+    let r = Ray.new(gpu.v3(0.0, 0.0, 5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_near(r.intersect_sphere(s), 4.0, 1.0e-6)
+    let tangent = Ray.new(gpu.v3(1.0, 0.0, 5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_near(tangent.intersect_sphere(s), 5.0, 1.0e-5)
+    let miss = Ray.new(gpu.v3(2.0, 0.0, 5.0), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_none(miss.intersect_sphere(s))
+    let away = Ray.new(gpu.v3(0.0, 0.0, 5.0), gpu.v3(0.0, 0.0, 1.0))
+    assert opt_f32_none(away.intersect_sphere(s))
+    // Origin inside reports t == 0 (same convention as the Aabb test).
+    let inside = Ray.new(gpu.v3(0.0, 0.0, 0.5), gpu.v3(0.0, 0.0, -1.0))
+    assert opt_f32_near(inside.intersect_sphere(s), 0.0, 0.0)
+    // Non-unit literal direction still solves correctly.
+    let raw = Ray { origin: gpu.v3(0.0, 0.0, 5.0), dir: gpu.v3(0.0, 0.0, -2.0) }
+    assert opt_f32_near(raw.intersect_sphere(s), 2.0, 1.0e-6)
+}
+
+test "ray plane hits parallel miss and closest point" {
+    // Plane y = -1 (inside is y >= -1).
+    let pl = Plane { n: gpu.v3(0.0, 1.0, 0.0), d: 1.0 }
+    let r = Ray.new(gpu.v3(0.0, 5.0, 0.0), gpu.v3(0.0, -1.0, 0.0))
+    assert opt_f32_near(r.intersect_plane(pl), 6.0, 1.0e-6)
+    // Two-sided: hitting the plane from below works too.
+    let below = Ray.new(gpu.v3(0.0, -5.0, 0.0), gpu.v3(0.0, 1.0, 0.0))
+    assert opt_f32_near(below.intersect_plane(pl), 4.0, 1.0e-6)
+    // Parallel and pointing away miss.
+    let par = Ray.new(gpu.v3(0.0, 5.0, 0.0), gpu.v3(1.0, 0.0, 0.0))
+    assert opt_f32_none(par.intersect_plane(pl))
+    let away = Ray.new(gpu.v3(0.0, 5.0, 0.0), gpu.v3(0.0, 1.0, 0.0))
+    assert opt_f32_none(away.intersect_plane(pl))
+    // Closest point projects and clamps to the ray start.
+    let fwd = Ray.new(gpu.v3s(0.0), gpu.v3(0.0, 0.0, -1.0))
+    assert v3_near(fwd.closest_point(gpu.v3(3.0, 4.0, -2.0)), gpu.v3(0.0, 0.0, -2.0), 1.0e-6)
+    assert v3_near(fwd.closest_point(gpu.v3(3.0, 4.0, 5.0)), gpu.v3s(0.0), 1.0e-6)
+    assert v3_near(fwd.closest_point(gpu.v3s(0.0)), gpu.v3s(0.0), 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+
+test "camera forward view and projection matrices" {
+    let cam = test_cam()
+    assert v3_near(cam.forward(), gpu.v3(0.0, 0.0, -1.0), 1.0e-6)
+    let yawed = Camera3D { yaw: PI * 0.5, ..test_cam() }
+    assert v3_near(yawed.forward(), gpu.v3(-1.0, 0.0, 0.0), 1.0e-6)
+    let pitched = Camera3D { pitch: PI * 0.5, ..test_cam() }
+    assert v3_near(pitched.forward(), gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+    let back = Camera3D { yaw: PI, ..test_cam() }
+    assert v3_near(back.forward(), gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+    // View matrix: camera position at the origin, forward points at -Z.
+    let moved = Camera3D { pos: gpu.v3(1.0, 2.0, 3.0), ..test_cam() }
+    let view = moved.view_matrix()
+    assert v3_near(view.mul_point(gpu.v3(1.0, 2.0, 3.0)), gpu.v3s(0.0), 1.0e-6)
+    assert v3_near(view.mul_point(gpu.v3(1.0, 2.0, 1.0)), gpu.v3(0.0, 0.0, -2.0), 1.0e-6)
+    // view_proj applies the view first, then the projection.
+    let vp = moved.view_proj(.NegOneToOne)
+    let manual = moved.proj_matrix(.NegOneToOne).mul(moved.view_matrix())
+    assert mat_near(vp, manual, 0.0)
+    let ndc = vp.mul_point(gpu.v3(1.0, 2.0, 1.0)) // 2 units ahead of the camera
+    assert near(ndc.x, 0.0, 1.0e-6) && near(ndc.y, 0.0, 1.0e-6)
+    assert ndc.z > -1.0 && ndc.z < 1.0
+    // Projection depth pinning through the camera API.
+    let near_pt = moved.view_proj(.ZeroToOne).mul_point(gpu.v3(1.0, 2.0, 2.0))
+    let far_pt = moved.view_proj(.ZeroToOne).mul_point(gpu.v3(1.0, 2.0, -7.0))
+    assert near(near_pt.z, 0.0, 1.0e-5)
+    assert near(far_pt.z, 1.0, 1.0e-5)
+    let rz_pt = moved.view_proj(.ReverseZ).mul_point(gpu.v3(1.0, 2.0, 2.0))
+    assert near(rz_pt.z, 1.0, 1.0e-5)
+}
+
+test "camera screen rays go through the expected pixels" {
+    let cam = Camera3D { pos: gpu.v3(1.0, 2.0, 3.0), ..test_cam() }
+    let vp = gpu.v2s(0.0)
+    let _ = vp
+    let viewport = gpu.v2(800.0, 600.0)
+    // Center pixel: exactly the forward axis.
+    let center = cam.screen_ray(gpu.v2(400.0, 300.0), viewport)
+    assert v3_near(center.origin, cam.pos, 0.0)
+    assert v3_near(center.dir, cam.forward(), 1.0e-6)
+    // NDC center agrees.
+    let ndc0 = cam.ray_from_ndc(gpu.v2s(0.0))
+    assert v3_near(ndc0.dir, cam.forward(), 1.0e-6)
+    // Top-left pixel (y down in pixels): left and up of forward.
+    let tl = cam.screen_ray(gpu.v2(0.0, 0.0), viewport)
+    assert tl.dir.x < 0.0 && tl.dir.y > 0.0 && tl.dir.z < 0.0
+    let br = cam.screen_ray(gpu.v2(800.0, 600.0), viewport)
+    assert br.dir.x > 0.0 && br.dir.y < 0.0 && br.dir.z < 0.0
+    // NDC extremes point right / up; rays stay unit length.
+    assert cam.ray_from_ndc(gpu.v2(1.0, 0.0)).dir.x > 0.0
+    assert cam.ray_from_ndc(gpu.v2(0.0, 1.0)).dir.y > 0.0
+    assert near(tl.dir.length(), 1.0, 1.0e-6)
+    // Yawed camera: center ray follows the yawed forward.
+    let yawed = Camera3D { yaw: PI * 0.5, ..cam }
+    let yc = yawed.screen_ray(gpu.v2(400.0, 300.0), viewport)
+    assert v3_near(yc.dir, gpu.v3(-1.0, 0.0, 0.0), 1.0e-6)
+}
+
+test "orbit camera pos drag and wheel" {
+    let o = OrbitCam {
+        target: gpu.v3s(0.0)
+        yaw: 0.0
+        pitch: 0.0
+        dist: 5.0
+        fov_y_rad: PI * 0.5
+        aspect: 1.0
+        near: 0.1
+        far: 100.0
+    }
+    assert v3_near(o.pos(), gpu.v3(0.0, 0.0, 5.0), 1.0e-6)
+    assert near(o.pos().length(), 5.0, 1.0e-6)
+    let cam = o.camera()
+    assert v3_near(cam.pos, o.pos(), 0.0)
+    // The orbit camera looks at the target.
+    assert v3_near(cam.forward(), gpu.v3(0.0, 0.0, -1.0), 1.0e-6)
+    assert v3_near(o.target.sub(o.pos()).normalize(), cam.forward(), 1.0e-6)
+    // Drag: 0.005 rad per pixel, both axes grab-style, pitch clamped.
+    let d = OrbitCam { ..o }
+    d.apply_drag(100.0, 0.0)
+    assert near(d.yaw, -0.5, 1.0e-6)
+    d.apply_drag(0.0, 100.0)
+    assert near(d.pitch, -0.5, 1.0e-6)
+    d.apply_drag(0.0, -100000.0)
+    assert near(d.pitch, 1.45, 1.0e-6)
+    d.apply_drag(0.0, 100000.0)
+    assert near(d.pitch, -1.45, 1.0e-6)
+    // The camera position tracks the dragged orientation.
+    let d2 = OrbitCam { ..o }
+    d2.apply_drag(100.0, 0.0)
+    // yaw = -0.5: pos = -forward(-0.5) * 5 = (5 sin(-0.5), 0, 5 cos(0.5)).
+    assert v3_near(d2.pos(), gpu.v3(-2.3971276, 0.0, 4.3879133), 1.0e-4)
+    assert near(d2.pos().sub(d2.target).length(), 5.0, 1.0e-6)
+    // Wheel: positive delta zooms in; distance clamped to [0.1, 1000].
+    let w = OrbitCam { ..o }
+    w.apply_wheel(1.0)
+    assert near(w.dist, 5.0 / 1.1, 1.0e-5)
+    w.apply_wheel(-1.0)
+    assert near(w.dist, 5.0, 1.0e-5)
+    w.apply_wheel(1000.0)
+    assert near(w.dist, 0.1, 1.0e-6)
+    w.apply_wheel(-1000.0)
+    assert near(w.dist, 1000.0, 1.0e-6)
+}
+
+// ---------------------------------------------------------------------------
+// Scene graph
+// ---------------------------------------------------------------------------
+
+test "scene parent child world transforms" {
+    let s = Scene.new()
+    let unit_box = box_at(gpu.v3s(0.0), 1.0)
+    let root = s.add("root", Transform3D.from_pos(gpu.v3(10.0, 0.0, 0.0)), unit_box, PARENT_ROOT)
+    let child = s.add("child", Transform3D.from_pos(gpu.v3(0.0, 2.0, 0.0)), unit_box, root)
+    let grand = s.add("grand", Transform3D.from_pos(gpu.v3(0.0, 0.0, -3.0)), unit_box, child)
+    assert root == 0u32 && child == 1u32 && grand == 2u32
+    assert v3_near(s.world_transform(root).mul_point(gpu.v3s(0.0)), gpu.v3(10.0, 0.0, 0.0), 1.0e-6)
+    assert v3_near(s.world_transform(child).mul_point(gpu.v3s(0.0)), gpu.v3(10.0, 2.0, 0.0), 1.0e-6)
+    assert v3_near(s.world_transform(grand).mul_point(gpu.v3s(0.0)), gpu.v3(10.0, 2.0, -3.0), 1.0e-6)
+    // World Aabb follows the chain.
+    let wb = s.world_aabb(child)
+    assert v3_near(wb.center(), gpu.v3(10.0, 2.0, 0.0), 1.0e-6)
+    // Rotated parent swings the child offset.
+    let s2 = Scene.new()
+    let rot_root = Transform3D {
+        pos: gpu.v3s(0.0)
+        rot: Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+        scale: gpu.v3s(1.0)
+    }
+    let r2 = s2.add("r", rot_root, unit_box, PARENT_ROOT)
+    let c2 = s2.add("c", Transform3D.from_pos(gpu.v3(1.0, 0.0, 0.0)), unit_box, r2)
+    assert v3_near(s2.world_transform(c2).mul_point(gpu.v3s(0.0)), gpu.v3(0.0, 0.0, -1.0), 1.0e-6)
+    // Out-of-range indices are safe.
+    assert mat_near(s.world_transform(999u32), Mat4.identity(), 0.0)
+    assert s.world_aabb(999u32).is_empty()
+}
+
+test "scene visible culling lists only frustum hits" {
+    let cam = test_cam()
+    let s = Scene.new()
+    let in_front = s.add("front", Transform3D.from_pos(gpu.v3(0.0, 0.0, -5.0)), box_at(gpu.v3s(0.0), 1.0), PARENT_ROOT)
+    let behind = s.add("behind", Transform3D.from_pos(gpu.v3(0.0, 0.0, 5.0)), box_at(gpu.v3s(0.0), 1.0), PARENT_ROOT)
+    let no_bounds = s.add("nb", Transform3D.from_pos(gpu.v3(0.0, 0.0, -5.0)), Aabb.empty(), PARENT_ROOT)
+    let side = s.add("side", Transform3D.from_pos(gpu.v3(100.0, 0.0, -5.0)), box_at(gpu.v3s(0.0), 1.0), PARENT_ROOT)
+    let f = cam.frustum(.ZeroToOne)
+    let vis = s.visible(f)
+    assert vis.len() == 1u64
+    assert vis[0] == in_front
+    let _ = behind
+    let _ = no_bounds
+    let _ = side
+    // Empty scene: empty list.
+    assert Scene.new().visible(f).len() == 0u64
+}
+
+test "scene raycast picks the nearest world box" {
+    let s = Scene.new()
+    let unit_box = box_at(gpu.v3s(0.0), 1.0)
+    // Far node added first: nearest-hit selection must not follow add order.
+    let far = s.add("far", Transform3D.from_pos(gpu.v3(0.0, 0.0, -10.0)), unit_box, PARENT_ROOT)
+    let near_node = s.add("near", Transform3D.from_pos(gpu.v3(0.0, 0.0, -5.0)), unit_box, PARENT_ROOT)
+    let ray = Ray.new(gpu.v3s(0.0), gpu.v3(0.0, 0.0, -1.0))
+    match s.raycast(ray) {
+        .Some(hit) => {
+            let idx = hit.0
+            let t = hit.1
+            assert idx == near_node
+            assert near(t, 4.0, 1.0e-6)
+        }
+        .None => assert false,
+    }
+    let _ = far
+    // Missing everything.
+    let up = Ray.new(gpu.v3s(0.0), gpu.v3(0.0, 1.0, 0.0))
+    match s.raycast(up) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    // Raycast respects world transforms: the rotated parent swings the
+    // child's local +Z offset onto world +X, so the -Z ray misses.
+    let s2 = Scene.new()
+    let rot_root = Transform3D {
+        pos: gpu.v3s(0.0)
+        rot: Quat.from_axis_angle(gpu.v3(0.0, 1.0, 0.0), PI * 0.5)
+        scale: gpu.v3s(1.0)
+    }
+    let r2 = s2.add("r", rot_root, Aabb.empty(), PARENT_ROOT)
+    let c2 = s2.add("c", Transform3D.from_pos(gpu.v3(0.0, 0.0, 5.0)), unit_box, r2)
+    assert v3_near(s2.world_transform(c2).mul_point(gpu.v3s(0.0)), gpu.v3(5.0, 0.0, 0.0), 1.0e-5)
+    match s2.raycast(ray) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    // But a ray along +X hits the swung child box at t = 4.
+    let side_ray = Ray.new(gpu.v3s(0.0), gpu.v3(1.0, 0.0, 0.0))
+    match s2.raycast(side_ray) {
+        .Some(hit) => {
+            assert hit.0 == c2
+            assert near(hit.1, 4.0, 1.0e-5)
+        }
+        .None => assert false,
+    }
+}

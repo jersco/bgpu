@@ -1,0 +1,85 @@
+/// Parametric rays and their primitive intersections.
+namespace scene3d
+
+/// Ray `origin + t * dir`. `Ray.new` normalizes `dir` (a zero direction
+/// stays zero); a literal-constructed ray keeps whatever direction it was
+/// given, and the intersection routines handle non-unit directions.
+@derive(Copy)
+pub struct Ray {
+    pub origin: gpu.Vec3
+    pub dir: gpu.Vec3
+}
+
+/// Ray with a normalized direction (zero stays zero).
+pub fn Ray.new(origin: gpu.Vec3, dir: gpu.Vec3) -> Ray {
+    Ray { origin, dir: dir.normalize() }
+}
+
+/// Point at parameter `t`.
+pub fn Ray.at(r: Ray, t: f32) -> gpu.Vec3 {
+    r.origin.add(r.dir.scale(t))
+}
+
+/// Slab test: smallest `t >= 0` entering the box, or `0.0` when the origin
+/// is already inside. `.None` on a miss or for the empty box.
+pub fn Ray.intersect_aabb(r: Ray, b: Aabb) -> Option<f32> {
+    if b.is_empty() { return .None }
+    let o = [r.origin.x, r.origin.y, r.origin.z]
+    let d = [r.dir.x, r.dir.y, r.dir.z]
+    let mn = [b.min.x, b.min.y, b.min.z]
+    let mx = [b.max.x, b.max.y, b.max.z]
+    let t_lo = 0.0
+    let t_hi = std.f32.from_bits(0x7F80_0000u32)
+    for i in 0..3u64 {
+        if d[i] == 0.0 {
+            if o[i] < mn[i] || o[i] > mx[i] { return .None }
+        } else {
+            let inv = 1.0 / d[i]
+            let t0 = (mn[i] - o[i]) * inv
+            let t1 = (mx[i] - o[i]) * inv
+            let lo = if t0 < t1 { t0 } else { t1 }
+            let hi = if t0 < t1 { t1 } else { t0 }
+            if lo > t_lo { t_lo = lo }
+            if hi < t_hi { t_hi = hi }
+            if t_hi < t_lo { return .None }
+        }
+    }
+    .Some(t_lo)
+}
+
+/// Smallest `t >= 0` reaching the sphere surface, or `0.0` when the origin
+/// is inside (mirroring the Aabb convention). `.None` on a miss.
+pub fn Ray.intersect_sphere(r: Ray, s: Sphere) -> Option<f32> {
+    let rad2 = s.radius * s.radius
+    let oc = r.origin.sub(s.center)
+    let oc2 = oc.dot(oc)
+    if oc2 <= rad2 { return .Some(0.0) }
+    let a = r.dir.dot(r.dir)
+    if a == 0.0 { return .None }
+    let b = 2.0 * oc.dot(r.dir)
+    let c = oc2 - rad2
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return .None }
+    let sq = std.f32.sqrt(disc)
+    let t0 = (-b - sq) / (2.0 * a)
+    if t0 >= 0.0 { return .Some(t0) }
+    let t1 = (-b + sq) / (2.0 * a)
+    if t1 >= 0.0 { return .Some(t1) }
+    .None
+}
+
+/// Smallest `t >= 0` reaching the (two-sided, infinite) plane, `.None` when
+/// the ray is parallel to the plane or the plane is behind the origin.
+pub fn Ray.intersect_plane(r: Ray, pl: Plane) -> Option<f32> {
+    let denom = r.dir.dot(pl.n)
+    if std.f32.abs(denom) < 1.0e-12 { return .None }
+    let t = -(r.origin.dot(pl.n) + pl.d) / denom
+    if t < 0.0 { .None } else { .Some(t) }
+}
+
+/// Closest point on the (forward) ray to `p`: the projection parameter is
+/// clamped to `t >= 0`, so points behind the origin map to the origin.
+pub fn Ray.closest_point(r: Ray, p: gpu.Vec3) -> gpu.Vec3 {
+    let t = r.dir.dot(p.sub(r.origin))
+    r.at(if t < 0.0 { 0.0 } else { t })
+}

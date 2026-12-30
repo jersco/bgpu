@@ -1,0 +1,1128 @@
+/// Recursive-descent parser producing the arena AST. Supports forward references (resolution is
+/// deferred to lowering), doc pragmas on functions, attributes, and pure-Blood statement forms.
+namespace shader_front
+
+pub struct ParseResult {
+    pub ast: Ast
+    pub diags: Vec<shader_ir.Diagnostic>
+}
+
+enum StmtOrTail {
+    Stmt(StmtId)
+    Tail(ExprId)
+}
+
+fn join_spans(a: shader_ir.Span, b: shader_ir.Span) -> shader_ir.Span {
+    shader_ir.Span { file: a.file, start: a.start, end: b.end }
+}
+
+fn doc_is_delim(b: u8) -> bool {
+    // Doc-pragma tokens are split on whitespace and parentheses only, so
+    // `@gpu.workgroup_size(8, 8, 1)` yields `@gpu.workgroup_size` and the prose word
+    // `@fragmentation` never equals the `@fragment` token.
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 40u8 || b == 41u8
+}
+
+fn doc_parse_pragmas(text: str, mut pg: Pragmas) {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        while i < n && doc_is_delim(text.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !doc_is_delim(text.byte(i)) {
+            i += 1u64
+        }
+        let end = i
+        // Strip a leading `///` doc marker glued to the first token (`///@vertex`).
+        let s = start
+        while s < end && text.byte(s) == 47u8 {
+            s += 1u64
+        }
+        let tok = if s < end { text[s..end].clone() } else { "".clone() }
+        if tok == "@vertex" {
+            pg.vertex = true
+        } else if tok == "@fragment" {
+            pg.fragment = true
+        } else if tok == "@compute" {
+            pg.compute = true
+        } else if tok == "@gpu.workgroup_size" {
+            // `i` sits on the `(` (or other delimiter) right after the token; scan the
+            // parenthesised integer list that follows.
+            let j = i
+            while j < n && text.byte(j) != 40u8 && text.byte(j) != 10u8 {
+                j += 1u64
+            }
+            if j < n && text.byte(j) == 40u8 {
+                j += 1u64
+                let vals = [1u32, 1u32, 1u32]
+                let count = 0u64
+                while j < n && count < 3u64 {
+                    let c = text.byte(j)
+                    if c >= 48u8 && c <= 57u8 {
+                        let v = 0u32
+                        while j < n && text.byte(j) >= 48u8 && text.byte(j) <= 57u8 {
+                            v = v * 10u32 + (text.byte(j) - 48u8).to_u32()
+                            j += 1u64
+                        }
+                        vals[count] = v
+                        count += 1u64
+                    } else if c == 41u8 {
+                        break
+                    } else {
+                        j += 1u64
+                    }
+                }
+                pg.workgroup_size = .Some(vals)
+            }
+        }
+    }
+}
+
+fn bin_prec(kind: TokenKind) -> u32 {
+    match kind {
+        .PipePipe => 1u32
+        .AmpAmp => 2u32
+        .EqEq => 3u32
+        .BangEq => 3u32
+        .Lt => 4u32
+        .LtEq => 4u32
+        .Gt => 4u32
+        .GtEq => 4u32
+        .Pipe => 5u32
+        .Caret => 6u32
+        .Amp => 7u32
+        .LtLt => 8u32
+        .GtGt => 8u32
+        .Plus => 9u32
+        .Minus => 9u32
+        .Star => 10u32
+        .Slash => 10u32
+        .Percent => 10u32
+        _ => 0u32
+    }
+}
+
+fn map_bin_op(kind: TokenKind) -> BinOp {
+    match kind {
+        .Plus => .Add
+        .Minus => .Sub
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Rem
+        .Amp => .And
+        .Pipe => .Or
+        .Caret => .Xor
+        .LtLt => .Shl
+        .GtGt => .Shr
+        .EqEq => .Eq
+        .BangEq => .Ne
+        .Lt => .Lt
+        .LtEq => .Le
+        .Gt => .Gt
+        .GtEq => .Ge
+        .AmpAmp => .LogicalAnd
+        .PipePipe => .LogicalOr
+        _ => .Add
+    }
+}
+
+fn assign_op_of(kind: TokenKind) -> Option<AssignOp> {
+    match kind {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.Add)
+        .MinusEq => .Some(.Sub)
+        .StarEq => .Some(.Mul)
+        .SlashEq => .Some(.Div)
+        .PercentEq => .Some(.Rem)
+        .AmpEq => .Some(.And)
+        .PipeEq => .Some(.Or)
+        .CaretEq => .Some(.Xor)
+        .ShlEq => .Some(.Shl)
+        .ShrEq => .Some(.Shr)
+        _ => .None
+    }
+}
+
+struct Parser {
+    sm: SourceMap
+    tokens: Vec<Token>
+    pos: u64
+    ast: Ast
+    diags: Vec<shader_ir.Diagnostic>
+    allow_struct: bool
+    pending: Pragmas
+}
+
+fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        return p.tokens[p.pos]
+    }
+    p.tokens[p.tokens.len() - 1u64]
+}
+
+fn Parser.peek_at(p: Parser, off: u64) -> Token {
+    let i = p.pos + off
+    if i < p.tokens.len() {
+        return p.tokens[i]
+    }
+    p.tokens[p.tokens.len() - 1u64]
+}
+
+fn Parser.prev_tok(p: Parser) -> Token {
+    if p.pos > 0u64 {
+        return p.tokens[p.pos - 1u64]
+    }
+    p.tokens[0u64]
+}
+
+fn Parser.at(p: Parser, kind: TokenKind) -> bool {
+    p.peek().kind == kind
+}
+
+fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p.at(kind) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+fn Parser.span_tok(p: Parser, tok: Token) -> shader_ir.Span {
+    shader_ir.Span { file: tok.file, start: tok.start, end: tok.end }
+}
+
+fn Parser.prev_span(p: Parser) -> shader_ir.Span {
+    p.span_tok(p.prev_tok())
+}
+
+fn Parser.span_of_expr(p: Parser, eid: ExprId) -> shader_ir.Span {
+    p.ast.exprs[eid.index.to_u64()].span
+}
+
+fn Parser.text(p: Parser, tok: Token) -> str {
+    p.sm.text_slice(tok.file, tok.start, tok.end)
+}
+
+fn Parser.add_expr(mut p: Parser, kind: ExprKind, span: shader_ir.Span) -> ExprId {
+    let idx = p.ast.exprs.len().to_u32()
+    p.ast.exprs.push(ExprNode { kind: kind.clone(), span })
+    ExprId { index: idx }
+}
+
+fn Parser.add_stmt(mut p: Parser, kind: StmtKind, span: shader_ir.Span) -> StmtId {
+    let idx = p.ast.stmts.len().to_u32()
+    p.ast.stmts.push(StmtNode { kind: kind.clone(), span })
+    StmtId { index: idx }
+}
+
+fn Parser.add_block(mut p: Parser, b: BlockNode) -> BlockId {
+    let idx = p.ast.blocks.len().to_u32()
+    p.ast.blocks.push(b.clone())
+    BlockId { index: idx }
+}
+
+fn Parser.add_ty(mut p: Parser, t: TyRef) -> TyId {
+    let idx = p.ast.tys.len().to_u32()
+    p.ast.tys.push(t.clone())
+    TyId { index: idx }
+}
+
+fn Parser.err(mut p: Parser, span: shader_ir.Span, msg: str) {
+    p.diags.push(shader_ir.diag_err(msg.clone(), span))
+}
+
+fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() {
+        p.pos += 1u64
+    }
+    t
+}
+
+fn Parser.expect(mut p: Parser, kind: TokenKind) -> bool {
+    if p.at(kind) {
+        p.advance()
+        return true
+    }
+    let t = p.peek()
+    let want = token_kind_name(kind)
+    let got = token_kind_name(t.kind)
+    p.err(p.span_tok(t), "expected `$want`, found `$got`")
+    false
+}
+
+fn Parser.parse_dotted_name(mut p: Parser) -> str {
+    let name = ""
+    if p.at(.Ident) {
+        name = p.text(p.advance())
+    } else {
+        return name
+    }
+    while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+        p.advance()
+        let seg = p.text(p.advance())
+        name.push(".")
+        name.push(seg)
+    }
+    name
+}
+
+// ── Attributes ───────────────────────────────────────────────────────────────
+
+fn Parser.parse_attrs(mut p: Parser) -> Vec<Attr> {
+    let attrs = Vec.new<Attr>()
+    while p.at(.At) {
+        let at_tok = p.advance()
+        if !p.at(.Ident) {
+            p.err(p.span_tok(p.peek()), "expected an attribute name after `@`")
+            break
+        }
+        let name = p.text(p.advance())
+        while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+            p.advance()
+            let seg = p.text(p.advance())
+            name.push(".")
+            name.push(seg)
+        }
+        let args = Vec.new<AttrArg>()
+        if p.at(.LParen) {
+            p.advance()
+            while !p.at(.RParen) && !p.at(.Eof) {
+                let atok = p.peek()
+                if p.at(.IntLit) {
+                    let it = p.advance()
+                    args.push(AttrArg { kind: .Int, ival: it.ival, text: "", span: p.span_tok(it) })
+                } else if p.at(.Minus) && p.peek_at(1u64).kind == .IntLit {
+                    p.advance()
+                    let it = p.advance()
+                    args.push(AttrArg { kind: .Int, ival: 0u64 - it.ival, text: "-", span: p.span_tok(atok) })
+                } else if p.at(.Ident) || p.at(.KwTrue) || p.at(.KwFalse) {
+                    let it = p.advance()
+                    let t = p.text(it)
+                    args.push(AttrArg { kind: .Ident, ival: 0u64, text: t, span: p.span_tok(it) })
+                } else if p.at(.StrLit) {
+                    let it = p.advance()
+                    let raw = p.text(it)
+                    let inner = ""
+                    if raw.len() >= 2u64 {
+                        inner = raw[1u64..(raw.len() - 1u64)].clone()
+                    }
+                    args.push(AttrArg { kind: .Str, ival: 0u64, text: inner, span: p.span_tok(it) })
+                } else {
+                    p.err(p.span_tok(atok), "expected an attribute argument")
+                    p.advance()
+                    continue
+                }
+                if p.eat(.Comma) {
+                    continue
+                }
+                break
+            }
+            p.expect(.RParen)
+        }
+        let span = join_spans(p.span_tok(at_tok), p.prev_span())
+        attrs.push(Attr { name, args, span })
+    }
+    attrs
+}
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+fn Parser.parse_type(mut p: Parser) -> TyId {
+    let start_tok = p.peek()
+    if p.at(.LBracket) {
+        p.advance()
+        let elem = p.parse_type()
+        let len_expr: Option<ExprId> = .None
+        if p.eat(.Semi) {
+            let saved = p.allow_struct
+            p.allow_struct = true
+            let e = p.parse_expr()
+            p.allow_struct = saved
+            len_expr = .Some(e)
+        }
+        p.expect(.RBracket)
+        let span = join_spans(p.span_tok(start_tok), p.prev_span())
+        return p.add_ty(TyRef { kind: .Array { elem, len_expr }, span })
+    }
+    if !p.at(.Ident) {
+        let t = p.peek()
+        let got = token_kind_name(t.kind)
+        p.err(p.span_tok(t), "expected a type, found `$got`")
+        return p.add_ty(TyRef { kind: .Path { qual: "", name: "<error>" }, span: p.span_tok(t) })
+    }
+    let qual = ""
+    let name = p.text(p.advance())
+    while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+        p.advance()
+        let seg = p.text(p.advance())
+        if qual == "" {
+            qual = name
+        } else {
+            qual.push(".")
+            qual.push(name)
+        }
+        name = seg
+    }
+    if name == "simd" && p.at(.Lt) {
+        p.advance()
+        let lane = p.parse_type()
+        p.expect(.Comma)
+        let width = 0u32
+        if p.at(.IntLit) {
+            let w = p.advance()
+            width = w.ival.to_u32()
+        } else {
+            p.err(p.span_tok(p.peek()), "expected the `simd` lane count")
+        }
+        p.expect(.Gt)
+        let span = join_spans(p.span_tok(start_tok), p.prev_span())
+        return p.add_ty(TyRef { kind: .Simd { lane, width }, span })
+    }
+    if p.at(.Lt) {
+        // Generic arguments on other type names (Vec<u64>, Map<K, V>, ...). Skipped here; the
+        // lowering pass rejects those types with a focused diagnostic.
+        p.advance()
+        let depth = 1u64
+        while depth > 0u64 && !p.at(.Eof) {
+            let k = p.peek().kind
+            if k == .Lt {
+                depth += 1u64
+                p.advance()
+            } else if k == .Gt {
+                depth -= 1u64
+                p.advance()
+            } else if k == .LtLt || k == .ShlEq {
+                depth += 2u64
+                p.advance()
+            } else if k == .GtGt || k == .ShrEq {
+                if depth >= 2u64 {
+                    depth -= 2u64
+                } else {
+                    depth = 0u64
+                }
+                p.advance()
+            } else {
+                p.advance()
+            }
+        }
+    }
+    let span = join_spans(p.span_tok(start_tok), p.prev_span())
+    p.add_ty(TyRef { kind: .Path { qual, name }, span })
+}
+
+// ── Top-level items ──────────────────────────────────────────────────────────
+
+fn Parser.parse_item(mut p: Parser) {
+    let start_tok = p.peek()
+    while p.at(.Doc) {
+        let dt = p.advance()
+        let txt = p.text(dt)
+        doc_parse_pragmas(txt, mut p.pending)
+    }
+    let attrs = p.parse_attrs()
+    if p.at(.KwPub) || p.at(.KwPriv) {
+        p.advance()
+    }
+    if p.at(.KwNamespace) {
+        p.advance()
+        let path = p.parse_dotted_name()
+        let span = join_spans(p.span_tok(start_tok), p.prev_span())
+        p.ast.items.push(Item { kind: .Namespace { path }, span })
+        p.pending = Pragmas {}
+        return
+    }
+    if p.at(.KwStruct) {
+        p.parse_struct(move attrs, start_tok)
+        p.pending = Pragmas {}
+        return
+    }
+    if p.at(.KwConst) {
+        p.parse_const(move attrs, start_tok)
+        p.pending = Pragmas {}
+        return
+    }
+    if p.at(.KwFn) {
+        p.parse_fn(move attrs, start_tok)
+        p.pending = Pragmas {}
+        return
+    }
+    let t = p.peek()
+    let got = token_kind_name(t.kind)
+    p.err(p.span_tok(t), "expected an item (`namespace`, `struct`, `const` or `fn`), found `$got`")
+    p.advance()
+    p.pending = Pragmas {}
+}
+
+fn Parser.parse_struct(mut p: Parser, move attrs: Vec<Attr>, start_tok: Token) {
+    p.advance() // struct
+    let name = ""
+    let name_span = p.span_tok(p.peek())
+    if p.at(.Ident) {
+        let nt = p.advance()
+        name = p.text(nt)
+        name_span = p.span_tok(nt)
+    } else {
+        p.err(p.span_tok(p.peek()), "expected a struct name")
+    }
+    p.expect(.LBrace)
+    let fields = Vec.new<FieldItem>()
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        if p.at(.Doc) {
+            p.advance()
+            continue
+        }
+        if p.at(.Semi) || p.at(.Comma) {
+            p.advance()
+            continue
+        }
+        let before = p.pos
+        let fattrs = p.parse_attrs()
+        if p.at(.KwPub) || p.at(.KwPriv) {
+            p.advance()
+        }
+        if !p.at(.Ident) {
+            let t = p.peek()
+            let got = token_kind_name(t.kind)
+            p.err(p.span_tok(t), "expected a field name in struct `$name`, found `$got`")
+            if p.pos == before {
+                p.advance()
+            }
+            continue
+        }
+        let fname_tok = p.advance()
+        let fname = p.text(fname_tok)
+        p.expect(.Colon)
+        let fty = p.parse_type()
+        if p.eat(.Eq) {
+            // Blood default field value: irrelevant on the GPU, parsed and discarded.
+            p.parse_expr()
+        }
+        let fspan = join_spans(p.span_tok(fname_tok), p.prev_span())
+        fields.push(FieldItem { name: fname, name_span: p.span_tok(fname_tok), span: fspan, attrs: fattrs, ty: fty })
+        p.eat(.Comma)
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    p.expect(.RBrace)
+    let span = join_spans(p.span_tok(start_tok), p.prev_span())
+    p.ast.items.push(Item {
+        kind: .Struct { def: StructItem { name, name_span, span, attrs, fields } }
+        span
+    })
+}
+
+fn Parser.parse_const(mut p: Parser, move attrs: Vec<Attr>, start_tok: Token) {
+    p.advance() // const
+    let name = ""
+    let name_span = p.span_tok(p.peek())
+    if p.at(.Ident) {
+        let nt = p.advance()
+        name = p.text(nt)
+        name_span = p.span_tok(nt)
+    } else {
+        p.err(p.span_tok(p.peek()), "expected a constant name")
+    }
+    p.expect(.Colon)
+    let ty = p.parse_type()
+    p.expect(.Eq)
+    let saved = p.allow_struct
+    p.allow_struct = true
+    let value = p.parse_expr()
+    p.allow_struct = saved
+    let span = join_spans(p.span_tok(start_tok), p.prev_span())
+    p.ast.items.push(Item { kind: .Const { def: ConstItem { name, name_span, span, ty, value } }, span })
+}
+
+fn Parser.parse_fn(mut p: Parser, move attrs: Vec<Attr>, start_tok: Token) {
+    p.advance() // fn
+    let name = ""
+    let name_span = p.span_tok(p.peek())
+    if p.at(.Ident) {
+        let nt = p.advance()
+        name = p.text(nt)
+        name_span = p.span_tok(nt)
+        // Dotted method definitions (`fn Alpha.shade(a: Alpha)`, `fn Beta.shade(b: Beta)`)
+        // keep the full `Type.method` name so two types can define the same method name;
+        // receiver dispatch in lowering picks by first-parameter type.
+        while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+            p.advance()
+            let seg = p.text(p.advance())
+            name.push(".")
+            name.push(seg)
+        }
+    } else {
+        p.err(p.span_tok(p.peek()), "expected a function name")
+    }
+    p.expect(.LParen)
+    let params = Vec.new<ParamItem>()
+    while !p.at(.RParen) && !p.at(.Eof) {
+        let before = p.pos
+        let pattrs = p.parse_attrs()
+        let by_ref = false
+        if p.at(.KwMut) {
+            by_ref = true
+            p.advance()
+        } else if p.at(.KwMove) {
+            p.advance()
+        }
+        if !p.at(.Ident) {
+            let t = p.peek()
+            let got = token_kind_name(t.kind)
+            p.err(p.span_tok(t), "expected a parameter name, found `$got`")
+            if p.pos == before {
+                p.advance()
+            }
+            continue
+        }
+        let pname_tok = p.advance()
+        p.expect(.Colon)
+        let pty = p.parse_type()
+        let pspan = join_spans(p.span_tok(pname_tok), p.prev_span())
+        params.push(ParamItem { name: p.text(pname_tok), span: pspan, attrs: pattrs, ty: pty, by_ref })
+        if p.eat(.Comma) {
+            continue
+        }
+        if p.at(.RParen) {
+            break
+        }
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    p.expect(.RParen)
+    let result: Option<TyId> = .None
+    if p.eat(.Arrow) {
+        result = .Some(p.parse_type())
+    }
+    let body = p.parse_block()
+    let span = join_spans(p.span_tok(start_tok), p.prev_span())
+    let prag = p.pending.clone()
+    p.ast.items.push(Item {
+        kind: .Fn { def: FuncItem { name, name_span, span, attrs, pragmas: prag, params, result, body } }
+        span
+    })
+}
+
+// ── Blocks & statements ──────────────────────────────────────────────────────
+
+fn Parser.parse_block(mut p: Parser) -> BlockId {
+    let open = p.peek()
+    if !p.at(.LBrace) {
+        let got = token_kind_name(open.kind)
+        p.err(p.span_tok(open), "expected `{` to start a block, found `$got`")
+        return p.add_block(BlockNode { stmts: [], tail: .None, span: p.span_tok(open) })
+    }
+    p.advance()
+    let saved = p.allow_struct
+    p.allow_struct = true
+    let stmts = Vec.new<StmtId>()
+    let tail: Option<ExprId> = .None
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let before = p.pos
+        if p.at(.Doc) {
+            p.advance()
+            continue
+        }
+        if p.at(.Semi) {
+            p.advance()
+            continue
+        }
+        let res = p.parse_stmt()
+        match res {
+            .Tail(e) => {
+                tail = .Some(e)
+                break
+            }
+            .Stmt(sid) => {
+                stmts.push(sid)
+            }
+        }
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    let close = p.peek()
+    p.expect(.RBrace)
+    p.allow_struct = saved
+    let span = join_spans(p.span_tok(open), p.span_tok(close))
+    p.add_block(BlockNode { stmts, tail, span })
+}
+
+fn Parser.parse_stmt(mut p: Parser) -> StmtOrTail {
+    if p.at(.KwLet) {
+        let lt = p.advance()
+        let name = ""
+        let name_span = p.span_tok(p.peek())
+        if p.at(.Ident) {
+            let nt = p.advance()
+            name = p.text(nt)
+            name_span = p.span_tok(nt)
+        } else {
+            p.err(p.span_tok(p.peek()), "expected a variable name after `let`")
+        }
+        let ty: Option<TyId> = .None
+        if p.eat(.Colon) {
+            ty = .Some(p.parse_type())
+        }
+        p.expect(.Eq)
+        let saved = p.allow_struct
+        p.allow_struct = true
+        let init = p.parse_expr()
+        p.allow_struct = saved
+        p.eat(.Semi)
+        let span = join_spans(p.span_tok(lt), p.prev_span())
+        let sid = p.add_stmt(StmtKind.Let { name, name_span, ty, init }, span)
+        return .Stmt(sid)
+    }
+    if p.at(.KwFor) {
+        let ft = p.advance()
+        let name = ""
+        let name_span = p.span_tok(p.peek())
+        if p.at(.Ident) {
+            let nt = p.advance()
+            name = p.text(nt)
+            name_span = p.span_tok(nt)
+        } else {
+            p.err(p.span_tok(p.peek()), "expected a loop variable after `for`")
+        }
+        p.expect(.KwIn)
+        let saved = p.allow_struct
+        p.allow_struct = false
+        let lo = p.parse_expr()
+        let inclusive = false
+        if p.eat(.DotDotEq) {
+            inclusive = true
+        } else {
+            p.expect(.DotDot)
+        }
+        let hi = p.parse_expr()
+        p.allow_struct = saved
+        let body = p.parse_block()
+        let span = join_spans(p.span_tok(ft), p.prev_span())
+        let sid = p.add_stmt(StmtKind.ForRange { var: name, var_span: name_span, lo, hi, inclusive, body }, span)
+        return .Stmt(sid)
+    }
+    if p.at(.KwWhile) {
+        let wt = p.advance()
+        let saved = p.allow_struct
+        p.allow_struct = false
+        let cond = p.parse_expr()
+        p.allow_struct = saved
+        let body = p.parse_block()
+        let span = join_spans(p.span_tok(wt), p.prev_span())
+        let sid = p.add_stmt(StmtKind.While { cond, body }, span)
+        return .Stmt(sid)
+    }
+    if p.at(.KwBreak) {
+        let t = p.advance()
+        p.eat(.Semi)
+        return .Stmt(p.add_stmt(StmtKind.Break, p.span_tok(t)))
+    }
+    if p.at(.KwContinue) {
+        let t = p.advance()
+        p.eat(.Semi)
+        return .Stmt(p.add_stmt(StmtKind.Continue, p.span_tok(t)))
+    }
+    if p.at(.KwReturn) {
+        let rt = p.advance()
+        if p.at(.RBrace) || p.at(.Semi) || p.at(.Eof) {
+            p.eat(.Semi)
+            return .Stmt(p.add_stmt(StmtKind.Return { value: .None }, p.span_tok(rt)))
+        }
+        let saved = p.allow_struct
+        p.allow_struct = true
+        let e = p.parse_expr()
+        p.allow_struct = saved
+        p.eat(.Semi)
+        let span = join_spans(p.span_tok(rt), p.prev_span())
+        return .Stmt(p.add_stmt(StmtKind.Return { value: .Some(e) }, span))
+    }
+    // Expression or assignment.
+    let expr = p.parse_expr()
+    let k = p.peek().kind
+    let aop = assign_op_of(k)
+    match aop {
+        .Some(op) => {
+            p.advance()
+            let saved = p.allow_struct
+            p.allow_struct = true
+            let value = p.parse_expr()
+            p.allow_struct = saved
+            p.eat(.Semi)
+            let span = join_spans(p.span_of_expr(expr), p.span_of_expr(value))
+            let sid = p.add_stmt(StmtKind.Assign { target: expr, op, value }, span)
+            .Stmt(sid)
+        }
+        .None => {
+            if p.at(.RBrace) {
+                return .Tail(expr)
+            }
+            p.eat(.Semi)
+            let sp = p.span_of_expr(expr)
+            .Stmt(p.add_stmt(StmtKind.Expr(expr), sp))
+        }
+    }
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+fn Parser.parse_expr(mut p: Parser) -> ExprId {
+    p.parse_binary(1u32)
+}
+
+fn Parser.parse_binary(mut p: Parser, min_prec: u32) -> ExprId {
+    let lhs = p.parse_unary()
+    while true {
+        let k = p.peek().kind
+        let prec = bin_prec(k)
+        if prec == 0u32 || prec < min_prec {
+            break
+        }
+        p.advance()
+        let rhs = p.parse_binary(prec + 1u32)
+        let span = join_spans(p.span_of_expr(lhs), p.span_of_expr(rhs))
+        lhs = p.add_expr(ExprKind.Binary { op: map_bin_op(k), lhs, rhs }, span)
+    }
+    lhs
+}
+
+fn Parser.parse_unary(mut p: Parser) -> ExprId {
+    if p.at(.Minus) || p.at(.Bang) {
+        let t = p.advance()
+        let v = p.parse_unary()
+        let op = if t.kind == .Minus { UnOp.Neg } else { UnOp.Not }
+        let span = join_spans(p.span_tok(t), p.span_of_expr(v))
+        return p.add_expr(ExprKind.Unary { op, value: v }, span)
+    }
+    p.parse_postfix()
+}
+
+fn Parser.is_path_expr(p: Parser, eid: ExprId) -> bool {
+    match p.ast.exprs[eid.index.to_u64()].kind {
+        .Ident(_) => true
+        .Field { base, name: _ } => p.is_path_expr(base)
+        _ => false,
+    }
+}
+
+fn Parser.last_path_segment(p: Parser, eid: ExprId) -> str {
+    match p.ast.exprs[eid.index.to_u64()].kind {
+        .Ident(n) => n.clone()
+        .Field { base: _, name } => name.clone()
+        _ => ""
+    }
+}
+
+fn Parser.parse_postfix(mut p: Parser) -> ExprId {
+    let cur = p.parse_primary()
+    while true {
+        if p.at(.LParen) {
+            let args = p.parse_call_args()
+            let span = join_spans(p.span_of_expr(cur), p.prev_span())
+            cur = p.add_expr(ExprKind.Call { callee: cur, args }, span)
+        } else if p.at(.LBracket) {
+            p.advance()
+            let saved = p.allow_struct
+            p.allow_struct = true
+            let idx = p.parse_expr()
+            p.allow_struct = saved
+            let rb = p.peek()
+            p.expect(.RBracket)
+            let span = join_spans(p.span_of_expr(cur), p.span_tok(rb))
+            cur = p.add_expr(ExprKind.Index { base: cur, index: idx }, span)
+        } else if p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+            p.advance()
+            let nt = p.advance()
+            let span = join_spans(p.span_of_expr(cur), p.span_tok(nt))
+            cur = p.add_expr(ExprKind.Field { base: cur, name: p.text(nt) }, span)
+        } else if p.at(.LBrace) && p.allow_struct && p.is_path_expr(cur) {
+            cur = p.parse_struct_lit(cur)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn Parser.parse_call_args(mut p: Parser) -> Vec<ExprId> {
+    let args = Vec.new<ExprId>()
+    if !p.expect(.LParen) {
+        return args
+    }
+    let saved = p.allow_struct
+    p.allow_struct = true
+    while !p.at(.RParen) && !p.at(.Eof) {
+        while p.at(.KwMut) || p.at(.KwMove) {
+            p.advance()
+        }
+        let a = p.parse_expr()
+        args.push(a)
+        if p.eat(.Comma) {
+            continue
+        }
+        break
+    }
+    p.allow_struct = saved
+    p.expect(.RParen)
+    args
+}
+
+fn Parser.parse_struct_lit(mut p: Parser, cur: ExprId) -> ExprId {
+    let name = p.last_path_segment(cur)
+    p.advance() // {
+    let saved = p.allow_struct
+    p.allow_struct = true
+    let fields = Vec.new<FieldInit>()
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        if p.at(.DotDot) {
+            // `..base` struct update syntax: not part of the GPU subset. Never drop it
+            // silently — emit a loud error at the `..` span, then skip to `}` so parsing
+            // can continue and report any further problems.
+            let dd_span = p.span_tok(p.peek())
+            p.err(dd_span, "struct update syntax `..base` is not supported in GPU shaders; construct the struct with all fields explicitly")
+            while !p.at(.RBrace) && !p.at(.Eof) {
+                p.advance()
+            }
+            break
+        }
+        let before = p.pos
+        if !p.at(.Ident) {
+            let t = p.peek()
+            let got = token_kind_name(t.kind)
+            p.err(p.span_tok(t), "expected a field name in struct literal, found `$got`")
+            p.advance()
+            continue
+        }
+        let nt = p.advance()
+        let fname = p.text(nt)
+        if p.eat(.Colon) {
+            let v = p.parse_expr()
+            let fsp = join_spans(p.span_tok(nt), p.span_of_expr(v))
+            fields.push(FieldInit { name: fname, value: v, span: fsp })
+        } else {
+            let v = p.add_expr(ExprKind.Ident(fname.clone()), p.span_tok(nt))
+            fields.push(FieldInit { name: fname, value: v, span: p.span_tok(nt) })
+        }
+        p.eat(.Comma)
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    p.allow_struct = saved
+    let rb = p.peek()
+    p.expect(.RBrace)
+    let span = join_spans(p.span_of_expr(cur), p.span_tok(rb))
+    p.add_expr(ExprKind.StructLit { name, fields }, span)
+}
+
+fn Parser.parse_primary(mut p: Parser) -> ExprId {
+    let t = p.peek()
+    if t.kind == .IntLit {
+        p.advance()
+        return p.add_expr(ExprKind.Int { value: t.ival, suffix: t.suffix }, p.span_tok(t))
+    }
+    if t.kind == .FloatLit {
+        p.advance()
+        return p.add_expr(ExprKind.Float { value: t.fval, suffix: t.suffix }, p.span_tok(t))
+    }
+    if t.kind == .KwTrue {
+        p.advance()
+        return p.add_expr(ExprKind.Bool(true), p.span_tok(t))
+    }
+    if t.kind == .KwFalse {
+        p.advance()
+        return p.add_expr(ExprKind.Bool(false), p.span_tok(t))
+    }
+    if t.kind == .StrLit {
+        p.advance()
+        return p.add_expr(ExprKind.Str, p.span_tok(t))
+    }
+    if t.kind == .Ident {
+        p.advance()
+        let name = p.text(t)
+        return p.add_expr(ExprKind.Ident(name), p.span_tok(t))
+    }
+    if t.kind == .LParen {
+        p.advance()
+        let saved = p.allow_struct
+        p.allow_struct = true
+        let e = p.parse_expr()
+        p.allow_struct = saved
+        p.expect(.RParen)
+        return e
+    }
+    if t.kind == .LBracket {
+        p.advance()
+        let saved = p.allow_struct
+        p.allow_struct = true
+        let elems = Vec.new<ExprId>()
+        if p.at(.RBracket) {
+            let rb = p.advance()
+            p.allow_struct = saved
+            return p.add_expr(ExprKind.ArrayLit { elems }, join_spans(p.span_tok(t), p.span_tok(rb)))
+        }
+        let first = p.parse_expr()
+        if p.eat(.Semi) {
+            let cnt = p.parse_expr()
+            p.allow_struct = saved
+            let rb = p.peek()
+            p.expect(.RBracket)
+            return p.add_expr(ExprKind.ArrayRepeat { value: first, count: cnt }, join_spans(p.span_tok(t), p.span_tok(rb)))
+        }
+        elems.push(first)
+        while p.eat(.Comma) {
+            if p.at(.RBracket) {
+                break
+            }
+            elems.push(p.parse_expr())
+        }
+        p.allow_struct = saved
+        let rb = p.peek()
+        p.expect(.RBracket)
+        return p.add_expr(ExprKind.ArrayLit { elems }, join_spans(p.span_tok(t), p.span_tok(rb)))
+    }
+    if t.kind == .LBrace {
+        let b = p.parse_block()
+        let bsp = p.ast.blocks[b.index.to_u64()].span
+        return p.add_expr(ExprKind.Block(b), bsp)
+    }
+    if t.kind == .KwIf {
+        return p.parse_if_expr()
+    }
+    if t.kind == .KwMatch {
+        return p.parse_match_expr()
+    }
+    if t.kind == .KwMut || t.kind == .KwMove {
+        p.advance()
+        return p.parse_unary()
+    }
+    let got = token_kind_name(t.kind)
+    p.err(p.span_tok(t), "expected an expression, found `$got`")
+    p.advance()
+    p.add_expr(ExprKind.Error, p.span_tok(t))
+}
+
+fn Parser.parse_if_expr(mut p: Parser) -> ExprId {
+    let it = p.advance() // if
+    let saved = p.allow_struct
+    p.allow_struct = false
+    let cond = p.parse_expr()
+    p.allow_struct = saved
+    let then_b = p.parse_block()
+    let else_b: Option<BlockId> = .None
+    if p.at(.KwElse) {
+        p.advance()
+        if p.at(.KwIf) {
+            let nested = p.parse_if_expr()
+            let nsp = p.span_of_expr(nested)
+            else_b = .Some(p.add_block(BlockNode { stmts: [], tail: .Some(nested), span: nsp }))
+        } else {
+            else_b = .Some(p.parse_block())
+        }
+    }
+    let span = join_spans(p.span_tok(it), p.prev_span())
+    p.add_expr(ExprKind.If { cond, then_: then_b, else_: else_b }, span)
+}
+
+fn Parser.parse_match_expr(mut p: Parser) -> ExprId {
+    let mt = p.advance() // match
+    let saved = p.allow_struct
+    p.allow_struct = false
+    let scrut = p.parse_expr()
+    p.allow_struct = saved
+    p.expect(.LBrace)
+    let arms = Vec.new<MatchArm>()
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let before = p.pos
+        let arm_start = p.peek()
+        let pats = Vec.new<Pattern>()
+        while true {
+            if p.at(.IntLit) {
+                let t = p.advance()
+                pats.push(.Int(t.ival.to_i64()))
+            } else if p.at(.Minus) && p.peek_at(1u64).kind == .IntLit {
+                p.advance()
+                let t = p.advance()
+                pats.push(.Int(0i64 - t.ival.to_i64()))
+            } else if p.at(.KwTrue) {
+                p.advance()
+                pats.push(.Bool(true))
+            } else if p.at(.KwFalse) {
+                p.advance()
+                pats.push(.Bool(false))
+            } else if p.at(.Ident) && p.text(p.peek()) == "_" {
+                p.advance()
+                pats.push(.Wildcard)
+            } else {
+                let tok = p.peek()
+                let got = token_kind_name(tok.kind)
+                p.err(p.span_tok(tok), "expected a match pattern (integer, `true`, `false` or `_`), found `$got`")
+                p.advance()
+            }
+            if p.eat(.Pipe) {
+                continue
+            }
+            break
+        }
+        p.expect(.FatArrow)
+        let body = BlockId { index: 0u32 }
+        if p.at(.LBrace) {
+            body = p.parse_block()
+        } else if p.at(.KwReturn) || p.at(.KwBreak) || p.at(.KwContinue) {
+            let stmt_start = p.peek()
+            let bstmts = Vec.new<StmtId>()
+            let res = p.parse_stmt()
+            let btail: Option<ExprId> = .None
+            match res {
+                .Stmt(sid) => bstmts.push(sid),
+                .Tail(e) => btail = .Some(e),
+            }
+            let bsp = join_spans(p.span_tok(stmt_start), p.prev_span())
+            body = p.add_block(BlockNode { stmts: bstmts, tail: btail, span: bsp })
+        } else {
+            let saved2 = p.allow_struct
+            p.allow_struct = true
+            let e = p.parse_expr()
+            p.allow_struct = saved2
+            let esp = p.span_of_expr(e)
+            body = p.add_block(BlockNode { stmts: [], tail: .Some(e), span: esp })
+        }
+        let arm_span = join_spans(p.span_tok(arm_start), p.prev_span())
+        arms.push(MatchArm { patterns: pats, body, span: arm_span })
+        p.eat(.Comma)
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    let rb = p.peek()
+    p.expect(.RBrace)
+    let span = join_spans(p.span_tok(mt), p.span_tok(rb))
+    p.add_expr(ExprKind.Match { scrutinee: scrut, arms }, span)
+}
+
+pub fn parse(sm: SourceMap, tokens: Vec<Token>, diags: Vec<shader_ir.Diagnostic>) -> ParseResult {
+    let p = Parser {
+        sm: sm.clone()
+        tokens: tokens.clone()
+        pos: 0u64
+        ast: Ast.new()
+        diags: diags.clone()
+        allow_struct: true
+        pending: Pragmas {}
+    }
+    while !p.at(.Eof) {
+        let before = p.pos
+        p.parse_item()
+        if p.pos == before {
+            p.advance()
+        }
+    }
+    ParseResult { ast: p.ast.clone(), diags: p.diags.clone() }
+}
