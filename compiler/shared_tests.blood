@@ -66,3 +66,17 @@ test "shared pieces in a namespace of their own come together, each struct after
         assert ext_validate_metal("shared", msl)?
     }
 }
+
+fn heap_file(name: str, text: str) -> shader_front.SourceFile { shader_front.SourceFile { name: name.clone(), text: text.clone() } }
+
+test "a shader is made of its own file and the pieces it speaks of, not of every file there is" {
+    let heap: Vec<shader_front.SourceFile> = [
+        heap_file("aside.blood", "namespace shared\n/// Nobody asks for it, though it speaks of others.\npub fn aside() -> f32 { grain(gpu.v2s(1.0)) }\n"),
+        heap_file("shared.blood", T_SHARED),
+        heap_file("paint.blood", T_USES),
+        heap_file("far.blood", "namespace far\n// shared.grain is only spoken of here.\npub const FAR: f32 = 1.0\n"),
+        heap_file("other.blood", "namespace shared.other\n/// @vertex\npub fn vs(shape: P) -> simd<f32, 4> { gpu.v4s(far.FAR) }\n"),
+    ]
+    let made = shader_front.programs(heap)
+    assert made.map { p => p.files.clone() } == [[2u64, 1u64], [4u64, 3u64]]
+}

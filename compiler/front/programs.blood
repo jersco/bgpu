@@ -1,0 +1,84 @@
+/// Which files make a shader: of a heap of them, each file with a stage in it (`/// @vertex`, `/// @fragment`, `/// @compute`)
+/// is a program, and it needs those files whose names it speaks of, and those that they speak of. A file with a stage is
+/// nobody's piece.
+namespace shader_front
+
+/// One shader of a heap: `files[0]` is the place of its own file in the heap, the others are those of its pieces.
+pub struct Program { pub files: Vec<u64> }
+
+/// What a file declares and speaks of.
+struct Piece { home: str = "", declares: Vec<str> = [], speaks: Vec<str> = [], stage: bool = false }
+
+pub fn programs(files: Vec<SourceFile>) -> Vec<Program> {
+    let sm = SourceMap.new(files.clone())
+    let pieces: Vec<Piece> = files.map { _ => Piece {} }
+    let tokens = lex(sm).tokens
+    let i = 0u64
+    let deep = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        let f = t.file.to_u64()
+        i += 1
+        match t.kind {
+            .LBrace => { deep += 1 }
+            .RBrace => { deep = deep.saturating_sub(1) }
+            .Doc => {
+                let pg = Pragmas {}
+                doc_parse_pragmas(sm.text_slice(t.file, t.start, t.end), mut pg)
+                if pg.vertex || pg.fragment || pg.compute { pieces[f].stage = true }
+            }
+            .KwNamespace => { pieces[f].home = dotted(sm, tokens, mut i); deep = 0 }
+            .KwFn | .KwConst | .KwStruct => {
+                let name = dotted(sm, tokens, mut i)
+                // `Look.of` belongs to `Look`.
+                if deep == 0 && name.len() > 0u64 { pieces[f].declares.push(name.split(".")[0].clone()) }
+            }
+            .Ident => {
+                i -= 1
+                let name = dotted(sm, tokens, mut i)
+                if !pieces[f].speaks.any({ s => s == name }) { pieces[f].speaks.push(name) }
+            }
+            _ => {}
+        }
+    }
+    let at: Map<str, u64> = Map.new()
+    for k in 0..pieces.len() {
+        if pieces[k].stage { continue }
+        for d in pieces[k].declares { at.insert(within(pieces[k].home, d), k) }
+    }
+    let out: Vec<Program> = []
+    for k in 0..pieces.len() {
+        if !pieces[k].stage { continue }
+        let set: Vec<u64> = [k]
+        let n = 0u64
+        while n < set.len() {
+            let p = pieces[set[n]]
+            n += 1
+            for said in p.speaks {
+                if at.lookup(within(p.home, said.split(".")[0])) is .Some(j) { if !set.any({ s => s == j }) { set.push(j) } }
+                // `life.shader.TAU.sin` : any beginning of it may be the name.
+                let whole = ""
+                for part in said.split(".") {
+                    whole = within(whole, part)
+                    if at.lookup(whole.clone()) is .Some(j) { if !set.any({ s => s == j }) { set.push(j) } }
+                }
+            }
+        }
+        out.push(Program { files: set })
+    }
+    out
+}
+
+fn within(home: str, name: str) -> str { if home.len() == 0u64 { name.clone() } else { "$home.$name" } }
+
+/// The names with dots between them that stand from token `i` on, which goes behind them.
+fn dotted(sm: SourceMap, tokens: Vec<Token>, mut i: u64) -> str {
+    let out = ""
+    while i < tokens.len() && tokens[i].kind == .Ident {
+        out = within(out, sm.text_slice(tokens[i].file, tokens[i].start, tokens[i].end))
+        i += 1
+        if i + 1 >= tokens.len() || tokens[i].kind != .Dot || tokens[i + 1].kind != .Ident { break }
+        i += 1
+    }
+    out
+}
