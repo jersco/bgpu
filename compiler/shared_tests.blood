@@ -75,7 +75,7 @@ test "a shader is made of its own file and the pieces it speaks of, not of every
         heap_file("shared.blood", T_SHARED),
         heap_file("paint.blood", T_USES),
         heap_file("far.blood", "namespace far\n// shared.grain is only spoken of here.\npub const FAR: f32 = 1.0\n"),
-        heap_file("other.blood", "namespace shared.other\n/// @vertex\npub fn vs(shape: P) -> simd<f32, 4> { bgpu.v4s(far.FAR) }\n"),
+        heap_file("other.blood", "namespace shared.other\n/// @fragment\npub fn fs(v: P) -> simd<f32, 4> { bgpu.v4s(far.FAR) }\n"),
     ]
     let made = bgpu.front.programs(heap)
     assert made.map { p => p.files.clone() } == [[2u64, 1u64], [4u64, 3u64]]
