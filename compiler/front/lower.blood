@@ -2786,6 +2786,10 @@ fn Lowerer.setup_entry(mut l: Lowerer, def: FuncItem, stage: bgpu.ir.Stage, mut 
                             l.m.structs[sid.index.to_u64()].flags.record = true
                             l.add_struct_input_slots(sid, mut setup)
                         } else if setup.shape.is_none() {
+                            // Which of two is the vertex's cannot be told by anything but the name.
+                            if p.name != "shape" {
+                                l.err(p.span, "the vertex shader takes two structs and neither is named `shape`: call `${p.name}` `shape` if it is a vertex of the shape, or else put its fields into the first")
+                            }
                             setup.shape = .Some(sid)
                             l.m.structs[sid.index.to_u64()].flags.shape = true
                             l.add_struct_input_slots(sid, mut setup)

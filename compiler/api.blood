@@ -157,6 +157,12 @@ pub fn compile_vein_door(files: Vec<bgpu.front.SourceFile>) -> (bgpu.emit.DoorBu
         if e.stage == .Vertex {
             rec = e.io.record
             shp = e.io.shape
+            // The painters give bytes to the fields of a struct and to nothing else.
+            for slot in e.io.inputs {
+                if slot.location.is_some() && slot.source is .Param(_) {
+                    diags.push(bgpu.ir.diag_err("`${slot.name}` is an argument of `${e.name}` on its own, and no bytes are read for it: put it, with its @location, into a struct that `${e.name}` takes", e.span))
+                }
+            }
         }
     }
     let (layout_hdr, rec_bytes, shp_bytes, ldiags) = bgpu.check.format_door_layout(m, rec, shp)
