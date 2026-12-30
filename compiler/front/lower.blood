@@ -1983,7 +1983,48 @@ fn Lowerer.mk_intr(mut l: Lowerer, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.E
 }
 
 fn Lowerer.mk_construct(mut l: Lowerer, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>, ty: bgpu.ir.TypeId, span: bgpu.ir.Span) -> bgpu.ir.ExprId {
+    if kind is .Vector {
+        let whole = l.joined(args, span)
+        // All of one vector, in its order: that vector.
+        if whole.len() == 1u64 && whole.len() < args.len() && l.expr_ty(whole[0]) == ty { return whole[0] }
+        return l.mk_expr(bgpu.ir.ExprKind.Construct { kind, args: whole }, ty, span)
+    }
     l.mk_expr(bgpu.ir.ExprKind.Construct { kind, args: args.clone() }, ty, span)
+}
+
+/// The lanes of one expression that stand side by side in `args`, taken from it at once. Lane by lane the expression is
+/// written once for each, and a function in it is called as often: Apple's compiler has drowned in what that grew to.
+fn Lowerer.joined(mut l: Lowerer, args: Vec<bgpu.ir.ExprId>, span: bgpu.ir.Span) -> Vec<bgpu.ir.ExprId> {
+    let out: Vec<bgpu.ir.ExprId> = []
+    let i = 0u64
+    while i < args.len() {
+        let first = args[i]
+        i += 1u64
+        let .Some((base, parts)) = l.lanes_of(first) else { out.push(first); continue }
+        let all = parts.clone()
+        while i < args.len() {
+            let .Some((b, more)) = l.lanes_of(args[i]) else { break }
+            if b != base { break }
+            for p in more { all.push(p) }
+            i += 1u64
+        }
+        if all.len() == parts.len() { out.push(first); continue }
+        let .Some((lane, width)) = l.vec_lane_width(l.expr_ty(base)) else { out.push(first); continue }
+        let same = all.len() == width.to_u64()
+        for k in 0..all.len() { if all[k].to_u64() != k { same = false } }
+        if same { out.push(base); continue }
+        let ty = l.m.add_type(.Vec { lane, width: all.len().to_u8() })
+        out.push(l.mk_expr(bgpu.ir.ExprKind.Swizzle { base, parts: all }, ty, span))
+    }
+    out
+}
+
+/// What `e` takes lanes of, and which.
+fn Lowerer.lanes_of(l: Lowerer, e: bgpu.ir.ExprId) -> Option<(bgpu.ir.ExprId, Vec<u8>)> {
+    match l.m.exprs[e.index.to_u64()].kind {
+        .Swizzle { base, parts } => .Some((base, parts.clone())),
+        _ => .None,
+    }
 }
 
 fn Lowerer.mk_convert(mut l: Lowerer, value: bgpu.ir.ExprId, from: bgpu.ir.TypeId, to: bgpu.ir.TypeId, span: bgpu.ir.Span) -> bgpu.ir.ExprId {

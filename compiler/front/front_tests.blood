@@ -2328,13 +2328,9 @@ test "remaining gpu intrinsics: smoothstep_safe, dot2/dot4, len2, fwidth3, dpdx/
             }
             .Construct { kind, args } => match kind {
                 .Vector => {
-                    // with_w builds a vec4 from 4 component args.
-                    if args.len() == 4u64 && m.exprs[ei].ty == (bgpu.ir.TypeId { index: t_type_idx(m, bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 4u8 }) }) {
-                        let a0 = m.exprs[args[0u64].index.to_u64()].kind
-                        match a0 {
-                            .Swizzle { base: _, parts: _ } => with_w_constr = true,
-                            _ => {}
-                        }
+                    // with_w builds a vec4 from the three lanes at once and the fourth.
+                    if args.len() == 2u64 && m.exprs[ei].ty == (bgpu.ir.TypeId { index: t_type_idx(m, bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 4u8 }) }) {
+                        with_w_constr = true
                     }
                 }
                 _ => {}
