@@ -600,6 +600,10 @@ fn msl_call(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Fun
     w.push(")")
 }
 
+/// Apple's compiler writes out a loop of sixteen steps sixteen times, and what calls it again as often: a shader with a few
+/// loops over lamps then took minutes and gigabytes. Kept as loops they take a fifth of a second.
+const NO_UNROLL: str = "_Pragma(\"clang loop unroll(disable)\") "
+
 pub fn msl_expr(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
@@ -1372,6 +1376,7 @@ fn msl_stmt(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Fun
         }
         .For { init, cond, update, body } => {
             w.indent(ind)
+            w.push(NO_UNROLL)
             w.push("for (")
             if init is .Some(is) { msl_partial(m, plans, f, is, mut w) }
             w.push("; ")
@@ -1385,6 +1390,7 @@ fn msl_stmt(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Fun
         }
         .While { cond, body } => {
             w.indent(ind)
+            w.push(NO_UNROLL)
             w.push("while (")
             msl_expr(m, plans, f, cond, mut w)
             w.push(") {\n")
