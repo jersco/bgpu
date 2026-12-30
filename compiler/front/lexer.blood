@@ -2,7 +2,7 @@
 /// Handles identifiers, keywords, numeric literals with suffixes, operators, punctuation, strings,
 /// doc pragmas (`/// @vertex`, ...) and skips `test "..." { ... }` blocks so CPU tests inside shader
 /// files are invisible to the GPU compiler.
-namespace shader_front
+namespace bgpu.front
 
 @derive(Copy, Eq)
 pub enum TokenKind {
@@ -106,7 +106,7 @@ pub struct Token {
 
 pub struct LexOutput {
     pub tokens: Vec<Token>
-    pub diags: Vec<shader_ir.Diagnostic>
+    pub diags: Vec<bgpu.ir.Diagnostic>
 }
 
 fn is_digit(b: u8) -> bool {
@@ -556,15 +556,15 @@ fn lex_punct(text: str, start: u64, file: u32, mut out: LexOutput) -> u64 {
         return start + 1u64
     }
     if c == 39u8 {
-        let sp = shader_ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
-        out.diags.push(shader_ir.diag_err("character literals are not supported in GPU shaders", sp))
+        let sp = bgpu.ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
+        out.diags.push(bgpu.ir.diag_err("character literals are not supported in GPU shaders", sp))
         let e = skip_char_lit(text, start)
         if e > start { return e }
         return start + 1u64
     }
-    let sp = shader_ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
+    let sp = bgpu.ir.Span { file, start: start.to_u32(), end: (start + 1u64).to_u32() }
     let msg = "unexpected character (byte $c) in shader source"
-    out.diags.push(shader_ir.diag_err(msg, sp))
+    out.diags.push(bgpu.ir.diag_err(msg, sp))
     start + 1u64
 }
 
@@ -614,8 +614,8 @@ fn lex_file(sm: SourceMap, file: u32, mut out: LexOutput) {
                 push_tok(mut out, file, .StrLit, i, e)
                 i = e
             } else {
-                let sp = shader_ir.Span { file, start: i.to_u32(), end: e.to_u32() }
-                out.diags.push(shader_ir.diag_err("unterminated string literal", sp))
+                let sp = bgpu.ir.Span { file, start: i.to_u32(), end: e.to_u32() }
+                out.diags.push(bgpu.ir.diag_err("unterminated string literal", sp))
                 i = e
             }
             continue
@@ -665,7 +665,7 @@ fn lex_file(sm: SourceMap, file: u32, mut out: LexOutput) {
 }
 
 pub fn lex(sm: SourceMap) -> LexOutput {
-    let out = LexOutput { tokens: Vec.new<Token>(), diags: Vec.new<shader_ir.Diagnostic>() }
+    let out = LexOutput { tokens: Vec.new<Token>(), diags: Vec.new<bgpu.ir.Diagnostic>() }
     for fi in 0..sm.files.len() {
         lex_file(sm, fi.to_u32(), mut out)
     }

@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 // Zero-allocation exponential smoothing ("inertialization") for pose / FX
 // streams: each update blends the previous output toward the new target by

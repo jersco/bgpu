@@ -2,16 +2,16 @@
 /// `VertexStatic` is 48 bytes and `VertexSkinned` is 60 bytes, byte-exact:
 /// hosts upload `encode_le` output verbatim as the GPU vertex buffer.
 /// Pure Blood, zero external dependencies (`caps: []`).
-namespace mesh
+namespace bgpu.mesh
 
 /// Static vertex (48 B): `pos` f32x3 @0, `normal` f32x3 @12, `tangent` f32x3
 /// @24, `uv` f32x2 @36, `pad` f32 @44. By convention `pad` holds the tangent
 /// handedness sign (+1 / -1) written by `compute_tangents` (builders.blood).
 @derive(Copy)
 pub struct VertexStatic {
-    pub pos: gpu.Vec3
-    pub normal: gpu.Vec3
-    pub tangent: gpu.Vec3
+    pub pos: bgpu.Vec3
+    pub normal: bgpu.Vec3
+    pub tangent: bgpu.Vec3
     pub uv: simd<f32, 2>
     pub pad: f32
 }
@@ -22,9 +22,9 @@ pub struct VertexStatic {
 /// binary16, lane 0 in the low half), `pad` u32 @56.
 @derive(Copy)
 pub struct VertexSkinned {
-    pub pos: gpu.Vec3
-    pub normal: gpu.Vec3
-    pub tangent: gpu.Vec3
+    pub pos: bgpu.Vec3
+    pub normal: bgpu.Vec3
+    pub tangent: bgpu.Vec3
     pub uv: simd<f32, 2>
     pub joints_packed: u32
     pub weights_packed: u64
@@ -118,17 +118,17 @@ fn half_bits_to_f32(h: u32) -> f32 {
 /// This is the exact binary16 rounding of each lane; `unpack_weights_half4`
 /// of the result is the nearest binary16 value to the input.
 pub fn pack_weights_half4(w: simd<f32, 4>) -> u64 {
-    let a0 = f32_to_half_bits(gpu.x(w)).to_u64()
-    let a1 = f32_to_half_bits(gpu.y(w)).to_u64()
-    let a2 = f32_to_half_bits(gpu.z(w)).to_u64()
-    let a3 = f32_to_half_bits(gpu.w(w)).to_u64()
+    let a0 = f32_to_half_bits(bgpu.x(w)).to_u64()
+    let a1 = f32_to_half_bits(bgpu.y(w)).to_u64()
+    let a2 = f32_to_half_bits(bgpu.z(w)).to_u64()
+    let a3 = f32_to_half_bits(bgpu.w(w)).to_u64()
     a0 | (a1 << 16u64) | (a2 << 32u64) | (a3 << 48u64)
 }
 
 /// Unpack four IEEE-754 binary16 lanes (lane 0 = low half) to binary32.
 /// Exact inverse of the binary16 encoding produced by `pack_weights_half4`.
 pub fn unpack_weights_half4(p: u64) -> simd<f32, 4> {
-    gpu.v4(
+    bgpu.v4(
         half_bits_to_f32((p & 0xFFFFu64).to_u32()),
         half_bits_to_f32(((p >> 16u64) & 0xFFFFu64).to_u32()),
         half_bits_to_f32(((p >> 32u64) & 0xFFFFu64).to_u32()),
@@ -153,7 +153,7 @@ fn push_f32_le(mut b: Vec<u8>, v: f32) {
     push_u32_le(mut b, std.f32.to_bits(v))
 }
 
-fn push_v3_le(mut b: Vec<u8>, v: gpu.Vec3) {
+fn push_v3_le(mut b: Vec<u8>, v: bgpu.Vec3) {
     push_f32_le(mut b, v.x)
     push_f32_le(mut b, v.y)
     push_f32_le(mut b, v.z)
@@ -200,17 +200,17 @@ pub struct StaticMesh {
     pub name: str = ""
     pub verts: Vec<VertexStatic> = []
     pub indices: Vec<u32> = []
-    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+    pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty()
 }
 
 /// One bone of a `SkinnedMesh`: `bone_index` is the joint's position in the
 /// skin's joint list (the value `JOINTS_0` entries reference), and
 /// `inverse_bind` maps mesh space into bone space (column-major glTF
-/// `inverseBindMatrices` as a `scene3d.Mat4`).
+/// `inverseBindMatrices` as a `bgpu.scene3d.Mat4`).
 pub struct Joint {
     pub name: str
     pub bone_index: u32
-    pub inverse_bind: scene3d.Mat4
+    pub inverse_bind: bgpu.scene3d.Mat4
 }
 
 /// Indexed skinned mesh (60-byte vertices; see `VertexSkinned`).
@@ -218,7 +218,7 @@ pub struct SkinnedMesh {
     pub name: str = ""
     pub verts: Vec<VertexSkinned> = []
     pub indices: Vec<u32> = []
-    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+    pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty()
     pub joints: Vec<Joint> = []
 }
 
@@ -229,7 +229,7 @@ pub enum Mesh {
 }
 
 /// The mesh's axis-aligned bounds (the stored `aabb` field).
-pub fn Mesh.aabb(m: Mesh) -> scene3d.Aabb {
+pub fn Mesh.aabb(m: Mesh) -> bgpu.scene3d.Aabb {
     match m {
         .Static(s) => s.aabb,
         .Skinned(s) => s.aabb,
@@ -259,7 +259,7 @@ pub struct PackedMesh {
     pub index_bytes: Vec<u8> = []
     pub stride: u32 = 0u32
     pub index_count: u32 = 0u32
-    pub aabb: scene3d.Aabb = scene3d.Aabb.empty()
+    pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty()
     pub skinned: bool = false
 }
 
@@ -353,13 +353,13 @@ pub struct PbrMaterial {
 /// The GLB loader overrides each field it finds in the source material.
 pub fn PbrMaterial.default() -> PbrMaterial {
     PbrMaterial {
-        base_color: gpu.v4(1.0, 1.0, 1.0, 1.0)
+        base_color: bgpu.v4(1.0, 1.0, 1.0, 1.0)
         metallic: 0.0
         roughness: 1.0
         base_color_tex: -1
         metallic_roughness_tex: -1
         normal_tex: -1
-        emissive: gpu.v4(0.0, 0.0, 0.0, 1.0)
+        emissive: bgpu.v4(0.0, 0.0, 0.0, 1.0)
         emissive_tex: -1
         alpha_cutoff: 0.0
         double_sided: false

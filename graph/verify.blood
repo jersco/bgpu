@@ -1,4 +1,4 @@
-namespace render_graph
+namespace bgpu.graph
 
 /// Independently verifies compiled graph `c` for graph `g`: re-runs hazard
 /// checks on `c.order`, confirms every live pass appears exactly once and

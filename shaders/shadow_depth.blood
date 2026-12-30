@@ -1,5 +1,5 @@
 /// Depth-only shadow caster for static meshes
-/// (`namespace bgpu_shaders.shadow_depth`, PLAN.md §5.9).
+/// (`namespace bgpu.shaders.shadow_depth`, PLAN.md §5.9).
 ///
 /// Frozen binding (group 0): `LightUbo` @0. The rasterizer writes depth
 /// from the builtin position; the fragment colour is unused by a
@@ -8,40 +8,40 @@
 /// `skinned_pbr.vs` under a depth-only host pipeline state instead of a
 /// second vertex entry here (PLAN.md §5.9 fallback — one vertex entry per
 /// stage keeps every emitter single-entry). Comma style throughout.
-namespace bgpu_shaders.shadow_depth
+namespace bgpu.shaders.shadow_depth
 
 /// Position-only vertex stream: position @0.
 @derive(Copy)
 pub struct PosVertex {
-    @gpu.location(0) pub position: gpu.Vec3,
+    @bgpu.location(0) pub position: bgpu.Vec3,
 }
 
 /// Light-space transform uniform block, group 0 binding 0.
 @repr(C, nopad) @derive(Copy)
 pub struct LightUbo {
-    pub light_view_proj: gpu.Mat4,
+    pub light_view_proj: bgpu.Mat4,
 }
 
 /// Vertex-to-fragment varying: clip position builtin only.
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
 }
 
 /// Fragment output: debug colour @0 (depth is the real side effect).
 @derive(Copy)
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
 }
 
 /// @vertex
-pub fn vs(v: PosVertex, @gpu.group(0) @gpu.binding(0) light: LightUbo) -> Varying {
-    let clip = light.light_view_proj.mul_vec4(gpu.v4(v.position.x, v.position.y, v.position.z, 1.0))
+pub fn vs(v: PosVertex, @bgpu.group(0) @bgpu.binding(0) light: LightUbo) -> Varying {
+    let clip = light.light_view_proj.mul_vec4(bgpu.v4(v.position.x, v.position.y, v.position.z, 1.0))
     Varying { position: clip }
 }
 
 /// @fragment
 pub fn fs(v: Varying) -> FragOut {
-    let z = gpu.z(v.position)
-    FragOut { colour: gpu.v4(z, z, z, 1.0) }
+    let z = bgpu.z(v.position)
+    FragOut { colour: bgpu.v4(z, z, z, 1.0) }
 }

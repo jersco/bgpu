@@ -1,22 +1,22 @@
 /// Parametric rays and their primitive intersections.
-namespace scene3d
+namespace bgpu.scene3d
 
 /// Ray `origin + t * dir`. `Ray.new` normalizes `dir` (a zero direction
 /// stays zero); a literal-constructed ray keeps whatever direction it was
 /// given, and the intersection routines handle non-unit directions.
 @derive(Copy)
 pub struct Ray {
-    pub origin: gpu.Vec3
-    pub dir: gpu.Vec3
+    pub origin: bgpu.Vec3
+    pub dir: bgpu.Vec3
 }
 
 /// Ray with a normalized direction (zero stays zero).
-pub fn Ray.new(origin: gpu.Vec3, dir: gpu.Vec3) -> Ray {
+pub fn Ray.new(origin: bgpu.Vec3, dir: bgpu.Vec3) -> Ray {
     Ray { origin, dir: dir.normalize() }
 }
 
 /// Point at parameter `t`.
-pub fn Ray.at(r: Ray, t: f32) -> gpu.Vec3 {
+pub fn Ray.at(r: Ray, t: f32) -> bgpu.Vec3 {
     r.origin.add(r.dir.scale(t))
 }
 
@@ -79,7 +79,7 @@ pub fn Ray.intersect_plane(r: Ray, pl: Plane) -> Option<f32> {
 
 /// Closest point on the (forward) ray to `p`: the projection parameter is
 /// clamped to `t >= 0`, so points behind the origin map to the origin.
-pub fn Ray.closest_point(r: Ray, p: gpu.Vec3) -> gpu.Vec3 {
+pub fn Ray.closest_point(r: Ray, p: bgpu.Vec3) -> bgpu.Vec3 {
     let t = r.dir.dot(p.sub(r.origin))
     r.at(if t < 0.0 { 0.0 } else { t })
 }

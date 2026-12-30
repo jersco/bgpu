@@ -1,10 +1,10 @@
 /// Metal Shading Language backend with resource threading, struct pad reconciliation,
 /// array-wrapper structs, and Phase 2 compute support.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── MSL Type Spelling ────────────────────────────────────────────────────────
 
-pub fn msl_scalar_type(s: shader_ir.Scalar) -> str {
+pub fn msl_scalar_type(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "bool".clone()
         .F32 => "float".clone()
@@ -13,13 +13,13 @@ pub fn msl_scalar_type(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn msl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+pub fn msl_vec_type(s: bgpu.ir.Scalar, width: u32) -> str {
     let base = if s == .Bool { "bool" } else if s == .F32 { "float" } else if s == .I32 { "int" } else { "uint" }
     if width <= 1u32 { return base.clone() }
     "${base}${fmt_u32(width)}"
 }
 
-pub fn msl_type_tag(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn msl_type_tag(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "void".clone()
@@ -45,7 +45,7 @@ pub fn msl_type_tag(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-pub fn msl_array_wrapper_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn msl_array_wrapper_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     match m.types[ty.index.to_u64()].kind {
         .Array { elem, len } => {
             match len {
@@ -57,7 +57,7 @@ pub fn msl_array_wrapper_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str 
     }
 }
 
-pub fn msl_tex_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn msl_tex_type(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     match m.types[ty.index.to_u64()].kind {
         .Texture { dim, arrayed, depth, sampled: _ } => {
             if depth {
@@ -79,7 +79,7 @@ pub fn msl_tex_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-pub fn msl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn msl_type_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "void".clone()
@@ -102,11 +102,11 @@ pub fn msl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-pub fn msl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+pub fn msl_decl(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, name: str) -> str {
     "${msl_type_name(m, ty)} ${name}"
 }
 
-pub fn msl_scalar_zero(s: shader_ir.Scalar) -> str {
+pub fn msl_scalar_zero(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "false".clone()
         .F32 => "0.0".clone()
@@ -115,7 +115,7 @@ pub fn msl_scalar_zero(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn msl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn msl_zero(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "".clone()
@@ -148,14 +148,14 @@ fn ru32(x: u32, a: u32) -> u32 {
     ((x + a - 1u32) / a) * a
 }
 
-fn is_msl_layout_rule(r: shader_ir.LayoutRule) -> bool {
+fn is_msl_layout_rule(r: bgpu.ir.LayoutRule) -> bool {
     match r {
         .Std140 | .Std430 | .WgslUniform => true
         _ => false,
     }
 }
 
-pub fn msl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+pub fn msl_nat_align(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Scalar(.Bool) => 1u32
@@ -185,7 +185,7 @@ pub fn msl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
     }
 }
 
-pub fn msl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+pub fn msl_nat_size(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Scalar(.Bool) => 1u32
@@ -224,7 +224,7 @@ pub fn msl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
     }
 }
 
-fn msl_nat_struct_align(m: shader_ir.Module, sd: shader_ir.StructDef) -> u32 {
+fn msl_nat_struct_align(m: bgpu.ir.Module, sd: bgpu.ir.StructDef) -> u32 {
     let a = 1u32
     for f in sd.fields {
         let fa = msl_nat_align(m, f.ty)
@@ -233,7 +233,7 @@ fn msl_nat_struct_align(m: shader_ir.Module, sd: shader_ir.StructDef) -> u32 {
     a
 }
 
-fn std430_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+fn std430_align(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Vec { lane: _, width } => if width == 3u8 { 16u32 } else if width == 2u8 { 8u32 } else if width == 4u8 { 16u32 } else { 4u32 },
@@ -254,21 +254,21 @@ fn std430_align(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
     }
 }
 
-fn msl_is_packed_float3(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn msl_is_packed_float3(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Vec { lane: .F32, width: 3u8 } => true,
         _ => false,
     }
 }
 
-/// Compute MSL struct layout plans directly from `shader_ir.Module` field offsets/sizes.
+/// Compute MSL struct layout plans directly from `bgpu.ir.Module` field offsets/sizes.
 /// Layout-rule structs get explicit `char _sh_pad[k]` members and `metal::packed_float3`
 /// where needed; value structs keep natural MSL layout.
-pub fn auto_msl_plans(m: shader_ir.Module) -> Vec<shader_ir.MslStructPlan> {
-    let plans: Vec<shader_ir.MslStructPlan> = []
+pub fn auto_msl_plans(m: bgpu.ir.Module) -> Vec<bgpu.ir.MslStructPlan> {
+    let plans: Vec<bgpu.ir.MslStructPlan> = []
     for i in 0..m.structs.len() {
         let sd = m.structs[i]
-        let plan = shader_ir.MslStructPlan {}
+        let plan = bgpu.ir.MslStructPlan {}
         if is_msl_layout_rule(sd.rule) {
             let end = 0u32
             for f in sd.fields {
@@ -276,7 +276,7 @@ pub fn auto_msl_plans(m: shader_ir.Module) -> Vec<shader_ir.MslStructPlan> {
                 let pad = if target > end { target - end } else { 0u32 }
                 let pf3 = msl_is_packed_float3(m, f.ty) && f.size == 12u32
                 let esize = if pf3 { 12u32 } else { msl_nat_size(m, f.ty) }
-                plan.fields.push(shader_ir.MslFieldPlan {
+                plan.fields.push(bgpu.ir.MslFieldPlan {
                     pad_before: pad, use_packed_float3: pf3, offset: target, emitted_size: esize,
                 })
                 let ne = target + esize
@@ -307,7 +307,7 @@ pub fn auto_msl_plans(m: shader_ir.Module) -> Vec<shader_ir.MslStructPlan> {
                 let a = msl_nat_align(m, f.ty)
                 let off = ru32(cur, a)
                 let sz = msl_nat_size(m, f.ty)
-                plan.fields.push(shader_ir.MslFieldPlan {
+                plan.fields.push(bgpu.ir.MslFieldPlan {
                     pad_before: 0u32, use_packed_float3: false, offset: off, emitted_size: sz,
                 })
                 cur = off + sz
@@ -322,7 +322,7 @@ pub fn auto_msl_plans(m: shader_ir.Module) -> Vec<shader_ir.MslStructPlan> {
 
 // ── Const Value Spelling ─────────────────────────────────────────────────────
 
-fn msl_const_scalar(cv: shader_ir.ConstValue) -> str {
+fn msl_const_scalar(cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -332,7 +332,7 @@ fn msl_const_scalar(cv: shader_ir.ConstValue) -> str {
     }
 }
 
-fn msl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+fn msl_const_value(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -419,7 +419,7 @@ fn msl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.Cons
 
 /// Whether an array-typed expression is a raw C array / pointer (storage & workgroup
 /// globals, and fields of layout structs) rather than a wrapper struct value.
-fn msl_array_raw(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
+fn msl_array_raw(m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bool {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Global(gid) => {
@@ -441,7 +441,7 @@ fn msl_array_raw(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
     }
 }
 
-fn msl_expr_is_pure(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
+fn msl_expr_is_pure(m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bool {
     // Cheap, side-effect-free shapes only: conversion repeats the expression per element.
     match m.exprs[e.index.to_u64()].kind {
         .Local(_) => true
@@ -462,7 +462,7 @@ fn msl_expr_is_pure(m: shader_ir.Module, e: shader_ir.ExprId) -> bool {
 /// representation (fields of layout-rule structs, storage/workgroup globals)
 /// when the target wants the other one (C9). No-op for non-arrays, matching
 /// representations, runtime-sized arrays, and effectful expressions.
-fn msl_emit_array_value(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, e: shader_ir.ExprId, target_ty: shader_ir.TypeId, want_raw: bool, mut w: Writer) {
+fn msl_emit_array_value(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, e: bgpu.ir.ExprId, target_ty: bgpu.ir.TypeId, want_raw: bool, mut w: Writer) {
     let an = match m.types[target_ty.index.to_u64()].kind {
         .Array { elem: _, len } => match len {
             .Some(n) => n,
@@ -495,7 +495,7 @@ fn msl_emit_array_value(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>
     }
 }
 
-fn msl_local_is_byref_param(f: shader_ir.Function, id: shader_ir.LocalId) -> bool {
+fn msl_local_is_byref_param(f: bgpu.ir.Function, id: bgpu.ir.LocalId) -> bool {
     match param_index_of(f, id) {
         .Some(pi) => f.params[pi.to_u64()].by_ref,
         .None => false,
@@ -519,11 +519,11 @@ fn msl_swizzle_chars(parts: Vec<u8>) -> str {
     out
 }
 
-fn msl_global_ident(m: shader_ir.Module, gid: shader_ir.GlobalId) -> str {
+fn msl_global_ident(m: bgpu.ir.Module, gid: bgpu.ir.GlobalId) -> str {
     mangle(m.globals[gid.index.to_u64()].name, .Msl)
 }
 
-fn msl_emit_res_params(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer, mut first: bool) {
+fn msl_emit_res_params(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer, mut first: bool) {
     for i in 0..m.globals.len() {
         if !needs.globals[i] { continue }
         let g = m.globals[i]
@@ -569,18 +569,18 @@ fn msl_emit_res_params(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Write
     }
 }
 
-fn msl_emit_res_args(m: shader_ir.Module, needs: shader_ir.Needs, first: bool, mut w: Writer) {
+fn msl_emit_res_args(m: bgpu.ir.Module, needs: bgpu.ir.Needs, first: bool, mut w: Writer) {
     let begun = !first
     for i in 0..m.globals.len() {
         if needs.globals[i] {
             if begun { w.push(", ") }
             begun = true
-            w.push(msl_global_ident(m, shader_ir.GlobalId { index: i.to_u32() }))
+            w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: i.to_u32() }))
         }
     }
 }
 
-fn msl_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn msl_call(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, func: bgpu.ir.FuncId, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     let cf = m.funcs[func.index.to_u64()]
     let is_entry = cf.stage is .Some(_)
     if is_entry {
@@ -600,7 +600,7 @@ fn msl_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_
     w.push(")")
 }
 
-pub fn msl_expr(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+pub fn msl_expr(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -681,7 +681,7 @@ pub fn msl_expr(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: sha
     }
 }
 
-fn msl_binary(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn msl_binary(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     let lhs_ty = m.exprs[lhs.index.to_u64()].ty
     let rhs_ty = m.exprs[rhs.index.to_u64()].ty
     match op {
@@ -756,7 +756,7 @@ fn msl_binary(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shade
     w.push(")")
 }
 
-fn msl_convert(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, value: shader_ir.ExprId, from: shader_ir.TypeId, to: shader_ir.TypeId, kind: shader_ir.ConvertKind, mut w: Writer) {
+fn msl_convert(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, value: bgpu.ir.ExprId, from: bgpu.ir.TypeId, to: bgpu.ir.TypeId, kind: bgpu.ir.ConvertKind, mut w: Writer) {
     if from == to {
         msl_expr(m, plans, f, value, mut w)
         return
@@ -814,7 +814,7 @@ fn msl_convert(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shad
     w.push(")")
 }
 
-fn msl_struct_ctor_args(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, sid: shader_ir.StructId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn msl_struct_ctor_args(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, sid: bgpu.ir.StructId, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     let plan = plans[sid.index.to_u64()]
     let sd = m.structs[sid.index.to_u64()]
     let k = 0u64
@@ -833,7 +833,7 @@ fn msl_struct_ctor_args(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>
     if plan.tail_pad > 0u32 { w.push("{0}") }
 }
 
-fn msl_construct(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn msl_construct(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     match kind {
         .Vector | .Matrix => {
             w.push(msl_type_name(m, result_ty))
@@ -872,7 +872,7 @@ fn msl_construct(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: sh
 
 // ── Intrinsics ───────────────────────────────────────────────────────────────
 
-fn msl_named_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+fn msl_named_call(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, name: str, args: Vec<bgpu.ir.ExprId>, from: u64, mut w: Writer) {
     w.push(name)
     w.push("(")
     let i = from
@@ -884,12 +884,12 @@ fn msl_named_call(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: s
     w.push(")")
 }
 
-fn msl_tex_sampler_idx(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+fn msl_tex_sampler_idx(m: bgpu.ir.Module, args: Vec<bgpu.ir.ExprId>) -> u64 {
     if args.len() >= 3u64 && type_is_sampler(m, m.exprs[args[1u64].index.to_u64()].ty) { return 1u64 }
     0u64
 }
 
-fn msl_emit_sampler(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, si: u64, mut w: Writer) {
+fn msl_emit_sampler(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, args: Vec<bgpu.ir.ExprId>, si: u64, mut w: Writer) {
     if si == 0u64 {
         w.push("metal::sampler()")
     } else {
@@ -897,7 +897,7 @@ fn msl_emit_sampler(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f:
     }
 }
 
-fn msl_emit_uv(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) -> u64 {
+fn msl_emit_uv(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, tex_ty: bgpu.ir.TypeId, args: Vec<bgpu.ir.ExprId>, ci: u64, mut w: Writer) -> u64 {
     // Returns 1 if an explicit layer argument was consumed after coords, else 0 and emits uv.
     let arrayed = type_tex_arrayed(m, tex_ty)
     let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
@@ -915,7 +915,7 @@ fn msl_emit_uv(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shad
     0u64
 }
 
-fn msl_emit_layer_arg(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, layer_idx: u64, mut w: Writer) {
+fn msl_emit_layer_arg(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, tex_ty: bgpu.ir.TypeId, args: Vec<bgpu.ir.ExprId>, ci: u64, layer_idx: u64, mut w: Writer) {
     let arrayed = type_tex_arrayed(m, tex_ty)
     if !arrayed { return }
     let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
@@ -930,7 +930,7 @@ fn msl_emit_layer_arg(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, 
     }
 }
 
-fn msl_intrinsic(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn msl_intrinsic(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, result_ty: bgpu.ir.TypeId, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     match which {
         .Abs => msl_named_call(m, plans, f, "metal::abs", args, 0u64, mut w),
         .Sign => msl_named_call(m, plans, f, "metal::sign", args, 0u64, mut w),
@@ -1125,7 +1125,7 @@ fn msl_intrinsic(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: sh
     let _ = result_ty
 }
 
-fn msl_atomic_fetch(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn msl_atomic_fetch(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, name: str, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     w.push(name)
     w.push("(&(")
     msl_expr(m, plans, f, args[0u64], mut w)
@@ -1136,7 +1136,7 @@ fn msl_atomic_fetch(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f:
 
 // ── Statements ───────────────────────────────────────────────────────────────
 
-fn msl_assign_op_text(op: shader_ir.AssignOp) -> str {
+fn msl_assign_op_text(op: bgpu.ir.AssignOp) -> str {
     match op {
         .Assign => "=".clone()
         .Add => "+=".clone()
@@ -1152,7 +1152,7 @@ fn msl_assign_op_text(op: shader_ir.AssignOp) -> str {
     }
 }
 
-fn msl_render_rem(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, target: shader_ir.ExprId, value: shader_ir.ExprId, ty: shader_ir.TypeId, mut w: Writer) {
+fn msl_render_rem(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, target: bgpu.ir.ExprId, value: bgpu.ir.ExprId, ty: bgpu.ir.TypeId, mut w: Writer) {
     let lane = type_lane(m, ty)
     let width = type_vec_width(m, ty)
     if lane == .F32 {
@@ -1186,7 +1186,7 @@ fn msl_render_rem(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: s
     }
 }
 
-fn msl_assign(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+fn msl_assign(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, target: bgpu.ir.ExprId, op: bgpu.ir.AssignOp, value: bgpu.ir.ExprId, mut w: Writer) {
     let tty = m.exprs[target.index.to_u64()].ty
     let vty = m.exprs[value.index.to_u64()].ty
     let tex = m.exprs[target.index.to_u64()]
@@ -1285,7 +1285,7 @@ fn msl_assign(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shade
     msl_expr(m, plans, f, value, mut w)
 }
 
-fn msl_partial(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+fn msl_partial(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -1310,7 +1310,7 @@ fn msl_partial(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shad
     }
 }
 
-fn msl_stmt(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+fn msl_stmt(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer, ind: u32) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -1438,7 +1438,7 @@ fn msl_stmt(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_
     }
 }
 
-fn msl_block(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+fn msl_block(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Function, b: bgpu.ir.BlockId, mut w: Writer, ind: u32) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts {
         msl_stmt(m, plans, f, s, mut w, ind)
@@ -1462,7 +1462,7 @@ fn msl_smoothstep_and_helpers(mut w: Writer) {
     w.push("inline int sh_atomic_cas(threadgroup atomic_int* p, int cmp, int val) { int e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n\n")
 }
 
-fn msl_raw_array_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+fn msl_raw_array_decl(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, name: str) -> str {
     match m.types[ty.index.to_u64()].kind {
         .Array { elem, len } => {
             match len {
@@ -1474,7 +1474,7 @@ fn msl_raw_array_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> s
     }
 }
 
-fn msl_struct_defs(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, needs: shader_ir.Needs, mut w: Writer) {
+fn msl_struct_defs(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, needs: bgpu.ir.Needs, mut w: Writer) {
     let needs2 = needs.clone()
     for i in 0..m.types.len() {
         match m.types[i].kind {
@@ -1519,7 +1519,7 @@ fn msl_struct_defs(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, nee
     }
 }
 
-fn msl_type_contains_struct(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn msl_type_contains_struct(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Struct(_) => true
         .Array { elem, len: _ } => msl_type_contains_struct(m, elem)
@@ -1528,7 +1528,7 @@ fn msl_type_contains_struct(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
 }
 
 /// Whether everything that `ty` is made of has been written out already.
-fn msl_is_there(m: shader_ir.Module, ty: shader_ir.TypeId, structs: Vec<bool>, arrays: Vec<bool>) -> bool {
+fn msl_is_there(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, structs: Vec<bool>, arrays: Vec<bool>) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Struct(sid) => structs[sid.index.to_u64()]
         .Array { elem: _, len } => len.is_none() || arrays[ty.index.to_u64()]
@@ -1537,7 +1537,7 @@ fn msl_is_there(m: shader_ir.Module, ty: shader_ir.TypeId, structs: Vec<bool>, a
 }
 
 /// Writes out the wrappers of all arrays whose elements are there by now and that were not written yet (`arrays`).
-fn msl_emit_array_wrappers(m: shader_ir.Module, structs: Vec<bool>, mut arrays: Vec<bool>, mut w: Writer) {
+fn msl_emit_array_wrappers(m: bgpu.ir.Module, structs: Vec<bool>, mut arrays: Vec<bool>, mut w: Writer) {
     let progress = true
     while progress {
         progress = false
@@ -1546,7 +1546,7 @@ fn msl_emit_array_wrappers(m: shader_ir.Module, structs: Vec<bool>, mut arrays: 
             match m.types[i].kind {
                 .Array { elem, len: .Some(n) } => {
                     if !msl_is_there(m, elem, structs, arrays) { continue }
-                    let wname = msl_array_wrapper_name(m, shader_ir.TypeId { index: i.to_u32() })
+                    let wname = msl_array_wrapper_name(m, bgpu.ir.TypeId { index: i.to_u32() })
                     let ed = msl_decl(m, elem, "inner")
                     w.push("struct ${wname} { ${ed}[${fmt_u32(n)}]; };\n")
                     arrays[i] = true
@@ -1558,7 +1558,7 @@ fn msl_emit_array_wrappers(m: shader_ir.Module, structs: Vec<bool>, mut arrays: 
     }
 }
 
-fn msl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn msl_const_defs(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.consts.len() {
         if !needs.consts[i] { continue }
         let c = m.consts[i]
@@ -1568,16 +1568,16 @@ fn msl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
     w.push("\n")
 }
 
-fn msl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+fn msl_is_entry_func(m: bgpu.ir.Module, fi: u32) -> bool {
     for e in m.entries {
         if e.func.index == fi { return true }
     }
     false
 }
 
-fn msl_emit_function(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, fi: u32, mut w: Writer) {
+fn msl_emit_function(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, fi: u32, mut w: Writer) {
     let f = m.funcs[fi.to_u64()]
-    let needs = compute_reachable(m, shader_ir.FuncId { index: fi })
+    let needs = compute_reachable(m, bgpu.ir.FuncId { index: fi })
     let rty = msl_type_name(m, f.result)
     let fname = if msl_is_entry_func(m, fi) { "sh_entry_${f.name}" } else { mangle(f.name, .Msl) }
     w.push("${rty} ${fname}(")
@@ -1606,12 +1606,12 @@ fn msl_attr_type(kind: u8, width: u32) -> str {
     "${base}${fmt_u32(width)}"
 }
 
-fn msl_attr_kind_of_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> u8 {
+fn msl_attr_kind_of_type(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u8 {
     let lane = type_lane(m, ty)
     if lane == .U32 { 1u8 } else if lane == .I32 { 2u8 } else { 0u8 }
 }
 
-fn msl_interp_attr(fld: shader_ir.FieldDef) -> str {
+fn msl_interp_attr(fld: bgpu.ir.FieldDef) -> str {
     match fld.interp {
         .Some(.Flat) => "flat".clone()
         .Some(.NoPerspective) => "center_no_perspective".clone()
@@ -1626,7 +1626,7 @@ fn msl_push_attr(mut locs: Vec<u32>, mut kinds: Vec<u8>, mut widths: Vec<u32>, l
     widths.push(width)
 }
 
-fn msl_entry_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+fn msl_entry_attr_locs(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function) -> Vec<u32> {
     let locs: Vec<u32> = []
     let kinds: Vec<u8> = []
     let widths: Vec<u32> = []
@@ -1656,7 +1656,7 @@ fn msl_entry_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_i
     locs
 }
 
-fn msl_attr_decode(m: shader_ir.Module, ty: shader_ir.TypeId, kind: u8, loc: u32) -> str {
+fn msl_attr_decode(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, kind: u8, loc: u32) -> str {
     let raw = "in._p2vs_location${fmt_u32(loc)}"
     if msl_attr_kind_of_type(m, ty) == kind { return raw }
     "${msl_type_name(m, ty)}(${raw})"
@@ -1679,7 +1679,7 @@ pub fn msl_vein_texture_slot(b: u32) -> u32 {
     if b >= 4u32 { b - 4u32 } else { b }
 }
 
-fn msl_res_sig_entry(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer, mut first: bool) {
+fn msl_res_sig_entry(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer, mut first: bool) {
     for i in 0..m.globals.len() {
         if !needs.globals[i] { continue }
         let g = m.globals[i]
@@ -1727,7 +1727,7 @@ fn msl_res_sig_entry(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer,
     }
 }
 
-fn msl_private_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn msl_private_locals(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.globals.len() {
         if !needs.globals[i] { continue }
         let g = m.globals[i]
@@ -1743,7 +1743,7 @@ fn msl_private_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer
     }
 }
 
-fn msl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+fn msl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -1781,7 +1781,7 @@ fn msl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
     }
 }
 
-fn msl_workgroup_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn msl_workgroup_locals(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.globals.len() {
         if !needs.globals[i] { continue }
         let g = m.globals[i]
@@ -1799,7 +1799,7 @@ fn msl_workgroup_locals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writ
     }
 }
 
-fn msl_struct_has_builtin(m: shader_ir.Module, sid: shader_ir.StructId, want: shader_ir.Builtin) -> bool {
+fn msl_struct_has_builtin(m: bgpu.ir.Module, sid: bgpu.ir.StructId, want: bgpu.ir.Builtin) -> bool {
     for fld in m.structs[sid.index.to_u64()].fields {
         if fld.builtin is .Some(b) {
             if b == want { return true }
@@ -1808,7 +1808,7 @@ fn msl_struct_has_builtin(m: shader_ir.Module, sid: shader_ir.StructId, want: sh
     false
 }
 
-fn msl_builtin_sig(b: shader_ir.Builtin, name: str) -> str {
+fn msl_builtin_sig(b: bgpu.ir.Builtin, name: str) -> str {
     match b {
         .GlobalInvocationId => "uint3 ${name} [[thread_position_in_grid]]".clone()
         .LocalInvocationId => "uint3 ${name} [[thread_position_in_threadgroup]]".clone()
@@ -1823,7 +1823,7 @@ fn msl_builtin_sig(b: shader_ir.Builtin, name: str) -> str {
     }
 }
 
-fn msl_builtin_type_name(b: shader_ir.Builtin) -> str {
+fn msl_builtin_type_name(b: bgpu.ir.Builtin) -> str {
     match b {
         .GlobalInvocationId | .LocalInvocationId | .WorkgroupId | .NumWorkgroups => "uint3".clone()
         .FragCoord => "float4".clone()
@@ -1832,7 +1832,7 @@ fn msl_builtin_type_name(b: shader_ir.Builtin) -> str {
     }
 }
 
-fn msl_builtin_arg(b: shader_ir.Builtin, name: str, to_ty: shader_ir.TypeId, m: shader_ir.Module) -> str {
+fn msl_builtin_arg(b: bgpu.ir.Builtin, name: str, to_ty: bgpu.ir.TypeId, m: bgpu.ir.Module) -> str {
     let bt = msl_builtin_type_name(b)
     let want = msl_type_name(m, to_ty)
     if bt == want { return name.clone() }
@@ -1842,7 +1842,7 @@ fn msl_builtin_arg(b: shader_ir.Builtin, name: str, to_ty: shader_ir.TypeId, m: 
     "${want}(${name})"
 }
 
-fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: u32, mut w: Writer) {
+fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32, mut w: Writer) {
     let e = m.entries[ei.to_u64()]
     let f = m.funcs[e.func.index.to_u64()]
     let needs = compute_reachable(m, e.func)
@@ -2005,14 +2005,14 @@ fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: 
                 w.push("    ${msl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args}")
                 for gi in res_ids {
                     w.push(", ")
-                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                    w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: gi }))
                 }
                 w.push(");\n")
             } else {
                 w.push("    ${impl_name}(${call_args}")
                 for gi in res_ids {
                     w.push(", ")
-                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                    w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: gi }))
                 }
                 w.push(");\n")
             }
@@ -2215,14 +2215,14 @@ fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: 
                 w.push("    ${msl_type_name(m, f.result)} _sh_r = ${impl_name}(${call_args}")
                 for gi in res_ids {
                     w.push(", ")
-                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                    w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: gi }))
                 }
                 w.push(");\n")
             } else {
                 w.push("    ${impl_name}(${call_args}")
                 for gi in res_ids {
                     w.push(", ")
-                    w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                    w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: gi }))
                 }
                 w.push(");\n")
             }
@@ -2316,7 +2316,7 @@ fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: 
             w.push("    ${impl_name}(${call_args}")
             for gi in res_ids {
                 w.push(", ")
-                w.push(msl_global_ident(m, shader_ir.GlobalId { index: gi }))
+                w.push(msl_global_ident(m, bgpu.ir.GlobalId { index: gi }))
             }
             w.push(");\n}\n\n")
         }
@@ -2327,28 +2327,28 @@ fn msl_emit_entry(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, ei: 
 
 /// Emit one Metal source module for every entry in `m`, computing struct layout plans
 /// automatically from the IR's canonical field offsets and sizes.
-pub fn emit_msl(m: shader_ir.Module) -> (str, Vec<shader_ir.Diagnostic>) {
-    emit_msl_with(m, shader_ir.HostAbi.vein_door())
+pub fn emit_msl(m: bgpu.ir.Module) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    emit_msl_with(m, bgpu.ir.HostAbi.vein_door())
 }
 
 /// Production MSL emission (C8-C14 wiring): ABI-rule structs (Std140/Std430/WgslUniform)
-/// get their plans from `shader_check.reconcile_msl` over the canonical
-/// `shader_check.compute_layout` offsets, and Packed structs are validated the same way.
+/// get their plans from `bgpu.check.reconcile_msl` over the canonical
+/// `bgpu.check.compute_layout` offsets, and Packed structs are validated the same way.
 /// Any error diagnostic fails closed with ("", diags) — fields are never silently shifted.
 /// Natural-rule structs keep their `auto_msl_plans` entries; `auto_msl_plans` itself stays
 /// public for existing callers/tests.
-pub fn emit_msl_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
+pub fn emit_msl_with(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (str, Vec<bgpu.ir.Diagnostic>) {
     let auto = auto_msl_plans(m)
-    let plans: Vec<shader_ir.MslStructPlan> = []
-    let diags: Vec<shader_ir.Diagnostic> = []
+    let plans: Vec<bgpu.ir.MslStructPlan> = []
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     for i in 0..m.structs.len() {
         let sd = m.structs[i]
-        let sid = shader_ir.StructId { index: i.to_u32() }
+        let sid = bgpu.ir.StructId { index: i.to_u32() }
         match sd.rule {
             .Std140 | .Std430 | .WgslUniform => {
-                let (canon, cdiags) = shader_check.compute_layout(m, sid, sd.rule)
+                let (canon, cdiags) = bgpu.check.compute_layout(m, sid, sd.rule)
                 for d in move cdiags { diags.push(move d) }
-                let (plan, rdiags) = shader_check.reconcile_msl(m, sid, canon)
+                let (plan, rdiags) = bgpu.check.reconcile_msl(m, sid, canon)
                 for d in move rdiags { diags.push(move d) }
                 plans.push(plan)
             }
@@ -2357,7 +2357,7 @@ pub fn emit_msl_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (str, Vec<s
                 // not run Metal buffer alignment reconciliation: Packed vertex structs are
                 // decoded attribute-by-attribute in `vsInput [[stage_in]]`, never bound as
                 // raw constant/device buffers.
-                let (_, cdiags) = shader_check.compute_layout(m, sid, sd.rule)
+                let (_, cdiags) = bgpu.check.compute_layout(m, sid, sd.rule)
                 for d in move cdiags { diags.push(move d) }
                 plans.push(auto[i].clone())
             }
@@ -2377,18 +2377,18 @@ pub fn emit_msl_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (str, Vec<s
 }
 
 /// Alias for [[emit_msl_planned]] for callers that already hold `MslStructPlan`s.
-pub fn emit_msl_with_plans(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>) -> (str, Vec<shader_ir.Diagnostic>) {
-    emit_msl_planned_with(m, plans, shader_ir.HostAbi.vein_door())
+pub fn emit_msl_with_plans(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    emit_msl_planned_with(m, plans, bgpu.ir.HostAbi.vein_door())
 }
 
-pub fn emit_msl_planned(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>) -> (str, Vec<shader_ir.Diagnostic>) {
-    emit_msl_planned_with(m, plans, shader_ir.HostAbi.vein_door())
+pub fn emit_msl_planned(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    emit_msl_planned_with(m, plans, bgpu.ir.HostAbi.vein_door())
 }
 
-pub fn emit_msl_planned_with(m: shader_ir.Module, plans: Vec<shader_ir.MslStructPlan>, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn emit_msl_planned_with(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, abi: bgpu.ir.HostAbi) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let use_plans = if plans.len() == m.structs.len() { plans } else { auto_msl_plans(m) }
-    let needs = shader_ir.Needs {
+    let needs = bgpu.ir.Needs {
         funcs: Vec.filled<bool>(m.funcs.len(), false),
         globals: Vec.filled<bool>(m.globals.len(), false),
         consts: Vec.filled<bool>(m.consts.len(), false),

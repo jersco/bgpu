@@ -104,7 +104,7 @@ fn ext_validate_spirv(name: str, words: Vec<u32>) -> bool needs { std.sys.Fs, st
 
 // ── Small shared assertion / lookup helpers ───────────────────────────────────
 
-fn ext_dump_diags(diags: [shader_ir.Diagnostic]) {
+fn ext_dump_diags(diags: [bgpu.ir.Diagnostic]) {
     for d in diags {
         if d.severity == .Error {
             dbg(d.message.clone())
@@ -114,16 +114,16 @@ fn ext_dump_diags(diags: [shader_ir.Diagnostic]) {
 
 /// First entry named `name`, or a sentinel entry (name `missing:<name>`) so the
 /// caller's exact-name assertion fails loudly instead of silently passing.
-fn ext_find_binding(entries: Vec<shader_ir.BindingEntry>, name: str) -> shader_ir.BindingEntry {
+fn ext_find_binding(entries: Vec<bgpu.ir.BindingEntry>, name: str) -> bgpu.ir.BindingEntry {
     for e in entries.clone() {
         if e.name == name {
             return e.clone()
         }
     }
-    shader_ir.BindingEntry {
+    bgpu.ir.BindingEntry {
         name: "missing:${name}",
         space: .Uniform,
-        ty: shader_ir.TypeId { index: 0u32 },
+        ty: bgpu.ir.TypeId { index: 0u32 },
     }
 }
 
@@ -174,28 +174,28 @@ namespace ext.pbr
 
 @derive(Copy)
 pub struct Vertex {
-    @gpu.location(0) pub pos: gpu.Vec3,
-    @gpu.location(1) pub normal: gpu.Vec3,
-    @gpu.location(2) pub uv: simd<f32, 2>,
+    @bgpu.location(0) pub pos: bgpu.Vec3,
+    @bgpu.location(1) pub normal: bgpu.Vec3,
+    @bgpu.location(2) pub uv: simd<f32, 2>,
 }
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub world_pos: gpu.Vec3,
-    @gpu.location(1) pub normal: gpu.Vec3,
-    @gpu.location(2) pub uv: simd<f32, 2>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub world_pos: bgpu.Vec3,
+    @bgpu.location(1) pub normal: bgpu.Vec3,
+    @bgpu.location(2) pub uv: simd<f32, 2>,
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 @derive(Copy)
 pub struct FrameUbo {
-    pub view_proj: gpu.Mat4,
-    pub light_view_proj: gpu.Mat4,
+    pub view_proj: bgpu.Mat4,
+    pub light_view_proj: bgpu.Mat4,
     pub cam_pos: simd<f32, 4>,
     pub sun_dir: simd<f32, 4>,
     pub sun_color: simd<f32, 4>,
@@ -212,60 +212,60 @@ pub struct SurfaceFxUniform {
 /// @vertex
 pub fn vs(
     v: Vertex,
-    @gpu.group(0) @gpu.binding(0) frame: FrameUbo,
+    @bgpu.group(0) @bgpu.binding(0) frame: FrameUbo,
 ) -> Varying {
-    let wp = gpu.v4(v.pos.x, v.pos.y, v.pos.z, 1.0)
-    let clip = gpu.Mat4.mul_vec4(frame.view_proj, wp)
+    let wp = bgpu.v4(v.pos.x, v.pos.y, v.pos.z, 1.0)
+    let clip = bgpu.Mat4.mul_vec4(frame.view_proj, wp)
     Varying { position: clip, world_pos: v.pos, normal: v.normal, uv: v.uv }
 }
 
 /// @fragment
 pub fn fs(
-    @gpu.group(0) @gpu.binding(0) frame: FrameUbo,
-    @gpu.group(0) @gpu.binding(1) albedo_tex: gpu.Tex2D,
-    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
-    @gpu.group(0) @gpu.binding(3) shadow_map: gpu.DepthTex2D,
-    @gpu.group(0) @gpu.binding(4) shadow_samp: gpu.DepthSampler,
-    @gpu.group(0) @gpu.binding(5) surface: SurfaceFxUniform,
+    @bgpu.group(0) @bgpu.binding(0) frame: FrameUbo,
+    @bgpu.group(0) @bgpu.binding(1) albedo_tex: bgpu.Tex2D,
+    @bgpu.group(0) @bgpu.binding(2) samp: bgpu.Sampler,
+    @bgpu.group(0) @bgpu.binding(3) shadow_map: bgpu.DepthTex2D,
+    @bgpu.group(0) @bgpu.binding(4) shadow_samp: bgpu.DepthSampler,
+    @bgpu.group(0) @bgpu.binding(5) surface: SurfaceFxUniform,
     v: Varying,
 ) -> FragOut {
-    if gpu.w(surface.fx) > 0.95 {
-        return FragOut { colour: gpu.v4s(0.0), cut: true }
+    if bgpu.w(surface.fx) > 0.95 {
+        return FragOut { colour: bgpu.v4s(0.0), cut: true }
     }
-    let base = gpu.sample_level(albedo_tex, samp, v.uv, 0.0)
+    let base = bgpu.sample_level(albedo_tex, samp, v.uv, 0.0)
     let n = v.normal.normalize()
-    let sun_dir = gpu.xyz(frame.sun_dir).normalize()
+    let sun_dir = bgpu.xyz(frame.sun_dir).normalize()
     let ndl = std.f32.max(n.dot(sun_dir), 0.0)
-    let view_dir = gpu.xyz(frame.cam_pos).sub(v.world_pos).normalize()
+    let view_dir = bgpu.xyz(frame.cam_pos).sub(v.world_pos).normalize()
     let half_dir = sun_dir.add(view_dir).normalize()
     let ndh = std.f32.max(n.dot(half_dir), 0.0)
     let spec = std.f32.pow(ndh, 32.0) * 0.35
-    let wp4 = gpu.v4(v.world_pos.x, v.world_pos.y, v.world_pos.z, 1.0)
-    let light_clip = gpu.Mat4.mul_vec4(frame.light_view_proj, wp4)
-    let lw = gpu.w(light_clip)
-    let suv = gpu.v2(
-        (gpu.x(light_clip) / lw) * 0.5 + 0.5,
-        (gpu.y(light_clip) / lw) * 0.5 + 0.5,
+    let wp4 = bgpu.v4(v.world_pos.x, v.world_pos.y, v.world_pos.z, 1.0)
+    let light_clip = bgpu.Mat4.mul_vec4(frame.light_view_proj, wp4)
+    let lw = bgpu.w(light_clip)
+    let suv = bgpu.v2(
+        (bgpu.x(light_clip) / lw) * 0.5 + 0.5,
+        (bgpu.y(light_clip) / lw) * 0.5 + 0.5,
     )
-    let sref = (gpu.z(light_clip) / lw) * 0.5 + 0.5 - gpu.y(frame.params) * 0.001
+    let sref = (bgpu.z(light_clip) / lw) * 0.5 + 0.5 - bgpu.y(frame.params) * 0.001
     let texel = 0.0009765625
-    let sh0 = gpu.sample_depth_compare(shadow_map, shadow_samp, suv, sref)
-    let sh1 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x + texel, suv.y), sref)
-    let sh2 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x, suv.y + texel), sref)
-    let sh3 = gpu.sample_depth_compare(shadow_map, shadow_samp, gpu.v2(suv.x - texel, suv.y - texel), sref)
+    let sh0 = bgpu.sample_depth_compare(shadow_map, shadow_samp, suv, sref)
+    let sh1 = bgpu.sample_depth_compare(shadow_map, shadow_samp, bgpu.v2(suv.x + texel, suv.y), sref)
+    let sh2 = bgpu.sample_depth_compare(shadow_map, shadow_samp, bgpu.v2(suv.x, suv.y + texel), sref)
+    let sh3 = bgpu.sample_depth_compare(shadow_map, shadow_samp, bgpu.v2(suv.x - texel, suv.y - texel), sref)
     let shadow = (sh0 + sh1 + sh2 + sh3) * 0.25
     let rim_amt = std.f32.pow(1.0 - std.f32.max(n.dot(view_dir), 0.0), 3.0)
     let lit = base * surface.tint * (0.15 + ndl * shadow)
         + frame.sun_color * spec * shadow
-        + surface.rim * rim_amt * gpu.w(surface.rim)
+        + surface.rim * rim_amt * bgpu.w(surface.rim)
     FragOut { colour: lit, cut: false }
 }
 """
 
 test "external pbr shadow surfacefx shader emits all five backends and passes real metal glslang spirv-val" {
     provide { std.sys.Host } {
-        let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "ext_pbr.shader.blood", text: T_EXT_PBR }]
-        let res = compile(files, shader_ir.HostAbi.generic())
+        let files: Vec<bgpu.front.SourceFile> = [bgpu.front.SourceFile { name: "ext_pbr.shader.blood", text: T_EXT_PBR }]
+        let res = compile(files, bgpu.ir.HostAbi.generic())
         ext_dump_diags(res.diagnostics.view_of())
         assert !has_errors(res.diagnostics.view_of())
 
@@ -278,8 +278,8 @@ test "external pbr shadow surfacefx shader emits all five backends and passes re
         assert res.wgsl.contains("@fragment")
         assert res.spirv_vertex.len() > 5u64
         assert res.spirv_fragment.len() > 5u64
-        assert shader_emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
-        assert shader_emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
+        assert bgpu.emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
+        assert bgpu.emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
         assert res.hlsl_vertex.contains("vs_main")
         assert res.hlsl_fragment.contains("fs_main")
 
@@ -337,30 +337,30 @@ pub struct Lamp {
 }
 
 pub struct ClusterCount {
-    pub count: gpu.AtomicU32
+    pub count: bgpu.AtomicU32
     pub first: u32
 }
 
-/// @compute @gpu.workgroup_size(64, 1, 1)
-pub fn cs(@gpu.builtin(global_invocation_id) gid: simd<u32, 3>,
-          @gpu.storage(read) @gpu.binding(0) lamps: [Lamp],
-          @gpu.storage(read_write) @gpu.binding(1) clusters: [ClusterCount],
-          @gpu.workgroup mut tile: [f32; 64],
-          @gpu.workgroup mut counter: gpu.AtomicU32) {
+/// @compute @bgpu.workgroup_size(64, 1, 1)
+pub fn cs(@bgpu.builtin(global_invocation_id) gid: simd<u32, 3>,
+          @bgpu.storage(read) @bgpu.binding(0) lamps: [Lamp],
+          @bgpu.storage(read_write) @bgpu.binding(1) clusters: [ClusterCount],
+          @bgpu.workgroup mut tile: [f32; 64],
+          @bgpu.workgroup mut counter: bgpu.AtomicU32) {
     let idx = gid.x
     tile[idx] = lamps[idx].radius
-    gpu.workgroup_barrier()
+    bgpu.workgroup_barrier()
     let slot = clusters[idx].count.add(1u32)
     clusters[idx].first = slot
-    gpu.storage_barrier()
+    bgpu.storage_barrier()
     counter.store(0u32)
 }
 """
 
 test "external compute shader emits all five backends and passes real metal glslang spirv-val" {
     provide { std.sys.Host } {
-        let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "ext_compute.shader.blood", text: T_EXT_COMPUTE }]
-        let res = compile(files, shader_ir.HostAbi.generic())
+        let files: Vec<bgpu.front.SourceFile> = [bgpu.front.SourceFile { name: "ext_compute.shader.blood", text: T_EXT_COMPUTE }]
+        let res = compile(files, bgpu.ir.HostAbi.generic())
         ext_dump_diags(res.diagnostics.view_of())
         assert !has_errors(res.diagnostics.view_of())
 
@@ -370,7 +370,7 @@ test "external compute shader emits all five backends and passes real metal glsl
         assert res.msl.contains("cs_main") || res.msl.contains("kernel void")
         assert res.wgsl.contains("@compute")
         assert res.spirv_compute.len() > 5u64
-        assert shader_emit.spirv_verify(res.spirv_compute.clone()).len() == 0u64
+        assert bgpu.emit.spirv_verify(res.spirv_compute.clone()).len() == 0u64
         assert res.hlsl_compute.contains("cs_main")
 
         // Reflection: only the two storage globals are bindings (workgroup excluded).
@@ -398,17 +398,17 @@ const T_EXT_DOOR: str = """
 namespace ext.door_demo
 
 @derive(Copy)
-pub struct Rec { @gpu.location(0) pub at: simd<f32, 4> }
+pub struct Rec { @bgpu.location(0) pub at: simd<f32, 4> }
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub uv: simd<f32, 2>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub uv: simd<f32, 2>,
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 @repr(C, nopad)
@@ -418,24 +418,24 @@ pub struct DoorU {
 }
 
 /// @vertex
-pub fn vs(r: Rec, @gpu.group(0) @gpu.binding(0) door: DoorU) -> Varying {
-    Varying { position: r.at * door.tint, uv: gpu.xy(r.at) }
+pub fn vs(r: Rec, @bgpu.group(0) @bgpu.binding(0) door: DoorU) -> Varying {
+    Varying { position: r.at * door.tint, uv: bgpu.xy(r.at) }
 }
 
 /// @fragment
 pub fn fs(
-    @gpu.group(0) @gpu.binding(4) tiles: gpu.Tex2DArray,
-    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
+    @bgpu.group(0) @bgpu.binding(4) tiles: bgpu.Tex2DArray,
+    @bgpu.group(0) @bgpu.binding(2) samp: bgpu.Sampler,
     v: Varying,
 ) -> FragOut {
-    let c = gpu.sample_level_layer(tiles, samp, v.uv, 2i32, 0.0)
+    let c = bgpu.sample_level_layer(tiles, samp, v.uv, 2i32, 0.0)
     FragOut { colour: c, cut: false }
 }
 """
 
 test "external vein door bundle keeps legacy wire format and passes real metal glslang" {
     provide { std.sys.Host } {
-        let (bundle, diags) = compile_vein_door([shader_front.SourceFile { name: "ext_door.shader.blood", text: T_EXT_DOOR }])
+        let (bundle, diags) = compile_vein_door([bgpu.front.SourceFile { name: "ext_door.shader.blood", text: T_EXT_DOOR }])
         ext_dump_diags(diags.view_of())
         assert !has_errors(diags.view_of())
 
@@ -473,39 +473,39 @@ pub struct Hour { pub sun: simd<f32, 4>, pub sky: simd<f32, 4> }
 pub struct Numbers { pub hour: Hour, pub lamps: [simd<f32, 4>; 40], pub many: simd<f32, 4> }
 
 @repr(C, nopad) @derive(Copy)
-pub struct Mark { @gpu.location(0) pub at: simd<f32, 4> }
+pub struct Mark { @bgpu.location(0) pub at: simd<f32, 4> }
 
 @derive(Copy)
-pub struct Varying { @gpu.builtin(position) pub position: simd<f32, 4>, @gpu.location(0) pub at: simd<f32, 2> }
+pub struct Varying { @bgpu.builtin(position) pub position: simd<f32, 4>, @bgpu.location(0) pub at: simd<f32, 2> }
 
 fn day(k: f32, hour: Hour, more: f32) -> f32 {
-    let both = gpu.x(hour.sun) * k
-    both + gpu.x(hour.sky) * more
+    let both = bgpu.x(hour.sun) * k
+    both + bgpu.x(hour.sky) * more
 }
-fn lamp(i: i32, numbers: Numbers) -> f32 { gpu.x(numbers.lamps[i]) + day(1.0, numbers.hour, 0.5) }
-fn paint(art: gpu.Tex2DArray, soft: gpu.Sampler, at: simd<f32, 2>, mut kept: [f32; 4]) -> simd<f32, 4> {
+fn lamp(i: i32, numbers: Numbers) -> f32 { bgpu.x(numbers.lamps[i]) + day(1.0, numbers.hour, 0.5) }
+fn paint(art: bgpu.Tex2DArray, soft: bgpu.Sampler, at: simd<f32, 2>, mut kept: [f32; 4]) -> simd<f32, 4> {
     kept[1] = 0.5
-    gpu.sample_level_layer(art, soft, at, 2i32, 0.0)
+    bgpu.sample_level_layer(art, soft, at, 2i32, 0.0)
 }
 /// Given two different things, so it stays a parameter.
-fn first(v: simd<f32, 4>) -> f32 { gpu.x(v) }
+fn first(v: simd<f32, 4>) -> f32 { bgpu.x(v) }
 
 /// @vertex
-pub fn vs(m: Mark, @gpu.group(0) @gpu.binding(0) door: gpu.Door) -> Varying {
-    Varying { position: gpu.door_place(door, gpu.xy(m.at)), at: gpu.zw(m.at) }
+pub fn vs(m: Mark, @bgpu.group(0) @bgpu.binding(0) door: bgpu.Door) -> Varying {
+    Varying { position: bgpu.door_place(door, bgpu.xy(m.at)), at: bgpu.zw(m.at) }
 }
 
 /// @fragment
-pub fn fs(v: Varying, @gpu.group(0) @gpu.binding(1) soft: gpu.Sampler, @gpu.group(0) @gpu.binding(3) numbers: Numbers, @gpu.group(0) @gpu.binding(4) art: gpu.Tex2DArray) -> simd<f32, 4> {
+pub fn fs(v: Varying, @bgpu.group(0) @bgpu.binding(1) soft: bgpu.Sampler, @bgpu.group(0) @bgpu.binding(3) numbers: Numbers, @bgpu.group(0) @bgpu.binding(4) art: bgpu.Tex2DArray) -> simd<f32, 4> {
     let kept: [f32; 4] = [0.0; 4]
     let c = paint(art, soft, v.at, mut kept)
-    c * gpu.v4s(lamp(3i32, numbers) + day(2.0, numbers.hour, kept[1]) + first(numbers.many) + first(numbers.lamps[2]))
+    c * bgpu.v4s(lamp(3i32, numbers) + day(2.0, numbers.hour, kept[1]) + first(numbers.many) + first(numbers.lamps[2]))
 }
 "#
 
 test "a binding that is handed on is no parameter: nothing of 40 lamps is copied for a call" {
     provide { std.sys.Host } {
-        let (bundle, diags) = compile_vein_door([shader_front.SourceFile { name: "ext_forward.blood", text: T_EXT_FORWARD }])
+        let (bundle, diags) = compile_vein_door([bgpu.front.SourceFile { name: "ext_forward.blood", text: T_EXT_FORWARD }])
         ext_dump_diags(diags.view_of())
         assert !has_errors(diags.view_of())
         let vs_glsl = ext_section(bundle.code.clone(), "--- vertex\n", "--- fragment\n")
@@ -532,11 +532,11 @@ test "external all 5 Wave-3 3D shaders compile to all 5 backends and pass metal,
         for name in names {
             let shader_src = ext_read_shader("shaders/${name}.blood")?
             assert shader_src.len() > 0u64
-            let files: Vec<shader_front.SourceFile> = [
-                shader_front.SourceFile { name: "shaders/common.blood", text: common_src.clone() },
-                shader_front.SourceFile { name: "shaders/${name}.blood", text: shader_src },
+            let files: Vec<bgpu.front.SourceFile> = [
+                bgpu.front.SourceFile { name: "shaders/common.blood", text: common_src.clone() },
+                bgpu.front.SourceFile { name: "shaders/${name}.blood", text: shader_src },
             ]
-            let res = compile(files, shader_ir.HostAbi.generic())
+            let res = compile(files, bgpu.ir.HostAbi.generic())
             ext_dump_diags(res.diagnostics.view_of())
             assert !has_errors(res.diagnostics.view_of())
 
@@ -552,8 +552,8 @@ test "external all 5 Wave-3 3D shaders compile to all 5 backends and pass metal,
             assert res.bindings.entries.len() > 0u64
 
             // Built-in SPIR-V structural verifier
-            assert shader_emit.spirv_verify(res.spirv_vertex.view_of()).len() == 0u64
-            assert shader_emit.spirv_verify(res.spirv_fragment.view_of()).len() == 0u64
+            assert bgpu.emit.spirv_verify(res.spirv_vertex.view_of()).len() == 0u64
+            assert bgpu.emit.spirv_verify(res.spirv_fragment.view_of()).len() == 0u64
 
             // Real external GPU validators (Apple Metal, Khronos glslangValidator, Khronos spirv-val)
             assert ext_validate_metal("w3_${name}", res.msl.clone())?

@@ -14,9 +14,9 @@
 /// reported (`picture<n>` for Vein textures, the raw global name for UBOs).
 /// With `glsl_stage_suffix_ubos == false` UBO names use the emitter's `_ubo`
 /// form instead.
-namespace shader_check
+namespace bgpu.check
 
-priv fn reflect_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+priv fn reflect_is_texture(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> bool {
     if tid.index >= m.types.len() { return false }
     match m.types[tid.index].kind {
         .Texture { .. } => true,
@@ -24,7 +24,7 @@ priv fn reflect_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
     }
 }
 
-priv fn reflect_is_sampler(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+priv fn reflect_is_sampler(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> bool {
     if tid.index >= m.types.len() { return false }
     match m.types[tid.index].kind {
         .Sampler { .. } => true,
@@ -32,7 +32,7 @@ priv fn reflect_is_sampler(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
     }
 }
 
-priv fn reflect_direct_struct(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+priv fn reflect_direct_struct(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> Option<bgpu.ir.StructId> {
     if tid.index >= m.types.len() { return .None }
     match m.types[tid.index].kind {
         .Struct(sid) => .Some(sid),
@@ -40,7 +40,7 @@ priv fn reflect_direct_struct(m: shader_ir.Module, tid: shader_ir.TypeId) -> Opt
     }
 }
 
-priv fn reflect_struct_of(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+priv fn reflect_struct_of(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> Option<bgpu.ir.StructId> {
     if tid.index >= m.types.len() { return .None }
     match m.types[tid.index].kind {
         .Struct(sid) => .Some(sid),
@@ -49,7 +49,7 @@ priv fn reflect_struct_of(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<
     }
 }
 
-priv fn reflect_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, space: shader_ir.Space) -> shader_ir.LayoutRule {
+priv fn reflect_effective_rule(m: bgpu.ir.Module, sid: bgpu.ir.StructId, space: bgpu.ir.Space) -> bgpu.ir.LayoutRule {
     if sid.index >= m.structs.len() { return .Std140 }
     let declared = m.structs[sid.index].rule
     if declared != .Natural { return declared }
@@ -59,17 +59,17 @@ priv fn reflect_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, spa
     }
 }
 
-priv fn reflect_msl_buffer_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+priv fn reflect_msl_buffer_slot(b: u32, abi: bgpu.ir.HostAbi) -> u32 {
     if !abi.msl_vein_slots { return b }
     if b == 0u32 { 2u32 } else if b == 3u32 { 3u32 } else if b == 2u32 { 5u32 } else { b }
 }
 
-priv fn reflect_msl_sampler_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+priv fn reflect_msl_sampler_slot(b: u32, abi: bgpu.ir.HostAbi) -> u32 {
     if !abi.msl_vein_slots { return b }
     if b == 1u32 { 0u32 } else if b == 2u32 { 1u32 } else { b }
 }
 
-priv fn reflect_msl_texture_slot(b: u32, abi: shader_ir.HostAbi) -> u32 {
+priv fn reflect_msl_texture_slot(b: u32, abi: bgpu.ir.HostAbi) -> u32 {
     if !abi.msl_vein_slots { return b }
     if b >= 4u32 { b - 4u32 } else { b }
 }
@@ -89,14 +89,14 @@ priv fn reflect_str_cmp(a: str, b: str) -> i32 {
     if a.len() == b.len() { 0i32 } else if a.len() < b.len() { -1i32 } else { 1i32 }
 }
 
-priv fn reflect_entry_less(a: shader_ir.BindingEntry, b: shader_ir.BindingEntry) -> bool {
+priv fn reflect_entry_less(a: bgpu.ir.BindingEntry, b: bgpu.ir.BindingEntry) -> bool {
     if a.group != b.group { return a.group < b.group }
     if a.binding != b.binding { return a.binding < b.binding }
     reflect_str_cmp(a.name.clone(), b.name.clone()) < 0i32
 }
 
-priv fn reflect_stage_suffix(m: shader_ir.Module, cg: shader_ir.CallGraph, gid: shader_ir.GlobalId) -> Option<str> {
-    let stages = Vec.new<shader_ir.Stage>()
+priv fn reflect_stage_suffix(m: bgpu.ir.Module, cg: bgpu.ir.CallGraph, gid: bgpu.ir.GlobalId) -> Option<str> {
+    let stages = Vec.new<bgpu.ir.Stage>()
     for e in m.entries {
         let needs = needs_of(m, cg, e.func)
         if gid.index < needs.globals.len() && needs.globals[gid.index] {
@@ -116,9 +116,9 @@ priv fn reflect_stage_suffix(m: shader_ir.Module, cg: shader_ir.CallGraph, gid: 
 }
 
 priv fn reflect_glsl_name(
-    m: shader_ir.Module,
-    g: shader_ir.Global,
-    abi: shader_ir.HostAbi,
+    m: bgpu.ir.Module,
+    g: bgpu.ir.Global,
+    abi: bgpu.ir.HostAbi,
     stage_suffix: Option<str>,
 ) -> str {
     let binding_num = match g.binding {
@@ -147,7 +147,7 @@ priv fn reflect_glsl_name(
 }
 
 // Resource class of an entry for collision detection: 1 = buffer, 2 = texture, 3 = sampler.
-priv fn reflect_entry_class(m: shader_ir.Module, e: shader_ir.BindingEntry) -> (u8, u32, str) {
+priv fn reflect_entry_class(m: bgpu.ir.Module, e: bgpu.ir.BindingEntry) -> (u8, u32, str) {
     match e.space {
         .Uniform | .Storage => (1u8, e.msl_buffer, "buffer".clone()),
         .Handle => {
@@ -165,9 +165,9 @@ priv fn reflect_entry_class(m: shader_ir.Module, e: shader_ir.BindingEntry) -> (
 /// `(group, binding, name)`. Layout diagnostics from `compute_layout` (e.g.
 /// bool-in-ABI) are forwarded, and any two globals landing on the same
 /// effective Metal slot within a resource class produce a collision error.
-pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.BindingTable, Vec<shader_ir.Diagnostic>) {
-    let diags = Vec.new<shader_ir.Diagnostic>()
-    let entries = Vec.new<shader_ir.BindingEntry>()
+pub fn reflect(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (bgpu.ir.BindingTable, Vec<bgpu.ir.Diagnostic>) {
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
+    let entries = Vec.new<bgpu.ir.BindingEntry>()
     let (cg, _) = build_call_graph(m)
     for gi in 0..m.globals.len() {
         let g = m.globals[gi]
@@ -180,7 +180,7 @@ pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.Bindin
             .Some(b) => (b.group, b.binding),
             .None => (0u32, 0u32),
         }
-        let gid = shader_ir.GlobalId { index: gi.to_u32() }
+        let gid = bgpu.ir.GlobalId { index: gi.to_u32() }
         let struct_opt = reflect_struct_of(m, g.ty)
         let layout_size: u32 = 0u32
         let layout_align: u32 = 0u32
@@ -208,7 +208,7 @@ pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.Bindin
             .None => {}
         }
         let glsl_name = reflect_glsl_name(m, g, abi, reflect_stage_suffix(m, cg, gid))
-        let ent = shader_ir.BindingEntry {
+        let ent = bgpu.ir.BindingEntry {
             name: g.name.clone(),
             space: g.space,
             group,
@@ -255,13 +255,13 @@ pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.Bindin
             if ca != 0u8 && ca == cb && sa == sb {
                 let an = entries[i].name.clone()
                 let bn = entries[j].name.clone()
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "MSL $na slot collision: globals `$an` and `$bn` both map to $na($sa)",
-                    shader_ir.Span {},
+                    bgpu.ir.Span {},
                 ))
             }
         }
     }
-    let table = shader_ir.BindingTable { entries }
+    let table = bgpu.ir.BindingTable { entries }
     (move table, move diags)
 }

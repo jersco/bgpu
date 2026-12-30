@@ -1,9 +1,9 @@
 /// WebGPU Shading Language backend.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── WGSL Type Spelling & Layout ──────────────────────────────────────────────
 
-pub fn wgsl_scalar_type(s: shader_ir.Scalar) -> str {
+pub fn wgsl_scalar_type(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "bool".clone()
         .F32 => "f32".clone()
@@ -12,12 +12,12 @@ pub fn wgsl_scalar_type(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn wgsl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+pub fn wgsl_vec_type(s: bgpu.ir.Scalar, width: u32) -> str {
     if width <= 1u32 { return wgsl_scalar_type(s) }
     "vec${fmt_u32(width)}<${wgsl_scalar_type(s)}>"
 }
 
-pub fn wgsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn wgsl_type_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "void".clone()
@@ -55,7 +55,7 @@ pub fn wgsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-pub fn wgsl_scalar_zero(s: shader_ir.Scalar) -> str {
+pub fn wgsl_scalar_zero(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "false".clone()
         .F32 => "0.0".clone()
@@ -64,7 +64,7 @@ pub fn wgsl_scalar_zero(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn wgsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn wgsl_zero(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "".clone()
@@ -79,7 +79,7 @@ pub fn wgsl_i32(x: i32) -> str {
     "${fmt_i32(x)}i"
 }
 
-pub fn wgsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+pub fn wgsl_const_value(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -162,7 +162,7 @@ pub fn wgsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir
     }
 }
 
-fn wgsl_const_scalar(cv: shader_ir.ConstValue) -> str {
+fn wgsl_const_scalar(cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -179,14 +179,14 @@ fn wu32(x: u32, a: u32) -> u32 {
     ((x + a - 1u32) / a) * a
 }
 
-fn wgsl_uniform_rule(r: shader_ir.LayoutRule) -> bool {
+fn wgsl_uniform_rule(r: bgpu.ir.LayoutRule) -> bool {
     match r {
         .Std140 | .WgslUniform => true
         _ => false
     }
 }
 
-fn wgsl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u32 {
+fn wgsl_nat_align(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, uniform: bool) -> u32 {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Scalar(.Bool) => 1u32
@@ -220,7 +220,7 @@ fn wgsl_nat_align(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u
 
 fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
 
-fn wgsl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u32 {
+fn wgsl_nat_size(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, uniform: bool) -> u32 {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Scalar(.Bool) => 1u32
@@ -260,7 +260,7 @@ fn wgsl_nat_size(m: shader_ir.Module, ty: shader_ir.TypeId, uniform: bool) -> u3
     }
 }
 
-fn wgsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn wgsl_struct_defs(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.structs.len() {
         if !needs.structs[i] { continue }
         let sd = m.structs[i]
@@ -306,7 +306,7 @@ fn wgsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) 
 
 // ── Module Scope Globals & Consts ────────────────────────────────────────────
 
-fn wgsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn wgsl_globals(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.consts.len() {
         if !needs.consts[i] { continue }
         let c = m.consts[i]
@@ -317,7 +317,7 @@ fn wgsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
         if !needs.globals[i] { continue }
         let g = m.globals[i]
         let name = mangle(g.name, .Wgsl)
-        let b = match g.binding { .Some(x) => x, .None => shader_ir.Binding { group: 0u32, binding: i.to_u32() } }
+        let b = match g.binding { .Some(x) => x, .None => bgpu.ir.Binding { group: 0u32, binding: i.to_u32() } }
         let ga = "@group(${fmt_u32(b.group)}) @binding(${fmt_u32(b.binding)})"
         match g.space {
             .Uniform => {
@@ -353,7 +353,7 @@ fn wgsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
     w.push("\n")
 }
 
-fn wgsl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+fn wgsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -423,7 +423,7 @@ fn wgsl_swizzle_chars(parts: Vec<u8>) -> str {
     out
 }
 
-fn wgsl_local(m: shader_ir.Module, f: shader_ir.Function, id: shader_ir.LocalId, mut w: Writer) {
+fn wgsl_local(m: bgpu.ir.Module, f: bgpu.ir.Function, id: bgpu.ir.LocalId, mut w: Writer) {
     let name = mangle(local_name_raw(f, id), .Wgsl)
     let byref = match param_index_of(f, id) {
         .Some(pi) => f.params[pi.to_u64()].by_ref,
@@ -436,7 +436,7 @@ fn wgsl_local(m: shader_ir.Module, f: shader_ir.Function, id: shader_ir.LocalId,
     }
 }
 
-fn wgsl_emit_arg_by_ref(m: shader_ir.Module, f: shader_ir.Function, arg: shader_ir.ExprId, mut w: Writer) {
+fn wgsl_emit_arg_by_ref(m: bgpu.ir.Module, f: bgpu.ir.Function, arg: bgpu.ir.ExprId, mut w: Writer) {
     let ae = m.exprs[arg.index.to_u64()]
     match ae.kind {
         .Local(id) => {
@@ -459,7 +459,7 @@ fn wgsl_emit_arg_by_ref(m: shader_ir.Module, f: shader_ir.Function, arg: shader_
     }
 }
 
-fn wgsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn wgsl_call(m: bgpu.ir.Module, f: bgpu.ir.Function, func: bgpu.ir.FuncId, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     let cf = m.funcs[func.index.to_u64()]
     if cf.stage is .Some(_) {
         w.push("sh_entry_${cf.name}")
@@ -481,7 +481,7 @@ fn wgsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId,
     w.push(")")
 }
 
-pub fn wgsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+pub fn wgsl_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -559,7 +559,7 @@ pub fn wgsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId
     }
 }
 
-fn wgsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn wgsl_binary(m: bgpu.ir.Module, f: bgpu.ir.Function, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     let lhs_ty = m.exprs[lhs.index.to_u64()].ty
     let rhs_ty = m.exprs[rhs.index.to_u64()].ty
     if op == .Shl || op == .Shr {
@@ -606,7 +606,7 @@ fn wgsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, 
     let _ = result_ty
 }
 
-fn wgsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn wgsl_construct(m: bgpu.ir.Module, f: bgpu.ir.Function, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     match kind {
         .Vector | .Matrix | .Array => {
             w.push(wgsl_type_name(m, result_ty))
@@ -633,7 +633,7 @@ fn wgsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.Co
     }
 }
 
-fn wgsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+fn wgsl_named_call(m: bgpu.ir.Module, f: bgpu.ir.Function, name: str, args: Vec<bgpu.ir.ExprId>, from: u64, mut w: Writer) {
     w.push(name)
     w.push("(")
     let i = from
@@ -645,12 +645,12 @@ fn wgsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: 
     w.push(")")
 }
 
-fn wgsl_tex_sampler_idx(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+fn wgsl_tex_sampler_idx(m: bgpu.ir.Module, args: Vec<bgpu.ir.ExprId>) -> u64 {
     if args.len() >= 3u64 && type_is_sampler(m, m.exprs[args[1u64].index.to_u64()].ty) { return 1u64 }
     0u64
 }
 
-fn wgsl_emit_uv_and_layer(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+fn wgsl_emit_uv_and_layer(m: bgpu.ir.Module, f: bgpu.ir.Function, tex_ty: bgpu.ir.TypeId, args: Vec<bgpu.ir.ExprId>, ci: u64, mut w: Writer) {
     let arrayed = type_tex_arrayed(m, tex_ty)
     let cw = type_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
     if arrayed {
@@ -675,13 +675,13 @@ fn wgsl_emit_uv_and_layer(m: shader_ir.Module, f: shader_ir.Function, tex_ty: sh
     }
 }
 
-fn wgsl_smoothstep_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+fn wgsl_smoothstep_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let w = type_vec_width(m, ty)
     if w <= 1u32 { return "sh_smoothstep_f32".clone() }
     "sh_smoothstep_v${fmt_u32(w)}f"
 }
 
-fn wgsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn wgsl_intrinsic(m: bgpu.ir.Module, f: bgpu.ir.Function, result_ty: bgpu.ir.TypeId, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     match which {
         .Abs => wgsl_named_call(m, f, "abs", args, 0u64, mut w),
         .Sign => wgsl_named_call(m, f, "sign", args, 0u64, mut w),
@@ -866,7 +866,7 @@ fn wgsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_
     }
 }
 
-fn wgsl_atomic_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn wgsl_atomic_call(m: bgpu.ir.Module, f: bgpu.ir.Function, name: str, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     w.push(name)
     w.push("(&")
     wgsl_expr(m, f, args[0u64], mut w)
@@ -877,7 +877,7 @@ fn wgsl_atomic_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args:
 
 // ── Statements ───────────────────────────────────────────────────────────────
 
-fn wgsl_assign_op_text(op: shader_ir.AssignOp) -> str {
+fn wgsl_assign_op_text(op: bgpu.ir.AssignOp) -> str {
     match op {
         .Assign => "=".clone()
         .Add => "+=".clone()
@@ -893,7 +893,7 @@ fn wgsl_assign_op_text(op: shader_ir.AssignOp) -> str {
     }
 }
 
-fn wgsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+fn wgsl_assign(m: bgpu.ir.Module, f: bgpu.ir.Function, target: bgpu.ir.ExprId, op: bgpu.ir.AssignOp, value: bgpu.ir.ExprId, mut w: Writer) {
     let tty = m.exprs[target.index.to_u64()].ty
     let vty = m.exprs[value.index.to_u64()].ty
     let tex = m.exprs[target.index.to_u64()]
@@ -966,7 +966,7 @@ fn wgsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.Exp
     let _ = tty
 }
 
-fn wgsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+fn wgsl_partial(m: bgpu.ir.Module, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -991,7 +991,7 @@ fn wgsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId,
     }
 }
 
-fn wgsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
+fn wgsl_block_terminates(m: bgpu.ir.Module, b: bgpu.ir.BlockId) -> bool {
     let blk = m.blocks[b.index.to_u64()]
     if blk.stmts.len() == 0u64 { return false }
     let last = m.stmts[blk.stmts[blk.stmts.len() - 1u64].index.to_u64()]
@@ -1007,7 +1007,7 @@ fn wgsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
     }
 }
 
-fn wgsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+fn wgsl_stmt(m: bgpu.ir.Module, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer, ind: u32) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -1135,21 +1135,21 @@ fn wgsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mu
     }
 }
 
-fn wgsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+fn wgsl_block(m: bgpu.ir.Module, f: bgpu.ir.Function, b: bgpu.ir.BlockId, mut w: Writer, ind: u32) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts {
         wgsl_stmt(m, f, s, mut w, ind)
     }
 }
 
-fn wgsl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+fn wgsl_is_entry_func(m: bgpu.ir.Module, fi: u32) -> bool {
     for e in m.entries {
         if e.func.index == fi { return true }
     }
     false
 }
 
-fn wgsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
+fn wgsl_emit_function(m: bgpu.ir.Module, fi: u32, mut w: Writer) {
     let f = m.funcs[fi.to_u64()]
     let fname = if wgsl_is_entry_func(m, fi) { "sh_entry_${f.name}" } else { mangle(f.name, .Wgsl) }
     w.push("fn ${fname}(")
@@ -1177,7 +1177,7 @@ fn wgsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
 
 // ── Entry Point Wrappers ─────────────────────────────────────────────────────
 
-fn wgsl_builtin_sig(b: shader_ir.Builtin, name: str) -> str {
+fn wgsl_builtin_sig(b: bgpu.ir.Builtin, name: str) -> str {
     match b {
         .GlobalInvocationId => "@builtin(global_invocation_id) ${name}: vec3<u32>".clone()
         .LocalInvocationId => "@builtin(local_invocation_id) ${name}: vec3<u32>".clone()
@@ -1198,23 +1198,23 @@ fn wgsl_attr_type(kind: u8, width: u32) -> str {
     "vec${fmt_u32(width)}<${base}>"
 }
 
-fn wgsl_attr_kind_of_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> u8 {
+fn wgsl_attr_kind_of_type(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u8 {
     let lane = type_lane(m, ty)
     if lane == .U32 { 1u8 } else if lane == .I32 { 2u8 } else { 0u8 }
 }
 
-fn wgsl_attr_decode(m: shader_ir.Module, ty: shader_ir.TypeId, kind: u8, loc: u32) -> str {
+fn wgsl_attr_decode(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, kind: u8, loc: u32) -> str {
     let raw = "_sh_in._p2vs_location${fmt_u32(loc)}"
     if wgsl_attr_kind_of_type(m, ty) == kind { return raw }
     "${wgsl_type_name(m, ty)}(${raw})"
 }
 
-fn wgsl_needs_flat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn wgsl_needs_flat(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     let lane = type_lane(m, ty)
     lane == .I32 || lane == .U32
 }
 
-fn wgsl_interp_attr(m: shader_ir.Module, fld: shader_ir.FieldDef) -> str {
+fn wgsl_interp_attr(m: bgpu.ir.Module, fld: bgpu.ir.FieldDef) -> str {
     match fld.interp {
         .Some(.Flat) => " @interpolate(flat)".clone()
         .Some(.NoPerspective) => " @interpolate(linear)".clone()
@@ -1222,7 +1222,7 @@ fn wgsl_interp_attr(m: shader_ir.Module, fld: shader_ir.FieldDef) -> str {
     }
 }
 
-fn wgsl_collect_attrs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+fn wgsl_collect_attrs(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function) -> Vec<u32> {
     let locs: Vec<u32> = []
     let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, true) }
     let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => entry_struct_by_flag(m, f, false) }
@@ -1244,14 +1244,14 @@ fn wgsl_collect_attrs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir
     locs
 }
 
-fn wgsl_entry_io_name(e: shader_ir.EntryPoint, which: str) -> str {
+fn wgsl_entry_io_name(e: bgpu.ir.EntryPoint, which: str) -> str {
     if e.name == "vs" || e.name == "fs" || e.name == "cs" {
         return "${e.name}${which}"
     }
     "${e.name}${which}"
 }
 
-fn wgsl_emit_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+fn wgsl_emit_entry(m: bgpu.ir.Module, ei: u32, mut w: Writer) {
     let e = m.entries[ei.to_u64()]
     let f = m.funcs[e.func.index.to_u64()]
     let impl_name = "sh_entry_${f.name}"
@@ -1702,14 +1702,14 @@ fn wgsl_emit_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
 
 // ── WGSL Switch Default Check (C10) ──────────────────────────────────────────
 
-fn wgsl_check_switch_block(m: shader_ir.Module, b: shader_ir.BlockId, mut diags: Vec<shader_ir.Diagnostic>) {
+fn wgsl_check_switch_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts {
         wgsl_check_switch_stmt(m, s, mut diags)
     }
 }
 
-fn wgsl_check_switch_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut diags: Vec<shader_ir.Diagnostic>) {
+fn wgsl_check_switch_stmt(m: bgpu.ir.Module, s: bgpu.ir.StmtId, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Switch { scrutinee: _, cases } => {
@@ -1719,7 +1719,7 @@ fn wgsl_check_switch_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut diags: V
                 wgsl_check_switch_block(m, c.body, mut diags)
             }
             if !has_default {
-                diags.push(shader_ir.diag_err("WGSL switch requires a default case", st.span))
+                diags.push(bgpu.ir.diag_err("WGSL switch requires a default case", st.span))
             }
         }
         .If { cond: _, then_, else_ } => {
@@ -1740,9 +1740,9 @@ fn wgsl_check_switch_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut diags: V
 
 /// Emit a single WGSL module containing every entry point (`@vertex`, `@fragment`, `@compute`),
 /// reachable structs/consts/globals/helpers, and synthesized stage IO structs.
-pub fn emit_wgsl(m: shader_ir.Module) -> (str, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
-    let needs = shader_ir.Needs {
+pub fn emit_wgsl(m: bgpu.ir.Module) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
+    let needs = bgpu.ir.Needs {
         funcs: Vec.filled<bool>(m.funcs.len(), false),
         globals: Vec.filled<bool>(m.globals.len(), false),
         consts: Vec.filled<bool>(m.consts.len(), false),

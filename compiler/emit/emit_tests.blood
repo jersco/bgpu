@@ -1,219 +1,219 @@
 /// Unit tests, realistic IR module builders, and real Metal-compiler validation for shader_emit.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── Small IR Builder Helpers ─────────────────────────────────────────────────
 
-fn t_bool(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.Bool)) }
-fn t_f32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.F32)) }
-fn t_i32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.I32)) }
-fn t_u32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.U32)) }
-fn t_v2f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
-fn t_v3f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 3u8 }) }
-fn t_v4f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
-fn t_v3u(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .U32, width: 3u8 }) }
-fn t_arr(mut m: shader_ir.Module, elem: shader_ir.TypeId, n: u32) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.Some(n) })
+fn t_bool(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.Bool)) }
+fn t_f32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.F32)) }
+fn t_i32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.I32)) }
+fn t_u32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.U32)) }
+fn t_v2f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
+fn t_v3f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 3u8 }) }
+fn t_v4f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
+fn t_v3u(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .U32, width: 3u8 }) }
+fn t_arr(mut m: bgpu.ir.Module, elem: bgpu.ir.TypeId, n: u32) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Array { elem, len: Option.Some(n) })
 }
-fn t_arr_dyn(mut m: shader_ir.Module, elem: shader_ir.TypeId) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.None })
+fn t_arr_dyn(mut m: bgpu.ir.Module, elem: bgpu.ir.TypeId) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Array { elem, len: Option.None })
 }
-fn t_struct_t(mut m: shader_ir.Module, sid: shader_ir.StructId) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Struct(sid))
+fn t_struct_t(mut m: bgpu.ir.Module, sid: bgpu.ir.StructId) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Struct(sid))
 }
-fn t_atomic(mut m: shader_ir.Module, s: shader_ir.Scalar) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Atomic(s))
+fn t_atomic(mut m: bgpu.ir.Module, s: bgpu.ir.Scalar) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Atomic(s))
 }
-fn t_tex2d(mut m: shader_ir.Module, arrayed: bool) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Texture { dim: .D2, arrayed, depth: false, sampled: true })
+fn t_tex2d(mut m: bgpu.ir.Module, arrayed: bool) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Texture { dim: .D2, arrayed, depth: false, sampled: true })
 }
-fn t_sampler(mut m: shader_ir.Module) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Sampler { comparison: false })
-}
-
-fn ex(mut m: shader_ir.Module, kind: shader_ir.ExprKind, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: kind.clone(), ty, span: shader_ir.Span {} })
-}
-fn st(mut m: shader_ir.Module, kind: shader_ir.StmtKind) -> shader_ir.StmtId {
-    m.add_stmt(shader_ir.Stmt { kind: kind.clone(), span: shader_ir.Span {} })
-}
-fn blk(mut m: shader_ir.Module, stmts: [shader_ir.StmtId]) -> shader_ir.BlockId {
-    m.add_block(shader_ir.Block { stmts: stmts.to_vec(), span: shader_ir.Span {} })
+fn t_sampler(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Sampler { comparison: false })
 }
 
-fn lit_f(mut m: shader_ir.Module, x: f32) -> shader_ir.ExprId {
+fn ex(mut m: bgpu.ir.Module, kind: bgpu.ir.ExprKind, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: kind.clone(), ty, span: bgpu.ir.Span {} })
+}
+fn st(mut m: bgpu.ir.Module, kind: bgpu.ir.StmtKind) -> bgpu.ir.StmtId {
+    m.add_stmt(bgpu.ir.Stmt { kind: kind.clone(), span: bgpu.ir.Span {} })
+}
+fn blk(mut m: bgpu.ir.Module, stmts: [bgpu.ir.StmtId]) -> bgpu.ir.BlockId {
+    m.add_block(bgpu.ir.Block { stmts: stmts.to_vec(), span: bgpu.ir.Span {} })
+}
+
+fn lit_f(mut m: bgpu.ir.Module, x: f32) -> bgpu.ir.ExprId {
     let ty = t_f32(mut m)
-    ex(mut m, shader_ir.ExprKind.Literal(.F32(x)), ty)
+    ex(mut m, bgpu.ir.ExprKind.Literal(.F32(x)), ty)
 }
-fn lit_u(mut m: shader_ir.Module, x: u32) -> shader_ir.ExprId {
+fn lit_u(mut m: bgpu.ir.Module, x: u32) -> bgpu.ir.ExprId {
     let ty = t_u32(mut m)
-    ex(mut m, shader_ir.ExprKind.Literal(.U32(x)), ty)
+    ex(mut m, bgpu.ir.ExprKind.Literal(.U32(x)), ty)
 }
-fn lit_i(mut m: shader_ir.Module, x: i32) -> shader_ir.ExprId {
+fn lit_i(mut m: bgpu.ir.Module, x: i32) -> bgpu.ir.ExprId {
     let ty = t_i32(mut m)
-    ex(mut m, shader_ir.ExprKind.Literal(.I32(x)), ty)
+    ex(mut m, bgpu.ir.ExprKind.Literal(.I32(x)), ty)
 }
-fn lit_b(mut m: shader_ir.Module, b: bool) -> shader_ir.ExprId {
+fn lit_b(mut m: bgpu.ir.Module, b: bool) -> bgpu.ir.ExprId {
     let ty = t_bool(mut m)
-    ex(mut m, shader_ir.ExprKind.Literal(.Bool(b)), ty)
+    ex(mut m, bgpu.ir.ExprKind.Literal(.Bool(b)), ty)
 }
-fn ex_local(mut m: shader_ir.Module, id: shader_ir.LocalId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Local(id), ty)
+fn ex_local(mut m: bgpu.ir.Module, id: bgpu.ir.LocalId, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Local(id), ty)
 }
-fn ex_global(mut m: shader_ir.Module, gid: shader_ir.GlobalId) -> shader_ir.ExprId {
+fn ex_global(mut m: bgpu.ir.Module, gid: bgpu.ir.GlobalId) -> bgpu.ir.ExprId {
     let ty = m.globals[gid.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Global(gid), ty)
+    ex(mut m, bgpu.ir.ExprKind.Global(gid), ty)
 }
-fn ex_const(mut m: shader_ir.Module, cid: shader_ir.ConstId) -> shader_ir.ExprId {
+fn ex_const(mut m: bgpu.ir.Module, cid: bgpu.ir.ConstId) -> bgpu.ir.ExprId {
     let ty = m.consts[cid.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Const(cid), ty)
+    ex(mut m, bgpu.ir.ExprKind.Const(cid), ty)
 }
-fn ex_zero(mut m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Zero, ty)
+fn ex_zero(mut m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Zero, ty)
 }
-fn ex_field(mut m: shader_ir.Module, base: shader_ir.ExprId, field: u32) -> shader_ir.ExprId {
+fn ex_field(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, field: u32) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let bsid = match m.types[bty.index.to_u64()].kind {
         .Struct(sid) => sid
-        _ => shader_ir.StructId { index: 0u32 },
+        _ => bgpu.ir.StructId { index: 0u32 },
     }
     let ty = m.structs[bsid.index.to_u64()].fields[field.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Field { base, field }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Field { base, field }, ty)
 }
-fn ex_swz1(mut m: shader_ir.Module, base: shader_ir.ExprId, p: u8) -> shader_ir.ExprId {
+fn ex_swz1(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, p: u8) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let lane = match m.types[bty.index.to_u64()].kind {
         .Vec { lane, .. } => lane,
         .Scalar(s) => s,
-        _ => shader_ir.Scalar.F32,
+        _ => bgpu.ir.Scalar.F32,
     }
-    let ty = m.add_type(shader_ir.TypeKind.Scalar(lane))
+    let ty = m.add_type(bgpu.ir.TypeKind.Scalar(lane))
     let parts = Vec.new<u8>()
     parts.push(p)
-    ex(mut m, shader_ir.ExprKind.Swizzle { base, parts }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Swizzle { base, parts }, ty)
 }
-fn ex_swz2(mut m: shader_ir.Module, base: shader_ir.ExprId, p0: u8, p1: u8) -> shader_ir.ExprId {
+fn ex_swz2(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, p0: u8, p1: u8) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let lane = match m.types[bty.index.to_u64()].kind {
         .Vec { lane, .. } => lane,
         .Scalar(s) => s,
-        _ => shader_ir.Scalar.F32,
+        _ => bgpu.ir.Scalar.F32,
     }
-    let ty = m.add_type(shader_ir.TypeKind.Vec { lane, width: 2u8 })
+    let ty = m.add_type(bgpu.ir.TypeKind.Vec { lane, width: 2u8 })
     let parts = Vec.new<u8>()
     parts.push(p0)
     parts.push(p1)
-    ex(mut m, shader_ir.ExprKind.Swizzle { base, parts }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Swizzle { base, parts }, ty)
 }
-fn ex_swz3(mut m: shader_ir.Module, base: shader_ir.ExprId, p0: u8, p1: u8, p2: u8) -> shader_ir.ExprId {
+fn ex_swz3(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, p0: u8, p1: u8, p2: u8) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let lane = match m.types[bty.index.to_u64()].kind {
         .Vec { lane, .. } => lane,
         .Scalar(s) => s,
-        _ => shader_ir.Scalar.F32,
+        _ => bgpu.ir.Scalar.F32,
     }
-    let ty = m.add_type(shader_ir.TypeKind.Vec { lane, width: 3u8 })
+    let ty = m.add_type(bgpu.ir.TypeKind.Vec { lane, width: 3u8 })
     let parts = Vec.new<u8>()
     parts.push(p0)
     parts.push(p1)
     parts.push(p2)
-    ex(mut m, shader_ir.ExprKind.Swizzle { base, parts }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Swizzle { base, parts }, ty)
 }
-fn ex_index(mut m: shader_ir.Module, base: shader_ir.ExprId, index: shader_ir.ExprId) -> shader_ir.ExprId {
+fn ex_index(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, index: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let ty = match m.types[bty.index.to_u64()].kind {
         .Array { elem, .. } => elem,
-        .Vec { lane, .. } => m.add_type(shader_ir.TypeKind.Scalar(lane)),
-        .Mat { rows, lane, .. } => m.add_type(shader_ir.TypeKind.Vec { lane, width: rows }),
+        .Vec { lane, .. } => m.add_type(bgpu.ir.TypeKind.Scalar(lane)),
+        .Mat { rows, lane, .. } => m.add_type(bgpu.ir.TypeKind.Vec { lane, width: rows }),
         _ => bty,
     }
-    ex(mut m, shader_ir.ExprKind.Index { base, index }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Index { base, index }, ty)
 }
-fn bin_op(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Binary { op, lhs, rhs }, ty)
+fn bin_op(mut m: bgpu.ir.Module, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Binary { op, lhs, rhs }, ty)
 }
-fn arith(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId) -> shader_ir.ExprId {
+fn arith(mut m: bgpu.ir.Module, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = m.exprs[lhs.index.to_u64()].ty
     bin_op(mut m, op, lhs, rhs, ty)
 }
-fn cmp_op(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId) -> shader_ir.ExprId {
+fn cmp_op(mut m: bgpu.ir.Module, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = t_bool(mut m)
     bin_op(mut m, op, lhs, rhs, ty)
 }
-fn ex_neg(mut m: shader_ir.Module, value: shader_ir.ExprId) -> shader_ir.ExprId {
+fn ex_neg(mut m: bgpu.ir.Module, value: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = m.exprs[value.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Unary { op: .Neg, value }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Unary { op: .Neg, value }, ty)
 }
-fn ex_not(mut m: shader_ir.Module, value: shader_ir.ExprId) -> shader_ir.ExprId {
+fn ex_not(mut m: bgpu.ir.Module, value: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = t_bool(mut m)
-    ex(mut m, shader_ir.ExprKind.Unary { op: .Not, value }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Unary { op: .Not, value }, ty)
 }
-fn ex_select(mut m: shader_ir.Module, cond: shader_ir.ExprId, accept: shader_ir.ExprId, reject: shader_ir.ExprId) -> shader_ir.ExprId {
+fn ex_select(mut m: bgpu.ir.Module, cond: bgpu.ir.ExprId, accept: bgpu.ir.ExprId, reject: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = m.exprs[accept.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Select { cond, accept, reject }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Select { cond, accept, reject }, ty)
 }
-fn ex_conv(mut m: shader_ir.Module, value: shader_ir.ExprId, to: shader_ir.TypeId) -> shader_ir.ExprId {
+fn ex_conv(mut m: bgpu.ir.Module, value: bgpu.ir.ExprId, to: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
     let from = m.exprs[value.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Convert { value, from, kind: .Convert }, to)
+    ex(mut m, bgpu.ir.ExprKind.Convert { value, from, kind: .Convert }, to)
 }
-fn ex_bitcast(mut m: shader_ir.Module, value: shader_ir.ExprId, to: shader_ir.TypeId) -> shader_ir.ExprId {
+fn ex_bitcast(mut m: bgpu.ir.Module, value: bgpu.ir.ExprId, to: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
     let from = m.exprs[value.index.to_u64()].ty
-    ex(mut m, shader_ir.ExprKind.Convert { value, from, kind: .Bitcast }, to)
+    ex(mut m, bgpu.ir.ExprKind.Convert { value, from, kind: .Bitcast }, to)
 }
-fn ex_vec(mut m: shader_ir.Module, ty: shader_ir.TypeId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Vector, args: args.to_vec() }, ty)
+fn ex_vec(mut m: bgpu.ir.Module, ty: bgpu.ir.TypeId, args: [bgpu.ir.ExprId]) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Vector, args: args.to_vec() }, ty)
 }
-fn ex_struct_c(mut m: shader_ir.Module, sid: shader_ir.StructId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
+fn ex_struct_c(mut m: bgpu.ir.Module, sid: bgpu.ir.StructId, args: [bgpu.ir.ExprId]) -> bgpu.ir.ExprId {
     let ty = t_struct_t(mut m, sid)
-    ex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Struct(sid), args: args.to_vec() }, ty)
+    ex(mut m, bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Struct(sid), args: args.to_vec() }, ty)
 }
-fn ex_arr_c(mut m: shader_ir.Module, ty: shader_ir.TypeId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Array, args: args.to_vec() }, ty)
+fn ex_arr_c(mut m: bgpu.ir.Module, ty: bgpu.ir.TypeId, args: [bgpu.ir.ExprId]) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Array, args: args.to_vec() }, ty)
 }
-fn ex_call(mut m: shader_ir.Module, func: shader_ir.FuncId, args: [shader_ir.ExprId], ret: shader_ir.TypeId) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Call { func, args: args.to_vec() }, ret)
+fn ex_call(mut m: bgpu.ir.Module, func: bgpu.ir.FuncId, args: [bgpu.ir.ExprId], ret: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Call { func, args: args.to_vec() }, ret)
 }
-fn ex_intr(mut m: shader_ir.Module, which: shader_ir.Intrinsic, args: [shader_ir.ExprId], ret: shader_ir.TypeId) -> shader_ir.ExprId {
-    ex(mut m, shader_ir.ExprKind.Intrinsic { which, args: args.to_vec() }, ret)
-}
-
-fn st_let(mut m: shader_ir.Module, local: shader_ir.LocalId, init: shader_ir.ExprId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Let { local, init })
-}
-fn st_var(mut m: shader_ir.Module, local: shader_ir.LocalId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Var { local, init: Option.None })
-}
-fn st_var_init(mut m: shader_ir.Module, local: shader_ir.LocalId, init: shader_ir.ExprId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Var { local, init: Option.Some(init) })
-}
-fn st_assign(mut m: shader_ir.Module, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Assign { target, op, value })
-}
-fn st_expr(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Expr(e))
-}
-fn st_return(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.Return { value: Option.Some(e) })
-}
-fn st_if(mut m: shader_ir.Module, cond: shader_ir.ExprId, then_: shader_ir.BlockId, else_: Option<shader_ir.BlockId>) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.If { cond, then_, else_ })
-}
-fn st_for(mut m: shader_ir.Module, init: Option<shader_ir.StmtId>, cond: Option<shader_ir.ExprId>, update: Option<shader_ir.StmtId>, body: shader_ir.BlockId) -> shader_ir.StmtId {
-    st(mut m, shader_ir.StmtKind.For { init, cond, update, body })
+fn ex_intr(mut m: bgpu.ir.Module, which: bgpu.ir.Intrinsic, args: [bgpu.ir.ExprId], ret: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    ex(mut m, bgpu.ir.ExprKind.Intrinsic { which, args: args.to_vec() }, ret)
 }
 
-fn add_local(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str, ty: shader_ir.TypeId) -> shader_ir.LocalId {
+fn st_let(mut m: bgpu.ir.Module, local: bgpu.ir.LocalId, init: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Let { local, init })
+}
+fn st_var(mut m: bgpu.ir.Module, local: bgpu.ir.LocalId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Var { local, init: Option.None })
+}
+fn st_var_init(mut m: bgpu.ir.Module, local: bgpu.ir.LocalId, init: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Var { local, init: Option.Some(init) })
+}
+fn st_assign(mut m: bgpu.ir.Module, target: bgpu.ir.ExprId, op: bgpu.ir.AssignOp, value: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Assign { target, op, value })
+}
+fn st_expr(mut m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Expr(e))
+}
+fn st_return(mut m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.Return { value: Option.Some(e) })
+}
+fn st_if(mut m: bgpu.ir.Module, cond: bgpu.ir.ExprId, then_: bgpu.ir.BlockId, else_: Option<bgpu.ir.BlockId>) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.If { cond, then_, else_ })
+}
+fn st_for(mut m: bgpu.ir.Module, init: Option<bgpu.ir.StmtId>, cond: Option<bgpu.ir.ExprId>, update: Option<bgpu.ir.StmtId>, body: bgpu.ir.BlockId) -> bgpu.ir.StmtId {
+    st(mut m, bgpu.ir.StmtKind.For { init, cond, update, body })
+}
+
+fn add_local(mut m: bgpu.ir.Module, fid: bgpu.ir.FuncId, name: str, ty: bgpu.ir.TypeId) -> bgpu.ir.LocalId {
     let fi = fid.index.to_u64()
     let pcount = m.funcs[fi].params.len().to_u32()
     let idx = m.funcs[fi].locals.len().to_u32()
-    m.funcs[fi].locals.push(shader_ir.Local { name: name.clone(), ty, span: shader_ir.Span {} })
-    shader_ir.LocalId { index: pcount + idx }
+    m.funcs[fi].locals.push(bgpu.ir.Local { name: name.clone(), ty, span: bgpu.ir.Span {} })
+    bgpu.ir.LocalId { index: pcount + idx }
 }
 
-fn fdef(name: str, ty: shader_ir.TypeId, loc: Option<u32>, packed: Option<shader_ir.PackedKind>, offset: u32, size: u32) -> shader_ir.FieldDef {
-    shader_ir.FieldDef {
+fn fdef(name: str, ty: bgpu.ir.TypeId, loc: Option<u32>, packed: Option<bgpu.ir.PackedKind>, offset: u32, size: u32) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef {
         name: name.clone(),
         ty,
-        span: shader_ir.Span {},
+        span: bgpu.ir.Span {},
         location: loc,
         builtin: Option.None,
         interp: Option.None,
@@ -224,43 +224,43 @@ fn fdef(name: str, ty: shader_ir.TypeId, loc: Option<u32>, packed: Option<shader
     }
 }
 
-fn fdef_plain(name: str, ty: shader_ir.TypeId, offset: u32, size: u32) -> shader_ir.FieldDef {
+fn fdef_plain(name: str, ty: bgpu.ir.TypeId, offset: u32, size: u32) -> bgpu.ir.FieldDef {
     fdef(name, ty, Option.None, Option.None, offset, size)
 }
 
-fn param(name: str, ty: shader_ir.TypeId, by_ref: bool) -> shader_ir.Param {
-    shader_ir.Param { name: name.clone(), ty, by_ref, span: shader_ir.Span {} }
+fn param(name: str, ty: bgpu.ir.TypeId, by_ref: bool) -> bgpu.ir.Param {
+    bgpu.ir.Param { name: name.clone(), ty, by_ref, span: bgpu.ir.Span {} }
 }
 
-fn io_slot(name: str, ty: shader_ir.TypeId, source: shader_ir.IoSource) -> shader_ir.IoSlot {
-    shader_ir.IoSlot { name: name.clone(), ty, source, location: Option.None, builtin: Option.None, interp: Option.None }
+fn io_slot(name: str, ty: bgpu.ir.TypeId, source: bgpu.ir.IoSource) -> bgpu.ir.IoSlot {
+    bgpu.ir.IoSlot { name: name.clone(), ty, source, location: Option.None, builtin: Option.None, interp: Option.None }
 }
 
-fn io_slot_at(name: str, ty: shader_ir.TypeId, source: shader_ir.IoSource, loc: u32) -> shader_ir.IoSlot {
-    shader_ir.IoSlot { name: name.clone(), ty, source, location: Option.Some(loc), builtin: Option.None, interp: Option.None }
+fn io_slot_at(name: str, ty: bgpu.ir.TypeId, source: bgpu.ir.IoSource, loc: u32) -> bgpu.ir.IoSlot {
+    bgpu.ir.IoSlot { name: name.clone(), ty, source, location: Option.Some(loc), builtin: Option.None, interp: Option.None }
 }
 
-fn io_slot_builtin(name: str, ty: shader_ir.TypeId, source: shader_ir.IoSource, b: shader_ir.Builtin) -> shader_ir.IoSlot {
-    shader_ir.IoSlot { name: name.clone(), ty, source, location: Option.None, builtin: Option.Some(b), interp: Option.None }
+fn io_slot_builtin(name: str, ty: bgpu.ir.TypeId, source: bgpu.ir.IoSource, b: bgpu.ir.Builtin) -> bgpu.ir.IoSlot {
+    bgpu.ir.IoSlot { name: name.clone(), ty, source, location: Option.None, builtin: Option.Some(b), interp: Option.None }
 }
 
 // ── 1. Minimap-like Module (VS + FS) ─────────────────────────────────────────
 
 pub struct MinimapIds {
-    pub m: shader_ir.Module
-    pub cell: shader_ir.StructId
-    pub varying: shader_ir.StructId
-    pub frag_out: shader_ir.StructId
-    pub door: shader_ir.StructId
-    pub numbers: shader_ir.StructId
-    pub door_place: shader_ir.FuncId
-    pub door_cover: shader_ir.FuncId
-    pub vs: shader_ir.FuncId
-    pub fs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub cell: bgpu.ir.StructId
+    pub varying: bgpu.ir.StructId
+    pub frag_out: bgpu.ir.StructId
+    pub door: bgpu.ir.StructId
+    pub numbers: bgpu.ir.StructId
+    pub door_place: bgpu.ir.FuncId
+    pub door_cover: bgpu.ir.FuncId
+    pub vs: bgpu.ir.FuncId
+    pub fs: bgpu.ir.FuncId
 }
 
 pub fn build_minimap() -> MinimapIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
     let sb = t_bool(mut m)
@@ -268,112 +268,112 @@ pub fn build_minimap() -> MinimapIds {
     let v4f = t_v4f(mut m)
 
     // Door uniform (std140)
-    let door_fields: Vec<shader_ir.FieldDef> = []
+    let door_fields: Vec<bgpu.ir.FieldDef> = []
     door_fields.push(fdef_plain("origin", v2f, 0u32, 8u32))
     door_fields.push(fdef_plain("zoom", sf, 8u32, 4u32))
     door_fields.push(fdef_plain("aspect", sf, 12u32, 4u32))
-    let door = m.add_struct(shader_ir.StructDef { name: "Door", rule: .Std140, fields: door_fields })
+    let door = m.add_struct(bgpu.ir.StructDef { name: "Door", rule: .Std140, fields: door_fields })
 
     // Numbers uniform (std140)
-    let num_fields: Vec<shader_ir.FieldDef> = []
+    let num_fields: Vec<bgpu.ir.FieldDef> = []
     num_fields.push(fdef_plain("time", sf, 0u32, 4u32))
     num_fields.push(fdef_plain("tint", v4f, 16u32, 16u32))
-    let numbers = m.add_struct(shader_ir.StructDef { name: "Numbers", rule: .Std140, fields: num_fields })
+    let numbers = m.add_struct(bgpu.ir.StructDef { name: "Numbers", rule: .Std140, fields: num_fields })
 
     // Cell record (packed attributes)
-    let cell_fields: Vec<shader_ir.FieldDef> = []
+    let cell_fields: Vec<bgpu.ir.FieldDef> = []
     cell_fields.push(fdef("x", su, Option.Some(0u32), Option.Some(.Uint8), 0u32, 1u32))
     cell_fields.push(fdef("y", su, Option.Some(1u32), Option.Some(.Uint8), 1u32, 1u32))
     cell_fields.push(fdef("known", su, Option.Some(2u32), Option.Some(.Uint8), 2u32, 1u32))
     cell_fields.push(fdef("colour", v4f, Option.Some(3u32), Option.Some(.Float32), 4u32, 16u32))
-    let cell = m.add_struct(shader_ir.StructDef {
+    let cell = m.add_struct(bgpu.ir.StructDef {
         name: "Cell",
         rule: .Packed,
         fields: cell_fields,
-        flags: shader_ir.StructFlags { record: true },
+        flags: bgpu.ir.StructFlags { record: true },
     })
 
     // Varying (VS out / FS in)
-    let var_fields: Vec<shader_ir.FieldDef> = []
-    let f_pos = shader_ir.FieldDef {
+    let var_fields: Vec<bgpu.ir.FieldDef> = []
+    let f_pos = bgpu.ir.FieldDef {
         name: "position".clone(),
         ty: v4f,
-        span: shader_ir.Span {},
+        span: bgpu.ir.Span {},
         builtin: Option.Some(.Position),
     }
     var_fields.push(f_pos)
     var_fields.push(fdef("colour", v4f, Option.Some(0u32), Option.None, 16u32, 16u32))
     var_fields.push(fdef("at", v2f, Option.Some(1u32), Option.None, 32u32, 8u32))
-    let f_known = shader_ir.FieldDef {
+    let f_known = bgpu.ir.FieldDef {
         name: "known".clone(),
         ty: sf,
-        span: shader_ir.Span {},
+        span: bgpu.ir.Span {},
         location: Option.Some(2u32),
         interp: Option.Some(.Flat),
         offset: 40u32,
         size: 4u32,
     }
     var_fields.push(f_known)
-    let varying = m.add_struct(shader_ir.StructDef {
+    let varying = m.add_struct(bgpu.ir.StructDef {
         name: "Varying",
         rule: .Natural,
         fields: var_fields,
-        flags: shader_ir.StructFlags { varying: true },
+        flags: bgpu.ir.StructFlags { varying: true },
     })
 
     // FragOut
-    let fo_fields: Vec<shader_ir.FieldDef> = []
+    let fo_fields: Vec<bgpu.ir.FieldDef> = []
     fo_fields.push(fdef("colour", v4f, Option.Some(0u32), Option.None, 0u32, 16u32))
-    let f_cut = shader_ir.FieldDef {
+    let f_cut = bgpu.ir.FieldDef {
         name: "cut".clone(),
         ty: sb,
-        span: shader_ir.Span {},
+        span: bgpu.ir.Span {},
         is_discard: true,
     }
     fo_fields.push(f_cut)
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "FragOut",
         rule: .Natural,
         fields: fo_fields,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
 
     // Constants
-    let c_tile = m.add_const(shader_ir.ConstDef { name: "TILE".clone(), span: shader_ir.Span {}, ty: sf, value: shader_ir.ConstValue.F32(1.5) })
-    let c_half = m.add_const(shader_ir.ConstDef { name: "HALF".clone(), span: shader_ir.Span {}, ty: sf, value: shader_ir.ConstValue.F32(0.75) })
+    let c_tile = m.add_const(bgpu.ir.ConstDef { name: "TILE".clone(), span: bgpu.ir.Span {}, ty: sf, value: bgpu.ir.ConstValue.F32(1.5) })
+    let c_half = m.add_const(bgpu.ir.ConstDef { name: "HALF".clone(), span: bgpu.ir.Span {}, ty: sf, value: bgpu.ir.ConstValue.F32(0.75) })
     let _ = c_tile
 
     // Globals
-    let g_door = m.add_global(shader_ir.Global {
-        name: "door".clone(), span: shader_ir.Span {}, ty: t_struct_t(mut m, door), space: .Uniform,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let g_door = m.add_global(bgpu.ir.Global {
+        name: "door".clone(), span: bgpu.ir.Span {}, ty: t_struct_t(mut m, door), space: .Uniform,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
-    let g_numbers = m.add_global(shader_ir.Global {
-        name: "numbers".clone(), span: shader_ir.Span {}, ty: t_struct_t(mut m, numbers), space: .Uniform,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
+    let g_numbers = m.add_global(bgpu.ir.Global {
+        name: "numbers".clone(), span: bgpu.ir.Span {}, ty: t_struct_t(mut m, numbers), space: .Uniform,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
     })
-    let g_edge = m.add_global(shader_ir.Global {
-        name: "door_edge".clone(), span: shader_ir.Span {}, ty: t_sampler(mut m), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
+    let g_edge = m.add_global(bgpu.ir.Global {
+        name: "door_edge".clone(), span: bgpu.ir.Span {}, ty: t_sampler(mut m), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
     })
-    let g_round = m.add_global(shader_ir.Global {
-        name: "door_round".clone(), span: shader_ir.Span {}, ty: t_sampler(mut m), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
+    let g_round = m.add_global(bgpu.ir.Global {
+        name: "door_round".clone(), span: bgpu.ir.Span {}, ty: t_sampler(mut m), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
     })
-    let g_pic0 = m.add_global(shader_ir.Global {
-        name: "picture0".clone(), span: shader_ir.Span {}, ty: t_tex2d(mut m, false), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
+    let g_pic0 = m.add_global(bgpu.ir.Global {
+        name: "picture0".clone(), span: bgpu.ir.Span {}, ty: t_tex2d(mut m, false), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
     })
 
     // ── door_place(door: Door, p: vec2) -> vec4 ──
     let door_ty = t_struct_t(mut m, door)
-    let place_params: Vec<shader_ir.Param> = []
+    let place_params: Vec<bgpu.ir.Param> = []
     place_params.push(param("door", door_ty, false))
     place_params.push(param("p", v2f, false))
     let empty0 = blk(mut m, [])
-    let door_place = m.add_func(shader_ir.Function { name: "door_place".clone(), span: shader_ir.Span {}, params: place_params, result: v4f, body: empty0, locals: [], stage: Option.None })
-    let p_door = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, door_ty)
-    let p_p = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, v2f)
+    let door_place = m.add_func(bgpu.ir.Function { name: "door_place".clone(), span: bgpu.ir.Span {}, params: place_params, result: v4f, body: empty0, locals: [], stage: Option.None })
+    let p_door = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, door_ty)
+    let p_p = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, v2f)
     let origin = ex_field(mut m, p_door, 0u32)
     let diff = arith(mut m, .Sub, p_p, origin)
     let zoom = ex_field(mut m, p_door, 1u32)
@@ -387,13 +387,13 @@ pub fn build_minimap() -> MinimapIds {
     m.funcs[door_place.index.to_u64()].body = place_body
 
     // ── door_cover(door: Door, p: vec2) -> f32 ──
-    let cover_params: Vec<shader_ir.Param> = []
+    let cover_params: Vec<bgpu.ir.Param> = []
     cover_params.push(param("door", door_ty, false))
     cover_params.push(param("p", v2f, false))
     let empty1 = blk(mut m, [])
-    let door_cover = m.add_func(shader_ir.Function { name: "door_cover".clone(), span: shader_ir.Span {}, params: cover_params, result: sf, body: empty1, locals: [], stage: Option.None })
-    let c_door = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, door_ty)
-    let c_p = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, v2f)
+    let door_cover = m.add_func(bgpu.ir.Function { name: "door_cover".clone(), span: bgpu.ir.Span {}, params: cover_params, result: sf, body: empty1, locals: [], stage: Option.None })
+    let c_door = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, door_ty)
+    let c_p = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, v2f)
     let py = ex_swz1(mut m, c_p, 1u8)
     let oy = ex_swz1(mut m, ex_field(mut m, c_door, 0u32), 1u8)
     let dy = arith(mut m, .Sub, py, oy)
@@ -405,20 +405,20 @@ pub fn build_minimap() -> MinimapIds {
 
     // ── vs(c: Cell, i: u32 @vertex_index) -> Varying ──
     let cell_ty = t_struct_t(mut m, cell)
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(param("c", cell_ty, false))
     vs_params.push(param("i", su, false))
     let empty2 = blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function { name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: t_struct_t(mut m, varying), body: empty2, locals: [], stage: Option.Some(.Vertex) })
-    let v_c = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, cell_ty)
-    let v_i = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, su)
+    let vs = m.add_func(bgpu.ir.Function { name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: t_struct_t(mut m, varying), body: empty2, locals: [], stage: Option.Some(.Vertex) })
+    let v_c = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, cell_ty)
+    let v_i = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, su)
     let l_u = add_local(mut m, vs, "u", sf)
     let l_v = add_local(mut m, vs, "v", sf)
     let l_at = add_local(mut m, vs, "at", v2f)
     let l_pos = add_local(mut m, vs, "pos", v4f)
     let l_col = add_local(mut m, vs, "colour", v4f)
     let l_known = add_local(mut m, vs, "known", sf)
-    let vs_stmts: Vec<shader_ir.StmtId> = []
+    let vs_stmts: Vec<bgpu.ir.StmtId> = []
 
     // cond_u = i == 1 || i == 2 || i == 4
     let i1 = cmp_op(mut m, .Eq, v_i, lit_u(mut m, 1u32))
@@ -471,11 +471,11 @@ pub fn build_minimap() -> MinimapIds {
 
     // ── fs(v: Varying) -> FragOut ──
     let var_ty = t_struct_t(mut m, varying)
-    let fs_params: Vec<shader_ir.Param> = []
+    let fs_params: Vec<bgpu.ir.Param> = []
     fs_params.push(param("v", var_ty, false))
     let empty3 = blk(mut m, [])
-    let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: empty3, locals: [], stage: Option.Some(.Fragment) })
-    let f_v = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, var_ty)
+    let fs = m.add_func(bgpu.ir.Function { name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: empty3, locals: [], stage: Option.Some(.Fragment) })
+    let f_v = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, var_ty)
     let l_uv = add_local(mut m, fs, "uv", v2f)
     let l_k = add_local(mut m, fs, "k", sf)
     let l_t0 = add_local(mut m, fs, "t0", v4f)
@@ -483,7 +483,7 @@ pub fn build_minimap() -> MinimapIds {
     let l_tint = add_local(mut m, fs, "tint", v4f)
     let l_fcol = add_local(mut m, fs, "colour", v4f)
     let l_cut = add_local(mut m, fs, "cut", sb)
-    let fs_stmts: Vec<shader_ir.StmtId> = []
+    let fs_stmts: Vec<bgpu.ir.StmtId> = []
 
     let v_at = ex_field(mut m, f_v, 2u32)
     let uv_expr = arith(mut m, .Mul, v_at, lit_f(mut m, 0.01))
@@ -510,37 +510,37 @@ pub fn build_minimap() -> MinimapIds {
     m.funcs[fs.index.to_u64()].body = fs_body
 
     // ── EntryIo ──
-    let vs_inputs: Vec<shader_ir.IoSlot> = []
+    let vs_inputs: Vec<bgpu.ir.IoSlot> = []
     vs_inputs.push(io_slot("c", cell_ty, .Param(0u32)))
-    let slot_i = shader_ir.IoSlot {
+    let slot_i = bgpu.ir.IoSlot {
         name: "i".clone(), ty: su, source: .Param(1u32), builtin: Option.Some(.VertexIndex),
     }
     vs_inputs.push(slot_i)
-    let vs_outputs: Vec<shader_ir.IoSlot> = []
+    let vs_outputs: Vec<bgpu.ir.IoSlot> = []
     vs_outputs.push(io_slot_builtin("position", v4f, .Field { struct_: varying, field: 0u32 }, .Position))
     vs_outputs.push(io_slot_at("colour", v4f, .Field { struct_: varying, field: 1u32 }, 0u32))
     vs_outputs.push(io_slot_at("at", v2f, .Field { struct_: varying, field: 2u32 }, 1u32))
-    let slot_known = shader_ir.IoSlot {
+    let slot_known = bgpu.ir.IoSlot {
         name: "known".clone(), ty: sf, source: .Field { struct_: varying, field: 3u32 },
         location: Option.Some(2u32), interp: Option.Some(.Flat),
     }
     vs_outputs.push(slot_known)
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.Some(cell), shape: Option.None, varyings: Option.Some(varying),
             inputs: vs_inputs, outputs: vs_outputs,
         },
     })
 
-    let fs_inputs: Vec<shader_ir.IoSlot> = []
+    let fs_inputs: Vec<bgpu.ir.IoSlot> = []
     fs_inputs.push(io_slot("v", var_ty, .Param(0u32)))
-    let fs_outputs: Vec<shader_ir.IoSlot> = []
+    let fs_outputs: Vec<bgpu.ir.IoSlot> = []
     fs_outputs.push(io_slot_at("colour", v4f, .Field { struct_: frag_out, field: 0u32 }, 0u32))
     fs_outputs.push(io_slot("cut", sb, .Field { struct_: frag_out, field: 1u32 }))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs: fs_inputs, outputs: fs_outputs,
         },
@@ -637,13 +637,13 @@ test "minimap glsl emission" {
 // ── 2. Figures-like Module (VS + FS with bones array, Switch, For, Texture2DArray, Fwidth, FrontFacing, Discard) ──
 
 pub struct FiguresIds {
-    pub m: shader_ir.Module
-    pub vs: shader_ir.FuncId
-    pub fs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub vs: bgpu.ir.FuncId
+    pub fs: bgpu.ir.FuncId
 }
 
 pub fn build_figures() -> FiguresIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
     let sb = t_bool(mut m)
@@ -653,98 +653,98 @@ pub fn build_figures() -> FiguresIds {
     let arr20 = t_arr(mut m, v4f, 20u32)
 
     // Numbers uniform (std140)
-    let nf: Vec<shader_ir.FieldDef> = []
+    let nf: Vec<bgpu.ir.FieldDef> = []
     nf.push(fdef_plain("time", sf, 0u32, 4u32))
     nf.push(fdef_plain("tint", v4f, 16u32, 16u32))
-    let numbers = m.add_struct(shader_ir.StructDef { name: "Numbers".clone(), rule: .Std140, fields: nf })
+    let numbers = m.add_struct(bgpu.ir.StructDef { name: "Numbers".clone(), rule: .Std140, fields: nf })
 
     // Figure record (packed)
-    let ff: Vec<shader_ir.FieldDef> = []
+    let ff: Vec<bgpu.ir.FieldDef> = []
     ff.push(fdef("base", su, Option.Some(0u32), Option.Some(.Uint32), 0u32, 4u32))
     ff.push(fdef("look", su, Option.Some(1u32), Option.Some(.Uint8), 4u32, 1u32))
     ff.push(fdef("state", su, Option.Some(2u32), Option.Some(.Uint8), 5u32, 1u32))
     ff.push(fdef("colour", v4f, Option.Some(3u32), Option.Some(.Float32), 8u32, 16u32))
-    let figure = m.add_struct(shader_ir.StructDef {
+    let figure = m.add_struct(bgpu.ir.StructDef {
         name: "Figure".clone(), rule: .Packed, fields: ff,
-        flags: shader_ir.StructFlags { record: true },
+        flags: bgpu.ir.StructFlags { record: true },
     })
 
     // Corner shape (packed, non-contiguous locations 10..11)
-    let cf: Vec<shader_ir.FieldDef> = []
+    let cf: Vec<bgpu.ir.FieldDef> = []
     cf.push(fdef("pos", v2f, Option.Some(10u32), Option.Some(.Float32), 0u32, 8u32))
     cf.push(fdef("uv", v2f, Option.Some(11u32), Option.Some(.Float32), 8u32, 8u32))
-    let corner = m.add_struct(shader_ir.StructDef {
+    let corner = m.add_struct(bgpu.ir.StructDef {
         name: "Corner".clone(), rule: .Packed, fields: cf,
-        flags: shader_ir.StructFlags { shape: true },
+        flags: bgpu.ir.StructFlags { shape: true },
     })
 
     // FigureVarying
-    let vf: Vec<shader_ir.FieldDef> = []
-    let vf_pos = shader_ir.FieldDef {
-        name: "position".clone(), ty: v4f, span: shader_ir.Span {}, builtin: Option.Some(.Position),
+    let vf: Vec<bgpu.ir.FieldDef> = []
+    let vf_pos = bgpu.ir.FieldDef {
+        name: "position".clone(), ty: v4f, span: bgpu.ir.Span {}, builtin: Option.Some(.Position),
     }
     vf.push(vf_pos)
     vf.push(fdef("uv", v2f, Option.Some(0u32), Option.None, 16u32, 8u32))
     vf.push(fdef("colour", v4f, Option.Some(1u32), Option.None, 32u32, 16u32))
-    let vf_kind = shader_ir.FieldDef {
-        name: "kind".clone(), ty: su, span: shader_ir.Span {},
+    let vf_kind = bgpu.ir.FieldDef {
+        name: "kind".clone(), ty: su, span: bgpu.ir.Span {},
         location: Option.Some(2u32), interp: Option.Some(.Flat), offset: 48u32, size: 4u32,
     }
     vf.push(vf_kind)
     vf.push(fdef("side", sf, Option.Some(3u32), Option.None, 52u32, 4u32))
-    let varying = m.add_struct(shader_ir.StructDef {
+    let varying = m.add_struct(bgpu.ir.StructDef {
         name: "FigureVarying".clone(), rule: .Natural, fields: vf,
-        flags: shader_ir.StructFlags { varying: true },
+        flags: bgpu.ir.StructFlags { varying: true },
     })
 
     // FigureFragOut
-    let of: Vec<shader_ir.FieldDef> = []
+    let of: Vec<bgpu.ir.FieldDef> = []
     of.push(fdef("colour", v4f, Option.Some(0u32), Option.None, 0u32, 16u32))
-    let of_cut = shader_ir.FieldDef {
-        name: "cut".clone(), ty: sb, span: shader_ir.Span {}, is_discard: true,
+    let of_cut = bgpu.ir.FieldDef {
+        name: "cut".clone(), ty: sb, span: bgpu.ir.Span {}, is_discard: true,
     }
     of.push(of_cut)
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "FigureFragOut".clone(), rule: .Natural, fields: of,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
 
     // Globals
-    let g_numbers = m.add_global(shader_ir.Global {
-        name: "numbers".clone(), span: shader_ir.Span {}, ty: t_struct_t(mut m, numbers), space: .Uniform,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
+    let g_numbers = m.add_global(bgpu.ir.Global {
+        name: "numbers".clone(), span: bgpu.ir.Span {}, ty: t_struct_t(mut m, numbers), space: .Uniform,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
     })
-    let g_pic1 = m.add_global(shader_ir.Global {
-        name: "picture1".clone(), span: shader_ir.Span {}, ty: t_tex2d(mut m, true), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
+    let g_pic1 = m.add_global(bgpu.ir.Global {
+        name: "picture1".clone(), span: bgpu.ir.Span {}, ty: t_tex2d(mut m, true), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
     })
-    let g_round = m.add_global(shader_ir.Global {
-        name: "door_round".clone(), span: shader_ir.Span {}, ty: t_sampler(mut m), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
+    let g_round = m.add_global(bgpu.ir.Global {
+        name: "door_round".clone(), span: bgpu.ir.Span {}, ty: t_sampler(mut m), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
     })
-    let g_king = m.add_global(shader_ir.Global {
-        name: "king".clone(), span: shader_ir.Span {}, ty: v4f, space: .Private,
+    let g_king = m.add_global(bgpu.ir.Global {
+        name: "king".clone(), span: bgpu.ir.Span {}, ty: v4f, space: .Private,
         binding: Option.None, access: .ReadWrite, init: Option.None,
     })
-    let g_beast = m.add_global(shader_ir.Global {
-        name: "beast".clone(), span: shader_ir.Span {}, ty: su, space: .Private,
+    let g_beast = m.add_global(bgpu.ir.Global {
+        name: "beast".clone(), span: bgpu.ir.Span {}, ty: su, space: .Private,
         binding: Option.None, access: .ReadWrite, init: Option.None,
     })
 
     // ── limb(mut turn: [vec4; 20], idx: u32, bend: f32) -> vec4 ──
-    let limb_params: Vec<shader_ir.Param> = []
+    let limb_params: Vec<bgpu.ir.Param> = []
     limb_params.push(param("turn", arr20, true))
     limb_params.push(param("idx", su, false))
     limb_params.push(param("bend", sf, false))
     let e0 = blk(mut m, [])
-    let limb = m.add_func(shader_ir.Function { name: "limb".clone(), span: shader_ir.Span {}, params: limb_params, result: v4f, body: e0, locals: [], stage: Option.None })
-    let l_turn = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, arr20)
-    let l_idx = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, su)
-    let l_bend = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, sf)
+    let limb = m.add_func(bgpu.ir.Function { name: "limb".clone(), span: bgpu.ir.Span {}, params: limb_params, result: v4f, body: e0, locals: [], stage: Option.None })
+    let l_turn = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, arr20)
+    let l_idx = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, su)
+    let l_bend = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, sf)
     let lb_k = add_local(mut m, limb, "k", su)
     let lb_prev = add_local(mut m, limb, "prev", v4f)
     let lb_rot = add_local(mut m, limb, "rot", v4f)
-    let lb_stmts: Vec<shader_ir.StmtId> = []
+    let lb_stmts: Vec<bgpu.ir.StmtId> = []
     let lb_kx = arith(mut m, .Rem, l_idx, lit_u(mut m, 20u32))
     lb_stmts.push(st_let(mut m, lb_k, lb_kx))
     let lb_prevx = ex_index(mut m, l_turn, ex_local(mut m, lb_k, su))
@@ -763,16 +763,16 @@ pub fn build_figures() -> FiguresIds {
     m.funcs[limb.index.to_u64()].body = lb_body
 
     // ── pose(mut turn: [vec4; 20], idx: u32) -> vec4 ──
-    let pose_params: Vec<shader_ir.Param> = []
+    let pose_params: Vec<bgpu.ir.Param> = []
     pose_params.push(param("turn", arr20, true))
     pose_params.push(param("idx", su, false))
     let e1 = blk(mut m, [])
-    let pose = m.add_func(shader_ir.Function { name: "pose".clone(), span: shader_ir.Span {}, params: pose_params, result: v4f, body: e1, locals: [], stage: Option.None })
-    let p_turn = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, arr20)
-    let p_idx = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, su)
+    let pose = m.add_func(bgpu.ir.Function { name: "pose".clone(), span: bgpu.ir.Span {}, params: pose_params, result: v4f, body: e1, locals: [], stage: Option.None })
+    let p_turn = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, arr20)
+    let p_idx = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, su)
     let ps_a = add_local(mut m, pose, "a", v4f)
     let ps_b = add_local(mut m, pose, "b", v4f)
-    let ps_stmts: Vec<shader_ir.StmtId> = []
+    let ps_stmts: Vec<bgpu.ir.StmtId> = []
     let ps_ax = ex_call(mut m, limb, [p_turn, p_idx, lit_f(mut m, 0.25)], v4f)
     ps_stmts.push(st_let(mut m, ps_a, ps_ax))
     let ps_bx = ex_call(mut m, limb, [p_turn, p_idx, lit_f(mut m, 0.5)], v4f)
@@ -782,13 +782,13 @@ pub fn build_figures() -> FiguresIds {
     m.funcs[pose.index.to_u64()].body = ps_body
 
     // ── crown(w: f32) -> vec4 (mutates private globals king & beast) ──
-    let crown_params: Vec<shader_ir.Param> = []
+    let crown_params: Vec<bgpu.ir.Param> = []
     crown_params.push(param("w", sf, false))
     let e2 = blk(mut m, [])
-    let crown = m.add_func(shader_ir.Function { name: "crown".clone(), span: shader_ir.Span {}, params: crown_params, result: v4f, body: e2, locals: [], stage: Option.None })
-    let cr_w = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, sf)
+    let crown = m.add_func(bgpu.ir.Function { name: "crown".clone(), span: bgpu.ir.Span {}, params: crown_params, result: v4f, body: e2, locals: [], stage: Option.None })
+    let cr_w = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, sf)
     let cr_k = add_local(mut m, crown, "k", v4f)
-    let cr_stmts: Vec<shader_ir.StmtId> = []
+    let cr_stmts: Vec<bgpu.ir.StmtId> = []
     let cr_kx = ex_vec(mut m, v4f, [
         cr_w,
         arith(mut m, .Mul, cr_w, lit_f(mut m, 0.5)),
@@ -805,15 +805,15 @@ pub fn build_figures() -> FiguresIds {
     // ── vs(f: Figure, c: Corner, i: u32 @vertex_index) -> FigureVarying ──
     let fig_ty = t_struct_t(mut m, figure)
     let cor_ty = t_struct_t(mut m, corner)
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(param("f", fig_ty, false))
     vs_params.push(param("c", cor_ty, false))
     vs_params.push(param("i", su, false))
     let e3 = blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function { name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: t_struct_t(mut m, varying), body: e3, locals: [], stage: Option.Some(.Vertex) })
-    let f_f = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, fig_ty)
-    let f_c = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, cor_ty)
-    let f_i = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, su)
+    let vs = m.add_func(bgpu.ir.Function { name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: t_struct_t(mut m, varying), body: e3, locals: [], stage: Option.Some(.Vertex) })
+    let f_f = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, fig_ty)
+    let f_c = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, cor_ty)
+    let f_i = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, su)
     let vs_k = add_local(mut m, vs, "k", su)
     let vs_turn = add_local(mut m, vs, "turn", arr20)
     let vs_kept = add_local(mut m, vs, "kept", arr20)
@@ -824,7 +824,7 @@ pub fn build_figures() -> FiguresIds {
     let vs_col = add_local(mut m, vs, "colour", v4f)
     let vs_kind = add_local(mut m, vs, "kind", su)
     let vs_side = add_local(mut m, vs, "side", sf)
-    let vs_stmts: Vec<shader_ir.StmtId> = []
+    let vs_stmts: Vec<bgpu.ir.StmtId> = []
 
     // var turn: [vec4; 20] (zero-init)
     vs_stmts.push(st_var(mut m, vs_turn))
@@ -849,14 +849,14 @@ pub fn build_figures() -> FiguresIds {
     let sw0_body = blk(mut m, [st_assign(mut m, ex_local(mut m, vs_scale, sf), .Assign, lit_f(mut m, 1.0))])
     let sw1_body = blk(mut m, [st_assign(mut m, ex_local(mut m, vs_scale, sf), .Assign, lit_f(mut m, 0.5))])
     let sw2_body = blk(mut m, [st_assign(mut m, ex_local(mut m, vs_scale, sf), .Assign, lit_f(mut m, 0.25))])
-    let cases: Vec<shader_ir.SwitchCase> = []
-    let sc0 = shader_ir.SwitchCase { selectors: [0i32].to_vec(), is_default: false, body: sw0_body, span: shader_ir.Span {} }
-    let sc1 = shader_ir.SwitchCase { selectors: [1i32, 2i32].to_vec(), is_default: false, body: sw1_body, span: shader_ir.Span {} }
-    let sc2 = shader_ir.SwitchCase { selectors: Vec.new<i32>(), is_default: true, body: sw2_body, span: shader_ir.Span {} }
+    let cases: Vec<bgpu.ir.SwitchCase> = []
+    let sc0 = bgpu.ir.SwitchCase { selectors: [0i32].to_vec(), is_default: false, body: sw0_body, span: bgpu.ir.Span {} }
+    let sc1 = bgpu.ir.SwitchCase { selectors: [1i32, 2i32].to_vec(), is_default: false, body: sw1_body, span: bgpu.ir.Span {} }
+    let sc2 = bgpu.ir.SwitchCase { selectors: Vec.new<i32>(), is_default: true, body: sw2_body, span: bgpu.ir.Span {} }
     cases.push(sc0)
     cases.push(sc1)
     cases.push(sc2)
-    vs_stmts.push(st(mut m, shader_ir.StmtKind.Switch { scrutinee: ex_field(mut m, f_f, 2u32), cases }))
+    vs_stmts.push(st(mut m, bgpu.ir.StmtKind.Switch { scrutinee: ex_field(mut m, f_f, 2u32), cases }))
     // let p = vec4(...);
     let v_scale = ex_local(mut m, vs_scale, sf)
     let cpos = ex_field(mut m, f_c, 0u32)
@@ -901,13 +901,13 @@ pub fn build_figures() -> FiguresIds {
 
     // ── fs(v: FigureVarying, front: bool @front_facing) -> FigureFragOut ──
     let figvar_ty = t_struct_t(mut m, varying)
-    let fs_params: Vec<shader_ir.Param> = []
+    let fs_params: Vec<bgpu.ir.Param> = []
     fs_params.push(param("v", figvar_ty, false))
     fs_params.push(param("front", sb, false))
     let e4 = blk(mut m, [])
-    let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: e4, locals: [], stage: Option.Some(.Fragment) })
-    let g_v = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, figvar_ty)
-    let g_front = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, sb)
+    let fs = m.add_func(bgpu.ir.Function { name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: e4, locals: [], stage: Option.Some(.Fragment) })
+    let g_v = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, figvar_ty)
+    let g_front = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, sb)
     let fs_uv2 = add_local(mut m, fs, "uv2", v3f)
     let fs_samp = add_local(mut m, fs, "sampled", v4f)
     let fs_w = add_local(mut m, fs, "w", sf)
@@ -915,7 +915,7 @@ pub fn build_figures() -> FiguresIds {
     let fs_tint = add_local(mut m, fs, "tint", v4f)
     let fs_col = add_local(mut m, fs, "colour", v4f)
     let fs_cut = add_local(mut m, fs, "cut", sb)
-    let fs_stmts: Vec<shader_ir.StmtId> = []
+    let fs_stmts: Vec<bgpu.ir.StmtId> = []
     // uv2 = vec3(v.uv.x, v.uv.y, f32(v.kind))
     let fs_uv = ex_field(mut m, g_v, 1u32)
     let fs_uv2x = ex_vec(mut m, v3f, [
@@ -953,39 +953,39 @@ pub fn build_figures() -> FiguresIds {
     m.funcs[fs.index.to_u64()].body = fs_body
 
     // EntryIo
-    let vs_inputs: Vec<shader_ir.IoSlot> = []
+    let vs_inputs: Vec<bgpu.ir.IoSlot> = []
     vs_inputs.push(io_slot("f", fig_ty, .Param(0u32)))
     vs_inputs.push(io_slot("c", cor_ty, .Param(1u32)))
-    let slot_i = shader_ir.IoSlot { name: "i".clone(), ty: su, source: .Param(2u32), builtin: Option.Some(.VertexIndex) }
+    let slot_i = bgpu.ir.IoSlot { name: "i".clone(), ty: su, source: .Param(2u32), builtin: Option.Some(.VertexIndex) }
     vs_inputs.push(slot_i)
-    let vs_outputs: Vec<shader_ir.IoSlot> = []
+    let vs_outputs: Vec<bgpu.ir.IoSlot> = []
     vs_outputs.push(io_slot_builtin("position", v4f, .Field { struct_: varying, field: 0u32 }, .Position))
     vs_outputs.push(io_slot_at("uv", v2f, .Field { struct_: varying, field: 1u32 }, 0u32))
     vs_outputs.push(io_slot_at("colour", v4f, .Field { struct_: varying, field: 2u32 }, 1u32))
-    let slot_kind = shader_ir.IoSlot {
+    let slot_kind = bgpu.ir.IoSlot {
         name: "kind".clone(), ty: su, source: .Field { struct_: varying, field: 3u32 },
         location: Option.Some(2u32), interp: Option.Some(.Flat),
     }
     vs_outputs.push(slot_kind)
     vs_outputs.push(io_slot_at("side", sf, .Field { struct_: varying, field: 4u32 }, 3u32))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.Some(figure), shape: Option.Some(corner), varyings: Option.Some(varying),
             inputs: vs_inputs, outputs: vs_outputs,
         },
     })
 
-    let fs_inputs: Vec<shader_ir.IoSlot> = []
+    let fs_inputs: Vec<bgpu.ir.IoSlot> = []
     fs_inputs.push(io_slot("v", figvar_ty, .Param(0u32)))
-    let slot_front = shader_ir.IoSlot { name: "front".clone(), ty: sb, source: .Param(1u32), builtin: Option.Some(.FrontFacing) }
+    let slot_front = bgpu.ir.IoSlot { name: "front".clone(), ty: sb, source: .Param(1u32), builtin: Option.Some(.FrontFacing) }
     fs_inputs.push(slot_front)
-    let fs_outputs: Vec<shader_ir.IoSlot> = []
+    let fs_outputs: Vec<bgpu.ir.IoSlot> = []
     fs_outputs.push(io_slot_at("colour", v4f, .Field { struct_: frag_out, field: 0u32 }, 0u32))
     fs_outputs.push(io_slot("cut", sb, .Field { struct_: frag_out, field: 1u32 }))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs: fs_inputs, outputs: fs_outputs,
         },
@@ -997,64 +997,64 @@ pub fn build_figures() -> FiguresIds {
 // ── 3. Phase 2 Compute Module: Clustered Lighting Kernel ─────────────────────
 
 pub struct ComputeIds {
-    pub m: shader_ir.Module
-    pub cs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub cs: bgpu.ir.FuncId
 }
 
 pub fn build_compute() -> ComputeIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
-    let void = m.add_type(shader_ir.TypeKind.Void)
+    let void = m.add_type(bgpu.ir.TypeKind.Void)
     let v3u = t_v3u(mut m)
     let v4f = t_v4f(mut m)
     let at_u = t_atomic(mut m, .U32)
 
     // Lamp (std430)
-    let lf: Vec<shader_ir.FieldDef> = []
+    let lf: Vec<bgpu.ir.FieldDef> = []
     lf.push(fdef_plain("pos", v4f, 0u32, 16u32))
     lf.push(fdef_plain("range", sf, 16u32, 4u32))
     lf.push(fdef_plain("kind", su, 20u32, 4u32))
-    let lamp = m.add_struct(shader_ir.StructDef { name: "Lamp".clone(), rule: .Std430, fields: lf })
+    let lamp = m.add_struct(bgpu.ir.StructDef { name: "Lamp".clone(), rule: .Std430, fields: lf })
     let lamp_ty = t_struct_t(mut m, lamp)
 
     // Cluster (std430): atomic count + 64 lamp indices
     let idx_arr = t_arr(mut m, su, 64u32)
-    let clf: Vec<shader_ir.FieldDef> = []
+    let clf: Vec<bgpu.ir.FieldDef> = []
     clf.push(fdef_plain("count", at_u, 0u32, 4u32))
     clf.push(fdef_plain("indices", idx_arr, 4u32, 256u32))
-    let cluster = m.add_struct(shader_ir.StructDef { name: "Cluster".clone(), rule: .Std430, fields: clf })
+    let cluster = m.add_struct(bgpu.ir.StructDef { name: "Cluster".clone(), rule: .Std430, fields: clf })
     let cluster_ty = t_struct_t(mut m, cluster)
 
     // Globals
-    let g_lamps = m.add_global(shader_ir.Global {
-        name: "lamps".clone(), span: shader_ir.Span {}, ty: t_arr_dyn(mut m, lamp_ty), space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let g_lamps = m.add_global(bgpu.ir.Global {
+        name: "lamps".clone(), span: bgpu.ir.Span {}, ty: t_arr_dyn(mut m, lamp_ty), space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
-    let g_clusters = m.add_global(shader_ir.Global {
-        name: "clusters".clone(), span: shader_ir.Span {}, ty: t_arr_dyn(mut m, cluster_ty), space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .ReadWrite, init: Option.None,
+    let g_clusters = m.add_global(bgpu.ir.Global {
+        name: "clusters".clone(), span: bgpu.ir.Span {}, ty: t_arr_dyn(mut m, cluster_ty), space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .ReadWrite, init: Option.None,
     })
-    let g_counts = m.add_global(shader_ir.Global {
-        name: "counts".clone(), span: shader_ir.Span {}, ty: t_arr_dyn(mut m, at_u), space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .ReadWrite, init: Option.None,
+    let g_counts = m.add_global(bgpu.ir.Global {
+        name: "counts".clone(), span: bgpu.ir.Span {}, ty: t_arr_dyn(mut m, at_u), space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .ReadWrite, init: Option.None,
     })
     let tile_ty = t_arr(mut m, at_u, 64u32)
-    let g_tile = m.add_global(shader_ir.Global {
-        name: "tile".clone(), span: shader_ir.Span {}, ty: tile_ty, space: .Workgroup,
+    let g_tile = m.add_global(bgpu.ir.Global {
+        name: "tile".clone(), span: bgpu.ir.Span {}, ty: tile_ty, space: .Workgroup,
         binding: Option.None, access: .ReadWrite, init: Option.None,
     })
 
     // ── push_index(cidx: u32, slot: u32, val: u32) ──
-    let pi_params: Vec<shader_ir.Param> = []
+    let pi_params: Vec<bgpu.ir.Param> = []
     pi_params.push(param("cidx", su, false))
     pi_params.push(param("slot", su, false))
     pi_params.push(param("val", su, false))
     let e0 = blk(mut m, [])
-    let push_index = m.add_func(shader_ir.Function { name: "push_index".clone(), span: shader_ir.Span {}, params: pi_params, result: void, body: e0, locals: [], stage: Option.None })
-    let pi_cidx = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, su)
-    let pi_slot = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, su)
-    let pi_val = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, su)
+    let push_index = m.add_func(bgpu.ir.Function { name: "push_index".clone(), span: bgpu.ir.Span {}, params: pi_params, result: void, body: e0, locals: [], stage: Option.None })
+    let pi_cidx = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, su)
+    let pi_slot = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, su)
+    let pi_val = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, su)
     let pi_cluster = ex_index(mut m, ex_global(mut m, g_clusters), pi_cidx)
     let pi_indices = ex_field(mut m, pi_cluster, 1u32)
     let pi_target = ex_index(mut m, pi_indices, pi_slot)
@@ -1064,28 +1064,28 @@ pub fn build_compute() -> ComputeIds {
     m.funcs[push_index.index.to_u64()].body = pi_body
 
     // ── mark(slot: u32) (workgroup atomic bump) ──
-    let mk_params: Vec<shader_ir.Param> = []
+    let mk_params: Vec<bgpu.ir.Param> = []
     mk_params.push(param("slot", su, false))
     let e1 = blk(mut m, [])
-    let mark = m.add_func(shader_ir.Function { name: "mark".clone(), span: shader_ir.Span {}, params: mk_params, result: void, body: e1, locals: [], stage: Option.None })
-    let mk_slot = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, su)
+    let mark = m.add_func(bgpu.ir.Function { name: "mark".clone(), span: bgpu.ir.Span {}, params: mk_params, result: void, body: e1, locals: [], stage: Option.None })
+    let mk_slot = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, su)
     let mk_bump = ex_intr(mut m, .AtomicAdd, [ex_index(mut m, ex_global(mut m, g_tile), mk_slot), lit_u(mut m, 1u32)], su)
     let mk_body = blk(mut m, [st_expr(mut m, mk_bump)])
     m.funcs[mark.index.to_u64()].body = mk_body
 
     // ── cs(gid, lid, wg, nwg) ──
-    let cs_params: Vec<shader_ir.Param> = []
+    let cs_params: Vec<bgpu.ir.Param> = []
     cs_params.push(param("gid", v3u, false))
     cs_params.push(param("lid", su, false))
     cs_params.push(param("wg", v3u, false))
     cs_params.push(param("nwg", v3u, false))
     cs_params.push(param("lpos", v3u, false))
     let e2 = blk(mut m, [])
-    let cs = m.add_func(shader_ir.Function { name: "cs".clone(), span: shader_ir.Span {}, params: cs_params, result: void, body: e2, locals: [], stage: Option.Some(.Compute) })
-    let c_gid = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, v3u)
-    let c_lid = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, su)
-    let c_wg = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, v3u)
-    let c_nwg = ex_local(mut m, shader_ir.LocalId { index: 3u32 }, v3u)
+    let cs = m.add_func(bgpu.ir.Function { name: "cs".clone(), span: bgpu.ir.Span {}, params: cs_params, result: void, body: e2, locals: [], stage: Option.Some(.Compute) })
+    let c_gid = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v3u)
+    let c_lid = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, su)
+    let c_wg = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, v3u)
+    let c_nwg = ex_local(mut m, bgpu.ir.LocalId { index: 3u32 }, v3u)
     let cs_idx = add_local(mut m, cs, "idx", su)
     let cs_lamp = add_local(mut m, cs, "lamp", lamp_ty)
     let cs_lpos = add_local(mut m, cs, "lamp_pos", v4f)
@@ -1104,7 +1104,7 @@ pub fn build_compute() -> ComputeIds {
     let cs_orv = add_local(mut m, cs, "orv", su)
     let cs_xorv = add_local(mut m, cs, "xorv", su)
     let cs_loadv = add_local(mut m, cs, "loadv", su)
-    let cs_stmts: Vec<shader_ir.StmtId> = []
+    let cs_stmts: Vec<bgpu.ir.StmtId> = []
 
     // let idx = gid.x % 40u;
     let cs_idxx = arith(mut m, .Rem, ex_swz1(mut m, c_gid, 0u8), lit_u(mut m, 40u32))
@@ -1154,7 +1154,7 @@ pub fn build_compute() -> ComputeIds {
     cs_stmts.push(st_let(mut m, cs_loadv, ex_intr(mut m, .AtomicLoad, [ex_index(mut m, ex_global(mut m, g_counts), lit_u(mut m, 10u32))], su)))
     // total = sum + old + mval + cval + xval + subv + minv + andv + orv + xorv + loadv
     //       + lit + gid.x + lid + wg.x + nwg.y + lpos.z + u32(lamp.pos.x)
-    let parts: Vec<shader_ir.ExprId> = []
+    let parts: Vec<bgpu.ir.ExprId> = []
     parts.push(ex_local(mut m, cs_old, su))
     parts.push(ex_local(mut m, cs_mval, su))
     parts.push(ex_local(mut m, cs_cval, su))
@@ -1170,7 +1170,7 @@ pub fn build_compute() -> ComputeIds {
     parts.push(c_lid)
     parts.push(ex_swz1(mut m, c_wg, 0u8))
     parts.push(ex_swz1(mut m, c_nwg, 1u8))
-    parts.push(ex_swz1(mut m, ex_local(mut m, shader_ir.LocalId { index: 4u32 }, v3u), 2u8))
+    parts.push(ex_swz1(mut m, ex_local(mut m, bgpu.ir.LocalId { index: 4u32 }, v3u), 2u8))
     parts.push(ex_conv(mut m, ex_swz1(mut m, ex_local(mut m, cs_lpos, v4f), 0u8), su))
     let total = ex_local(mut m, cs_sum, su)
     for p in parts { total = arith(mut m, .Add, total, p) }
@@ -1184,22 +1184,22 @@ pub fn build_compute() -> ComputeIds {
     m.funcs[cs.index.to_u64()].body = cs_body
 
     // EntryIo
-    let inputs: Vec<shader_ir.IoSlot> = []
-    let s_gid = shader_ir.IoSlot { name: "gid".clone(), ty: v3u, source: .Param(0u32), builtin: Option.Some(.GlobalInvocationId) }
-    let s_lid = shader_ir.IoSlot { name: "lid".clone(), ty: su, source: .Param(1u32), builtin: Option.Some(.LocalInvocationIndex) }
-    let s_wg = shader_ir.IoSlot { name: "wg".clone(), ty: v3u, source: .Param(2u32), builtin: Option.Some(.WorkgroupId) }
-    let s_nwg = shader_ir.IoSlot { name: "nwg".clone(), ty: v3u, source: .Param(3u32), builtin: Option.Some(.NumWorkgroups) }
-    let s_lpos = shader_ir.IoSlot { name: "lpos".clone(), ty: v3u, source: .Param(4u32), builtin: Option.Some(.LocalInvocationId) }
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    let s_gid = bgpu.ir.IoSlot { name: "gid".clone(), ty: v3u, source: .Param(0u32), builtin: Option.Some(.GlobalInvocationId) }
+    let s_lid = bgpu.ir.IoSlot { name: "lid".clone(), ty: su, source: .Param(1u32), builtin: Option.Some(.LocalInvocationIndex) }
+    let s_wg = bgpu.ir.IoSlot { name: "wg".clone(), ty: v3u, source: .Param(2u32), builtin: Option.Some(.WorkgroupId) }
+    let s_nwg = bgpu.ir.IoSlot { name: "nwg".clone(), ty: v3u, source: .Param(3u32), builtin: Option.Some(.NumWorkgroups) }
+    let s_lpos = bgpu.ir.IoSlot { name: "lpos".clone(), ty: v3u, source: .Param(4u32), builtin: Option.Some(.LocalInvocationId) }
     inputs.push(s_gid)
     inputs.push(s_lid)
     inputs.push(s_wg)
     inputs.push(s_nwg)
     inputs.push(s_lpos)
-    let outputs: Vec<shader_ir.IoSlot> = []
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Compute, name: "cs".clone(), func: cs, span: shader_ir.Span {},
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Compute, name: "cs".clone(), func: cs, span: bgpu.ir.Span {},
         workgroup: Option.Some([8u32, 8u32, 1u32]),
-        io: shader_ir.EntryIo {
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -1553,19 +1553,19 @@ test "reachability, per-function globals and topological order" {
 }
 
 test "msl auto plans reconcile std140/std430 pads and packed float3" {
-    let m = shader_ir.Module.new()
-    let v4 = m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 4u8 })
-    let v3 = m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 3u8 })
-    let f = m.add_type(shader_ir.TypeKind.Scalar(.F32))
-    let f1: Vec<shader_ir.FieldDef> = []
+    let m = bgpu.ir.Module.new()
+    let v4 = m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 4u8 })
+    let v3 = m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 3u8 })
+    let f = m.add_type(bgpu.ir.TypeKind.Scalar(.F32))
+    let f1: Vec<bgpu.ir.FieldDef> = []
     f1.push(fdef_plain("a", v4, 0u32, 16u32))
     f1.push(fdef_plain("b", v3, 16u32, 12u32))
     f1.push(fdef_plain("c", f, 28u32, 4u32))
-    m.add_struct(shader_ir.StructDef { name: "Packed".clone(), rule: .Std430, fields: f1 })
-    let f2: Vec<shader_ir.FieldDef> = []
+    m.add_struct(bgpu.ir.StructDef { name: "Packed".clone(), rule: .Std430, fields: f1 })
+    let f2: Vec<bgpu.ir.FieldDef> = []
     f2.push(fdef_plain("a", v3, 0u32, 12u32))
     f2.push(fdef_plain("b", f, 16u32, 4u32))
-    m.add_struct(shader_ir.StructDef { name: "Uniformish".clone(), rule: .Std140, fields: f2 })
+    m.add_struct(bgpu.ir.StructDef { name: "Uniformish".clone(), rule: .Std140, fields: f2 })
     let plans = auto_msl_plans(m)
     assert plans.len() == 2u64
     // Std430: vec4 @0, packed vec3 @16 (12 bytes), float @28, size 32.
@@ -1585,18 +1585,18 @@ test "msl auto plans reconcile std140/std430 pads and packed float3" {
 // ── 7. Extras Module: Helper Sampler/Texture Params, TextureSampleLevel/Bias/Grad/Dimensions, Pack/Unpack, Math Intrinsics ──
 
 pub struct ExtrasIds {
-    pub m: shader_ir.Module
-    pub vs: shader_ir.FuncId
-    pub fs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub vs: bgpu.ir.FuncId
+    pub fs: bgpu.ir.FuncId
 }
 
 pub fn build_extras() -> ExtrasIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
     let sb = t_bool(mut m)
     let v2f = t_v2f(mut m)
-    let v2u = m.add_type(shader_ir.TypeKind.Vec { lane: .U32, width: 2u8 })
+    let v2u = m.add_type(bgpu.ir.TypeKind.Vec { lane: .U32, width: 2u8 })
     let v3f = t_v3f(mut m)
     let v4f = t_v4f(mut m)
     let samp_ty = t_sampler(mut m)
@@ -1604,78 +1604,78 @@ pub fn build_extras() -> ExtrasIds {
     let tex2darr = t_tex2d(mut m, true)
 
     // Varying
-    let vf: Vec<shader_ir.FieldDef> = []
-    let vf_pos = shader_ir.FieldDef { name: "position".clone(), ty: v4f, span: shader_ir.Span {}, builtin: Option.Some(.Position) }
+    let vf: Vec<bgpu.ir.FieldDef> = []
+    let vf_pos = bgpu.ir.FieldDef { name: "position".clone(), ty: v4f, span: bgpu.ir.Span {}, builtin: Option.Some(.Position) }
     vf.push(vf_pos)
     vf.push(fdef("uv", v2f, Option.Some(0u32), Option.None, 16u32, 8u32))
     vf.push(fdef("layer", sf, Option.Some(1u32), Option.None, 24u32, 4u32))
     vf.push(fdef("side", sf, Option.Some(2u32), Option.None, 28u32, 4u32))
-    let vf_idx = shader_ir.FieldDef {
-        name: "index".clone(), ty: su, span: shader_ir.Span {}, location: Option.Some(3u32),
+    let vf_idx = bgpu.ir.FieldDef {
+        name: "index".clone(), ty: su, span: bgpu.ir.Span {}, location: Option.Some(3u32),
         interp: Option.Some(.Flat), offset: 32u32, size: 4u32,
     }
     vf.push(vf_idx)
-    let varying = m.add_struct(shader_ir.StructDef {
+    let varying = m.add_struct(bgpu.ir.StructDef {
         name: "ExtrasVarying".clone(), rule: .Natural, fields: vf,
-        flags: shader_ir.StructFlags { varying: true },
+        flags: bgpu.ir.StructFlags { varying: true },
     })
 
     // FragOut
-    let of: Vec<shader_ir.FieldDef> = []
+    let of: Vec<bgpu.ir.FieldDef> = []
     of.push(fdef("colour", v4f, Option.Some(0u32), Option.None, 0u32, 16u32))
-    let of_cut = shader_ir.FieldDef { name: "cut".clone(), ty: sb, span: shader_ir.Span {}, is_discard: true }
+    let of_cut = bgpu.ir.FieldDef { name: "cut".clone(), ty: sb, span: bgpu.ir.Span {}, is_discard: true }
     of.push(of_cut)
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "ExtrasFragOut".clone(), rule: .Natural, fields: of,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
 
     // Globals
-    let g_edge = m.add_global(shader_ir.Global {
-        name: "door_edge".clone(), span: shader_ir.Span {}, ty: samp_ty, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
+    let g_edge = m.add_global(bgpu.ir.Global {
+        name: "door_edge".clone(), span: bgpu.ir.Span {}, ty: samp_ty, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
     })
-    let g_round = m.add_global(shader_ir.Global {
-        name: "door_round".clone(), span: shader_ir.Span {}, ty: samp_ty, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
+    let g_round = m.add_global(bgpu.ir.Global {
+        name: "door_round".clone(), span: bgpu.ir.Span {}, ty: samp_ty, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
     })
-    let g_pic0 = m.add_global(shader_ir.Global {
-        name: "picture0".clone(), span: shader_ir.Span {}, ty: tex2d, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
+    let g_pic0 = m.add_global(bgpu.ir.Global {
+        name: "picture0".clone(), span: bgpu.ir.Span {}, ty: tex2d, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
     })
-    let g_pic1 = m.add_global(shader_ir.Global {
-        name: "picture1".clone(), span: shader_ir.Span {}, ty: tex2darr, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
+    let g_pic1 = m.add_global(bgpu.ir.Global {
+        name: "picture1".clone(), span: bgpu.ir.Span {}, ty: tex2darr, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
     })
 
     // ── shade(samp: sampler, tex: texture2d, uv: vec2) -> vec4 ──
-    let sh_params: Vec<shader_ir.Param> = []
+    let sh_params: Vec<bgpu.ir.Param> = []
     sh_params.push(param("samp", samp_ty, false))
     sh_params.push(param("tex", tex2d, false))
     sh_params.push(param("uv", v2f, false))
     let e0 = blk(mut m, [])
-    let shade = m.add_func(shader_ir.Function { name: "shade".clone(), span: shader_ir.Span {}, params: sh_params, result: v4f, body: e0, locals: [], stage: Option.None })
-    let sh_samp = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, samp_ty)
-    let sh_tex = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, tex2d)
-    let sh_uv = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, v2f)
+    let shade = m.add_func(bgpu.ir.Function { name: "shade".clone(), span: bgpu.ir.Span {}, params: sh_params, result: v4f, body: e0, locals: [], stage: Option.None })
+    let sh_samp = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, samp_ty)
+    let sh_tex = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, tex2d)
+    let sh_uv = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, v2f)
     let sh_ret = ex_intr(mut m, .TextureSampleLevel, [sh_tex, sh_samp, sh_uv, lit_f(mut m, 1.0)], v4f)
     let sh_body = blk(mut m, [st_return(mut m, sh_ret)])
     m.funcs[shade.index.to_u64()].body = sh_body
 
     // ── vs(i: u32 @vertex_index) -> ExtrasVarying (no record/shape attributes) ──
     let var_ty = t_struct_t(mut m, varying)
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(param("i", su, false))
     let e1 = blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function { name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: var_ty, body: e1, locals: [], stage: Option.Some(.Vertex) })
-    let x_i = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, su)
+    let vs = m.add_func(bgpu.ir.Function { name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: var_ty, body: e1, locals: [], stage: Option.Some(.Vertex) })
+    let x_i = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, su)
     let l_x = add_local(mut m, vs, "x", sf)
     let l_y = add_local(mut m, vs, "y", sf)
     let l_layer = add_local(mut m, vs, "layer", sf)
     let l_side = add_local(mut m, vs, "side", sf)
     let l_uv = add_local(mut m, vs, "uv", v2f)
     let l_pos = add_local(mut m, vs, "pos", v4f)
-    let vs_stmts: Vec<shader_ir.StmtId> = []
+    let vs_stmts: Vec<bgpu.ir.StmtId> = []
     let cx1 = cmp_op(mut m, .Eq, x_i, lit_u(mut m, 1u32))
     let cx3 = cmp_op(mut m, .Eq, x_i, lit_u(mut m, 3u32))
     let cx = bin_op(mut m, .LogicalOr, cx1, cx3, sb)
@@ -1702,13 +1702,13 @@ pub fn build_extras() -> ExtrasIds {
     m.funcs[vs.index.to_u64()].body = vs_body
 
     // ── fs(v: ExtrasVarying, front: bool @front_facing) -> ExtrasFragOut ──
-    let fs_params: Vec<shader_ir.Param> = []
+    let fs_params: Vec<bgpu.ir.Param> = []
     fs_params.push(param("v", var_ty, false))
     fs_params.push(param("front", sb, false))
     let e2 = blk(mut m, [])
-    let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: e2, locals: [], stage: Option.Some(.Fragment) })
-    let g_v = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, var_ty)
-    let g_front = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, sb)
+    let fs = m.add_func(bgpu.ir.Function { name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: t_struct_t(mut m, frag_out), body: e2, locals: [], stage: Option.Some(.Fragment) })
+    let g_v = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, var_ty)
+    let g_front = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, sb)
     let e_uv = add_local(mut m, fs, "uv", v2f)
     let e_uv2 = add_local(mut m, fs, "uv2", v3f)
     let e_a = add_local(mut m, fs, "a", v4f)
@@ -1738,7 +1738,7 @@ pub fn build_extras() -> ExtrasIds {
     let e_fm = add_local(mut m, fs, "fm", sf)
     let e_col = add_local(mut m, fs, "colour", v4f)
     let e_cut = add_local(mut m, fs, "cut", sb)
-    let fs_stmts: Vec<shader_ir.StmtId> = []
+    let fs_stmts: Vec<bgpu.ir.StmtId> = []
 
     let v_uv = ex_field(mut m, g_v, 1u32)
     let v_layer = ex_field(mut m, g_v, 2u32)
@@ -1808,36 +1808,36 @@ pub fn build_extras() -> ExtrasIds {
     m.funcs[fs.index.to_u64()].body = fs_body
 
     // EntryIo
-    let vs_inputs: Vec<shader_ir.IoSlot> = []
-    let s_i = shader_ir.IoSlot { name: "i".clone(), ty: su, source: .Param(0u32), builtin: Option.Some(.VertexIndex) }
+    let vs_inputs: Vec<bgpu.ir.IoSlot> = []
+    let s_i = bgpu.ir.IoSlot { name: "i".clone(), ty: su, source: .Param(0u32), builtin: Option.Some(.VertexIndex) }
     vs_inputs.push(s_i)
-    let vs_outputs: Vec<shader_ir.IoSlot> = []
+    let vs_outputs: Vec<bgpu.ir.IoSlot> = []
     vs_outputs.push(io_slot_builtin("position", v4f, .Field { struct_: varying, field: 0u32 }, .Position))
     vs_outputs.push(io_slot_at("uv", v2f, .Field { struct_: varying, field: 1u32 }, 0u32))
     vs_outputs.push(io_slot_at("layer", sf, .Field { struct_: varying, field: 2u32 }, 1u32))
     vs_outputs.push(io_slot_at("side", sf, .Field { struct_: varying, field: 3u32 }, 2u32))
-    let s_kind = shader_ir.IoSlot {
+    let s_kind = bgpu.ir.IoSlot {
         name: "index".clone(), ty: su, source: .Field { struct_: varying, field: 4u32 },
         location: Option.Some(3u32), interp: Option.Some(.Flat),
     }
     vs_outputs.push(s_kind)
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs: vs_inputs, outputs: vs_outputs,
         },
     })
-    let fs_inputs: Vec<shader_ir.IoSlot> = []
+    let fs_inputs: Vec<bgpu.ir.IoSlot> = []
     fs_inputs.push(io_slot("v", var_ty, .Param(0u32)))
-    let s_front = shader_ir.IoSlot { name: "front".clone(), ty: sb, source: .Param(1u32), builtin: Option.Some(.FrontFacing) }
+    let s_front = bgpu.ir.IoSlot { name: "front".clone(), ty: sb, source: .Param(1u32), builtin: Option.Some(.FrontFacing) }
     fs_inputs.push(s_front)
-    let fs_outputs: Vec<shader_ir.IoSlot> = []
+    let fs_outputs: Vec<bgpu.ir.IoSlot> = []
     fs_outputs.push(io_slot_at("colour", v4f, .Field { struct_: frag_out, field: 0u32 }, 0u32))
     fs_outputs.push(io_slot("cut", sb, .Field { struct_: frag_out, field: 1u32 }))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs: fs_inputs, outputs: fs_outputs,
         },
@@ -1931,66 +1931,66 @@ test "extras MSL compiles with real xcrun metal" {
 // ── 7. W2-C: DepthRange, GLSL ES version, compare/FragCoord/cube, WGSL switch, Door \n, glslangValidator ──
 
 pub struct ProbeIds {
-    pub m: shader_ir.Module
-    pub fs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub fs: bgpu.ir.FuncId
 }
 
 /// Fragment probe: bare params frag_coord(@builtin FragCoord)/uv/dir/kind, depth-compare
 /// sampling (plain + level), cube sampling, and a switch (default iff `with_default`).
 pub fn build_probe(with_default: bool) -> ProbeIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
     let v2f = t_v2f(mut m)
     let v3f = t_v3f(mut m)
     let v4f = t_v4f(mut m)
 
-    let depth_ty = m.add_type(shader_ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: true, sampled: true })
-    let cube_ty = m.add_type(shader_ir.TypeKind.Texture { dim: .Cube, arrayed: false, depth: false, sampled: true })
-    let samp_cmp_ty = m.add_type(shader_ir.TypeKind.Sampler { comparison: true })
+    let depth_ty = m.add_type(bgpu.ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: true, sampled: true })
+    let cube_ty = m.add_type(bgpu.ir.TypeKind.Texture { dim: .Cube, arrayed: false, depth: false, sampled: true })
+    let samp_cmp_ty = m.add_type(bgpu.ir.TypeKind.Sampler { comparison: true })
 
-    let fo_fields: Vec<shader_ir.FieldDef> = []
+    let fo_fields: Vec<bgpu.ir.FieldDef> = []
     fo_fields.push(fdef("colour", v4f, Option.Some(0u32), Option.None, 0u32, 16u32))
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "ProbeOut".clone(), rule: .Natural, fields: fo_fields,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
 
-    let g_shadow = m.add_global(shader_ir.Global {
-        name: "shadow_map".clone(), span: shader_ir.Span {}, ty: depth_ty, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
+    let g_shadow = m.add_global(bgpu.ir.Global {
+        name: "shadow_map".clone(), span: bgpu.ir.Span {}, ty: depth_ty, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }), access: .Read, init: Option.None,
     })
-    let g_cube = m.add_global(shader_ir.Global {
-        name: "sky_cube".clone(), span: shader_ir.Span {}, ty: cube_ty, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
+    let g_cube = m.add_global(bgpu.ir.Global {
+        name: "sky_cube".clone(), span: bgpu.ir.Span {}, ty: cube_ty, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 5u32 }), access: .Read, init: Option.None,
     })
-    let g_edge = m.add_global(shader_ir.Global {
-        name: "shadow_edge".clone(), span: shader_ir.Span {}, ty: samp_cmp_ty, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
+    let g_edge = m.add_global(bgpu.ir.Global {
+        name: "shadow_edge".clone(), span: bgpu.ir.Span {}, ty: samp_cmp_ty, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
     })
-    let g_csamp = m.add_global(shader_ir.Global {
-        name: "cube_sampler".clone(), span: shader_ir.Span {}, ty: t_sampler(mut m), space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
+    let g_csamp = m.add_global(bgpu.ir.Global {
+        name: "cube_sampler".clone(), span: bgpu.ir.Span {}, ty: t_sampler(mut m), space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
     })
 
     // fs(frag_coord: vec4, uv: vec2, dir: vec3, kind: u32) -> ProbeOut
-    let fs_params: Vec<shader_ir.Param> = []
+    let fs_params: Vec<bgpu.ir.Param> = []
     fs_params.push(param("frag_coord", v4f, false))
     fs_params.push(param("uv", v2f, false))
     fs_params.push(param("dir", v3f, false))
     fs_params.push(param("kind", su, false))
     let empty = blk(mut m, [])
     let out_ty = t_struct_t(mut m, frag_out)
-    let fs = m.add_func(shader_ir.Function { name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: out_ty, body: empty, locals: [], stage: Option.Some(.Fragment) })
-    let p_fc = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, v4f)
-    let p_uv = ex_local(mut m, shader_ir.LocalId { index: 1u32 }, v2f)
-    let p_dir = ex_local(mut m, shader_ir.LocalId { index: 2u32 }, v3f)
-    let p_kind = ex_local(mut m, shader_ir.LocalId { index: 3u32 }, su)
+    let fs = m.add_func(bgpu.ir.Function { name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: out_ty, body: empty, locals: [], stage: Option.Some(.Fragment) })
+    let p_fc = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v4f)
+    let p_uv = ex_local(mut m, bgpu.ir.LocalId { index: 1u32 }, v2f)
+    let p_dir = ex_local(mut m, bgpu.ir.LocalId { index: 2u32 }, v3f)
+    let p_kind = ex_local(mut m, bgpu.ir.LocalId { index: 3u32 }, su)
     let l_shadow = add_local(mut m, fs, "shadow", sf)
     let l_shadow_lvl = add_local(mut m, fs, "shadow_lvl", sf)
     let l_cube = add_local(mut m, fs, "sky", v4f)
     let l_acc = add_local(mut m, fs, "acc", sf)
-    let stmts: Vec<shader_ir.StmtId> = []
+    let stmts: Vec<bgpu.ir.StmtId> = []
 
     let shadow_x = ex_intr(mut m, .TextureSampleCompare, [ex_global(mut m, g_shadow), ex_global(mut m, g_edge), p_uv, lit_f(mut m, 0.5)], sf)
     stmts.push(st_let(mut m, l_shadow, shadow_x))
@@ -2001,13 +2001,13 @@ pub fn build_probe(with_default: bool) -> ProbeIds {
     stmts.push(st_var_init(mut m, l_acc, ex_local(mut m, l_shadow, sf)))
 
     let case0_body = blk(mut m, [st_assign(mut m, ex_local(mut m, l_acc, sf), .Add, ex_local(mut m, l_shadow_lvl, sf))])
-    let cases: Vec<shader_ir.SwitchCase> = []
-    cases.push(shader_ir.SwitchCase { selectors: [0i32].to_vec(), is_default: false, body: case0_body, span: shader_ir.Span {} })
+    let cases: Vec<bgpu.ir.SwitchCase> = []
+    cases.push(bgpu.ir.SwitchCase { selectors: [0i32].to_vec(), is_default: false, body: case0_body, span: bgpu.ir.Span {} })
     if with_default {
         let def_body = blk(mut m, [st_assign(mut m, ex_local(mut m, l_acc, sf), .Assign, lit_f(mut m, 0.25))])
-        cases.push(shader_ir.SwitchCase { selectors: Vec.new<i32>(), is_default: true, body: def_body, span: shader_ir.Span {} })
+        cases.push(bgpu.ir.SwitchCase { selectors: Vec.new<i32>(), is_default: true, body: def_body, span: bgpu.ir.Span {} })
     }
-    stmts.push(st(mut m, shader_ir.StmtKind.Switch { scrutinee: p_kind, cases }))
+    stmts.push(st(mut m, bgpu.ir.StmtKind.Switch { scrutinee: p_kind, cases }))
     let _ = p_fc
 
     let colour = ex_vec(mut m, v4f, [
@@ -2020,16 +2020,16 @@ pub fn build_probe(with_default: bool) -> ProbeIds {
     let body = blk(mut m, stmts)
     m.funcs[fs.index.to_u64()].body = body
 
-    let inputs: Vec<shader_ir.IoSlot> = []
+    let inputs: Vec<bgpu.ir.IoSlot> = []
     inputs.push(io_slot_builtin("frag_coord", v4f, .Param(0u32), .FragCoord))
     inputs.push(io_slot_at("uv", v2f, .Param(1u32), 0u32))
     inputs.push(io_slot_at("dir", v3f, .Param(2u32), 1u32))
     inputs.push(io_slot_at("kind", su, .Param(3u32), 2u32))
-    let outputs: Vec<shader_ir.IoSlot> = []
+    let outputs: Vec<bgpu.ir.IoSlot> = []
     outputs.push(io_slot_at("colour", v4f, .Field { struct_: frag_out, field: 0u32 }, 0u32))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -2038,40 +2038,40 @@ pub fn build_probe(with_default: bool) -> ProbeIds {
 }
 
 pub struct StorageVsIds {
-    pub m: shader_ir.Module
-    pub vs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub vs: bgpu.ir.FuncId
 }
 
 /// Vertex probe referencing a Storage global (ES 3.10 SSBO) from the vertex stage.
 pub fn build_storage_vs() -> StorageVsIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let v4f = t_v4f(mut m)
-    let bf: Vec<shader_ir.FieldDef> = []
+    let bf: Vec<bgpu.ir.FieldDef> = []
     bf.push(fdef_plain("pos", v4f, 0u32, 16u32))
-    let buf = m.add_struct(shader_ir.StructDef { name: "Buf".clone(), rule: .Std430, fields: bf })
+    let buf = m.add_struct(bgpu.ir.StructDef { name: "Buf".clone(), rule: .Std430, fields: bf })
     let buf_ty = t_struct_t(mut m, buf)
-    let g_data = m.add_global(shader_ir.Global {
-        name: "data".clone(), span: shader_ir.Span {}, ty: buf_ty, space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let g_data = m.add_global(bgpu.ir.Global {
+        name: "data".clone(), span: bgpu.ir.Span {}, ty: buf_ty, space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(param("pos", v4f, false))
     let empty = blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function { name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: v4f, body: empty, locals: [], stage: Option.Some(.Vertex) })
-    let p_pos = ex_local(mut m, shader_ir.LocalId { index: 0u32 }, v4f)
+    let vs = m.add_func(bgpu.ir.Function { name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: v4f, body: empty, locals: [], stage: Option.Some(.Vertex) })
+    let p_pos = ex_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v4f)
     let l_p = add_local(mut m, vs, "p", v4f)
-    let stmts: Vec<shader_ir.StmtId> = []
+    let stmts: Vec<bgpu.ir.StmtId> = []
     stmts.push(st_let(mut m, l_p, ex_field(mut m, ex_global(mut m, g_data), 0u32)))
     stmts.push(st_return(mut m, arith(mut m, .Add, ex_local(mut m, l_p, v4f), p_pos)))
     let body = blk(mut m, stmts)
     m.funcs[vs.index.to_u64()].body = body
-    let inputs: Vec<shader_ir.IoSlot> = []
+    let inputs: Vec<bgpu.ir.IoSlot> = []
     inputs.push(io_slot_at("pos", v4f, .Param(0u32), 0u32))
-    let outputs: Vec<shader_ir.IoSlot> = []
+    let outputs: Vec<bgpu.ir.IoSlot> = []
     outputs.push(io_slot_builtin("position", v4f, .Result, .Position))
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -2080,13 +2080,13 @@ pub fn build_storage_vs() -> StorageVsIds {
 }
 
 test "depth range abi selects glsl z remap epilogue" {
-    assert shader_ir.HostAbi.generic().depth_range == .ZeroToOne
-    assert shader_ir.HostAbi.vein_door().depth_range == .NegOneToOne
+    assert bgpu.ir.HostAbi.generic().depth_range == .ZeroToOne
+    assert bgpu.ir.HostAbi.vein_door().depth_range == .NegOneToOne
     let built = build_minimap()
-    let (vs_generic, gd) = emit_glsl_with(built.m, .Vertex, shader_ir.HostAbi.generic())
+    let (vs_generic, gd) = emit_glsl_with(built.m, .Vertex, bgpu.ir.HostAbi.generic())
     assert gd.len() == 0u64
     assert vs_generic.contains("gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;") == false
-    let neg = shader_ir.HostAbi.generic()
+    let neg = bgpu.ir.HostAbi.generic()
     neg.depth_range = .NegOneToOne
     let (vs_neg, nd) = emit_glsl_with(built.m, .Vertex, neg)
     assert nd.len() == 0u64
@@ -2097,22 +2097,22 @@ test "depth range abi selects glsl z remap epilogue" {
 
 test "glsl es version header and compute auto-upgrade" {
     let builtin = build_minimap()
-    let abi310 = shader_ir.HostAbi.vein_door()
+    let abi310 = bgpu.ir.HostAbi.vein_door()
     abi310.glsl_es_version = 310u32
     let (vs310, vd) = emit_glsl_with(builtin.m, .Vertex, abi310)
     assert vd.len() == 0u64
     assert vs310.starts_with("#version 310 es\n")
-    let abi300 = shader_ir.HostAbi.generic()
+    let abi300 = bgpu.ir.HostAbi.generic()
     let (vs300, _) = emit_glsl_with(builtin.m, .Vertex, abi300)
     assert vs300.starts_with("#version 300 es\n")
     let (fs300, _) = emit_glsl_with(builtin.m, .Fragment, abi300)
     assert fs300.starts_with("#version 300 es\n")
 
     let comp = build_compute()
-    let (cs300, cd) = emit_glsl_with(comp.m, .Compute, shader_ir.HostAbi.generic())
+    let (cs300, cd) = emit_glsl_with(comp.m, .Compute, bgpu.ir.HostAbi.generic())
     assert cd.len() == 0u64
     assert cs300.starts_with("#version 310 es\n")
-    let abi320 = shader_ir.HostAbi.generic()
+    let abi320 = bgpu.ir.HostAbi.generic()
     abi320.glsl_es_version = 320u32
     let (cs320, _) = emit_glsl_with(comp.m, .Compute, abi320)
     assert cs320.starts_with("#version 320 es\n")
@@ -2120,13 +2120,13 @@ test "glsl es version header and compute auto-upgrade" {
 
 test "storage buffer in vertex requires glsl es 310" {
     let built = build_storage_vs()
-    let (vs300, d300) = emit_glsl_with(built.m, .Vertex, shader_ir.HostAbi.generic())
+    let (vs300, d300) = emit_glsl_with(built.m, .Vertex, bgpu.ir.HostAbi.generic())
     assert vs300 == ""
     assert d300.len() == 1u64
     assert d300[0u64].message.contains("Storage buffer")
     assert d300[0u64].message.contains("310")
     assert d300[0u64].severity == .Error
-    let abi310 = shader_ir.HostAbi.generic()
+    let abi310 = bgpu.ir.HostAbi.generic()
     abi310.glsl_es_version = 310u32
     let (vs310, d310) = emit_glsl_with(built.m, .Vertex, abi310)
     assert d310.len() == 0u64

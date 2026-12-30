@@ -1,10 +1,10 @@
 /// SPIR-V emission tests: real modules through `emit_spirv` -> `spirv_verify` (pure Blood)
 /// -> real Khronos `spirv-val --target-env vulkan1.1` (test-only, skip-if-absent).
-namespace shader_emit
+namespace bgpu.emit
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn spv_assert_no_diags(ds: Vec<shader_ir.Diagnostic>) {
+fn spv_assert_no_diags(ds: Vec<bgpu.ir.Diagnostic>) {
     if ds.len() > 0u64 {
         for d in ds { dbg(d.message.clone()) }
     }
@@ -80,8 +80,8 @@ fn assert_spirv_ok(name: str, words: Vec<u32>) -> bool needs { std.sys.Fs, std.s
 test "spirv minimap vertex and fragment pass spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_minimap()
-        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
-        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
+        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(vd)
         spv_assert_no_diags(fd)
         assert vs.len() > 20u64
@@ -98,8 +98,8 @@ test "spirv minimap vertex and fragment pass spirv_verify and spirv-val" {
 test "spirv figures vertex and fragment pass spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_figures()
-        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
-        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
+        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(vd)
         spv_assert_no_diags(fd)
         assert spv_contains_opcode(vs.clone(), 251u32)
@@ -115,7 +115,7 @@ test "spirv figures vertex and fragment pass spirv_verify and spirv-val" {
 test "spirv probe depth-compare fragment passes spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_probe(true)
-        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(fd)
         assert spv_contains_opcode(fs.clone(), 89u32)
         assert spv_contains_opcode(fs.clone(), 90u32)
@@ -125,57 +125,57 @@ test "spirv probe depth-compare fragment passes spirv_verify and spirv-val" {
 
 // ── 4. Custom texture + shadow-compare + fwidth fragment shader ───────────────
 
-fn sv_t_f32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.F32)) }
-fn sv_t_bool(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.Bool)) }
-fn sv_t_v2f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
-fn sv_t_v4f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
-fn sv_t_tex2d(mut m: shader_ir.Module) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: false, sampled: true })
+fn sv_t_f32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.F32)) }
+fn sv_t_bool(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.Bool)) }
+fn sv_t_v2f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
+fn sv_t_v4f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
+fn sv_t_tex2d(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: false, sampled: true })
 }
-fn sv_t_depth2d(mut m: shader_ir.Module) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: true, sampled: true })
+fn sv_t_depth2d(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Texture { dim: .D2, arrayed: false, depth: true, sampled: true })
 }
-fn sv_t_sampler(mut m: shader_ir.Module) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Sampler { comparison: false })
+fn sv_t_sampler(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Sampler { comparison: false })
 }
-fn sv_t_sampler_cmp(mut m: shader_ir.Module) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Sampler { comparison: true })
+fn sv_t_sampler_cmp(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Sampler { comparison: true })
 }
-fn sv_ex(mut m: shader_ir.Module, kind: shader_ir.ExprKind, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: kind.clone(), ty, span: shader_ir.Span {} })
+fn sv_ex(mut m: bgpu.ir.Module, kind: bgpu.ir.ExprKind, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: kind.clone(), ty, span: bgpu.ir.Span {} })
 }
-fn sv_st(mut m: shader_ir.Module, kind: shader_ir.StmtKind) -> shader_ir.StmtId {
-    m.add_stmt(shader_ir.Stmt { kind: kind.clone(), span: shader_ir.Span {} })
+fn sv_st(mut m: bgpu.ir.Module, kind: bgpu.ir.StmtKind) -> bgpu.ir.StmtId {
+    m.add_stmt(bgpu.ir.Stmt { kind: kind.clone(), span: bgpu.ir.Span {} })
 }
-fn sv_blk(mut m: shader_ir.Module, stmts: [shader_ir.StmtId]) -> shader_ir.BlockId {
-    m.add_block(shader_ir.Block { stmts: stmts.to_vec(), span: shader_ir.Span {} })
+fn sv_blk(mut m: bgpu.ir.Module, stmts: [bgpu.ir.StmtId]) -> bgpu.ir.BlockId {
+    m.add_block(bgpu.ir.Block { stmts: stmts.to_vec(), span: bgpu.ir.Span {} })
 }
-fn sv_lit_f(mut m: shader_ir.Module, x: f32) -> shader_ir.ExprId {
+fn sv_lit_f(mut m: bgpu.ir.Module, x: f32) -> bgpu.ir.ExprId {
     let ty = sv_t_f32(mut m)
-    sv_ex(mut m, shader_ir.ExprKind.Literal(.F32(x)), ty)
+    sv_ex(mut m, bgpu.ir.ExprKind.Literal(.F32(x)), ty)
 }
-fn sv_global(mut m: shader_ir.Module, gid: shader_ir.GlobalId) -> shader_ir.ExprId {
+fn sv_global(mut m: bgpu.ir.Module, gid: bgpu.ir.GlobalId) -> bgpu.ir.ExprId {
     let ty = m.globals[gid.index.to_u64()].ty
-    sv_ex(mut m, shader_ir.ExprKind.Global(gid), ty)
+    sv_ex(mut m, bgpu.ir.ExprKind.Global(gid), ty)
 }
-fn sv_local(mut m: shader_ir.Module, id: u32, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    sv_ex(mut m, shader_ir.ExprKind.Local(shader_ir.LocalId { index: id }), ty)
+fn sv_local(mut m: bgpu.ir.Module, id: u32, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    sv_ex(mut m, bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: id }), ty)
 }
-fn sv_add_local(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str, ty: shader_ir.TypeId) -> shader_ir.LocalId {
+fn sv_add_local(mut m: bgpu.ir.Module, fid: bgpu.ir.FuncId, name: str, ty: bgpu.ir.TypeId) -> bgpu.ir.LocalId {
     let fi = fid.index.to_u64()
     let pcount = m.funcs[fi].params.len().to_u32()
     let idx = m.funcs[fi].locals.len().to_u32()
-    m.funcs[fi].locals.push(shader_ir.Local { name: name.clone(), ty, span: shader_ir.Span {} })
-    shader_ir.LocalId { index: pcount + idx }
+    m.funcs[fi].locals.push(bgpu.ir.Local { name: name.clone(), ty, span: bgpu.ir.Span {} })
+    bgpu.ir.LocalId { index: pcount + idx }
 }
 
 pub struct ShadowIds {
-    pub m: shader_ir.Module
-    pub fs: shader_ir.FuncId
+    pub m: bgpu.ir.Module
+    pub fs: bgpu.ir.FuncId
 }
 
 pub fn build_shadow() -> ShadowIds {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let sf = sv_t_f32(mut m)
     let sb = sv_t_bool(mut m)
     let v2f = sv_t_v2f(mut m)
@@ -185,43 +185,43 @@ pub fn build_shadow() -> ShadowIds {
     let samp = sv_t_sampler(mut m)
     let samp_cmp = sv_t_sampler_cmp(mut m)
     // FragOut { colour @loc0, cut discard }
-    let fo_fields: Vec<shader_ir.FieldDef> = []
-    fo_fields.push(shader_ir.FieldDef {
-        name: "colour".clone(), ty: v4f, span: shader_ir.Span {},
+    let fo_fields: Vec<bgpu.ir.FieldDef> = []
+    fo_fields.push(bgpu.ir.FieldDef {
+        name: "colour".clone(), ty: v4f, span: bgpu.ir.Span {},
         location: Option.Some(0u32), builtin: Option.None, interp: Option.None,
         packed: Option.None, is_discard: false, offset: 0u32, size: 16u32,
     })
-    fo_fields.push(shader_ir.FieldDef {
-        name: "cut".clone(), ty: sb, span: shader_ir.Span {},
+    fo_fields.push(bgpu.ir.FieldDef {
+        name: "cut".clone(), ty: sb, span: bgpu.ir.Span {},
         location: Option.None, builtin: Option.None, interp: Option.None,
         packed: Option.None, is_discard: true, offset: 16u32, size: 4u32,
     })
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "FragOut".clone(), rule: .Natural, fields: fo_fields,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
-    let frag_ty = m.add_type(shader_ir.TypeKind.Struct(frag_out))
-    let g_pic = m.add_global(shader_ir.Global {
-        name: "picture0".clone(), span: shader_ir.Span {}, ty: tex, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let frag_ty = m.add_type(bgpu.ir.TypeKind.Struct(frag_out))
+    let g_pic = m.add_global(bgpu.ir.Global {
+        name: "picture0".clone(), span: bgpu.ir.Span {}, ty: tex, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
-    let g_shadow = m.add_global(shader_ir.Global {
-        name: "shadow_map".clone(), span: shader_ir.Span {}, ty: depth, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
+    let g_shadow = m.add_global(bgpu.ir.Global {
+        name: "shadow_map".clone(), span: bgpu.ir.Span {}, ty: depth, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .Read, init: Option.None,
     })
-    let g_edge = m.add_global(shader_ir.Global {
-        name: "door_edge".clone(), span: shader_ir.Span {}, ty: samp, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
+    let g_edge = m.add_global(bgpu.ir.Global {
+        name: "door_edge".clone(), span: bgpu.ir.Span {}, ty: samp, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }), access: .Read, init: Option.None,
     })
-    let g_scmp = m.add_global(shader_ir.Global {
-        name: "shadow_sampler".clone(), span: shader_ir.Span {}, ty: samp_cmp, space: .Handle,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
+    let g_scmp = m.add_global(bgpu.ir.Global {
+        name: "shadow_sampler".clone(), span: bgpu.ir.Span {}, ty: samp_cmp, space: .Handle,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 3u32 }), access: .Read, init: Option.None,
     })
-    let fs_params: Vec<shader_ir.Param> = []
-    fs_params.push(shader_ir.Param { name: "uv".clone(), ty: v2f, by_ref: false, span: shader_ir.Span {} })
+    let fs_params: Vec<bgpu.ir.Param> = []
+    fs_params.push(bgpu.ir.Param { name: "uv".clone(), ty: v2f, by_ref: false, span: bgpu.ir.Span {} })
     let empty = sv_blk(mut m, [])
-    let fs = m.add_func(shader_ir.Function {
-        name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: frag_ty,
+    let fs = m.add_func(bgpu.ir.Function {
+        name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: frag_ty,
         body: empty, locals: [], stage: Option.Some(.Fragment),
     })
     let p_uv = sv_local(mut m, 0u32, v2f)
@@ -230,60 +230,60 @@ pub fn build_shadow() -> ShadowIds {
     let l_w = sv_add_local(mut m, fs, "w", sf)
     let l_out = sv_add_local(mut m, fs, "colour", v4f)
     let l_cut = sv_add_local(mut m, fs, "cut", sb)
-    let stmts: Vec<shader_ir.StmtId> = []
+    let stmts: Vec<bgpu.ir.StmtId> = []
     let uv_ref = sv_local(mut m, 0u32, v2f)
-    let col_x = sv_ex(mut m, shader_ir.ExprKind.Intrinsic {
+    let col_x = sv_ex(mut m, bgpu.ir.ExprKind.Intrinsic {
         which: .TextureSample,
         args: [sv_global(mut m, g_pic), sv_global(mut m, g_edge), uv_ref].to_vec(),
     }, v4f)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Let { local: l_col, init: col_x }))
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Let { local: l_col, init: col_x }))
     let uv_ref2 = sv_local(mut m, 0u32, v2f)
-    let sh_x = sv_ex(mut m, shader_ir.ExprKind.Intrinsic {
+    let sh_x = sv_ex(mut m, bgpu.ir.ExprKind.Intrinsic {
         which: .TextureSampleCompare,
         args: [sv_global(mut m, g_shadow), sv_global(mut m, g_scmp), uv_ref2, sv_lit_f(mut m, 0.5)].to_vec(),
     }, sf)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Let { local: l_sh, init: sh_x }))
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Let { local: l_sh, init: sh_x }))
     let uvx_ty = sf
-    let uvx = sv_ex(mut m, shader_ir.ExprKind.Swizzle { base: p_uv, parts: [0u8].to_vec() }, uvx_ty)
-    let w_x = sv_ex(mut m, shader_ir.ExprKind.Intrinsic { which: .Fwidth, args: [uvx].to_vec() }, sf)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Let { local: l_w, init: w_x }))
+    let uvx = sv_ex(mut m, bgpu.ir.ExprKind.Swizzle { base: p_uv, parts: [0u8].to_vec() }, uvx_ty)
+    let w_x = sv_ex(mut m, bgpu.ir.ExprKind.Intrinsic { which: .Fwidth, args: [uvx].to_vec() }, sf)
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Let { local: l_w, init: w_x }))
     let sh_ref = sv_local(mut m, l_sh.index, sf)
     let w_ref = sv_local(mut m, l_w.index, sf)
     let col_ref = sv_local(mut m, l_col.index, v4f)
-    let m4_x = sv_ex(mut m, shader_ir.ExprKind.Construct {
-        kind: shader_ir.ConstructKind.Vector,
+    let m4_x = sv_ex(mut m, bgpu.ir.ExprKind.Construct {
+        kind: bgpu.ir.ConstructKind.Vector,
         args: [sh_ref, w_ref, sv_local(mut m, l_sh.index, sf), sv_lit_f(mut m, 1.0)].to_vec(),
     }, v4f)
-    let out_x = sv_ex(mut m, shader_ir.ExprKind.Binary { op: .Mul, lhs: col_ref, rhs: m4_x }, v4f)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Let { local: l_out, init: out_x }))
-    let cut_x = sv_ex(mut m, shader_ir.ExprKind.Binary {
+    let out_x = sv_ex(mut m, bgpu.ir.ExprKind.Binary { op: .Mul, lhs: col_ref, rhs: m4_x }, v4f)
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Let { local: l_out, init: out_x }))
+    let cut_x = sv_ex(mut m, bgpu.ir.ExprKind.Binary {
         op: .Lt, lhs: sv_local(mut m, l_sh.index, sf), rhs: sv_lit_f(mut m, 0.01),
     }, sb)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Let { local: l_cut, init: cut_x }))
-    let ret_x = sv_ex(mut m, shader_ir.ExprKind.Construct {
-        kind: shader_ir.ConstructKind.Struct(frag_out),
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Let { local: l_cut, init: cut_x }))
+    let ret_x = sv_ex(mut m, bgpu.ir.ExprKind.Construct {
+        kind: bgpu.ir.ConstructKind.Struct(frag_out),
         args: [sv_local(mut m, l_out.index, v4f), sv_local(mut m, l_cut.index, sb)].to_vec(),
     }, frag_ty)
-    stmts.push(sv_st(mut m, shader_ir.StmtKind.Return { value: Option.Some(ret_x) }))
+    stmts.push(sv_st(mut m, bgpu.ir.StmtKind.Return { value: Option.Some(ret_x) }))
     let body = sv_blk(mut m, stmts)
     m.funcs[fs.index.to_u64()].body = body
-    let inputs: Vec<shader_ir.IoSlot> = []
-    inputs.push(shader_ir.IoSlot {
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    inputs.push(bgpu.ir.IoSlot {
         name: "uv".clone(), ty: v2f, source: .Param(0u32),
         location: Option.Some(0u32), builtin: Option.None, interp: Option.None,
     })
-    let outputs: Vec<shader_ir.IoSlot> = []
-    outputs.push(shader_ir.IoSlot {
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    outputs.push(bgpu.ir.IoSlot {
         name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 },
         location: Option.Some(0u32), builtin: Option.None, interp: Option.None,
     })
-    outputs.push(shader_ir.IoSlot {
+    outputs.push(bgpu.ir.IoSlot {
         name: "cut".clone(), ty: sb, source: .Field { struct_: frag_out, field: 1u32 },
         location: Option.None, builtin: Option.None, interp: Option.None,
     })
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -295,7 +295,7 @@ pub fn build_shadow() -> ShadowIds {
 test "spirv shadow texture compare and fwidth fragment passes spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_shadow()
-        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(fd)
         assert spv_contains_opcode(fs.clone(), 87u32)
         assert spv_contains_opcode(fs.clone(), 89u32)
@@ -309,7 +309,7 @@ test "spirv shadow texture compare and fwidth fragment passes spirv_verify and s
 test "spirv compute shader passes spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_compute()
-        let (cs, cd) = emit_spirv(built.m.clone(), .Compute, shader_ir.HostAbi.generic())
+        let (cs, cd) = emit_spirv(built.m.clone(), .Compute, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(cd)
         assert spv_contains_opcode(cs.clone(), 224u32)
         assert spv_contains_opcode(cs.clone(), 234u32)
@@ -323,8 +323,8 @@ test "spirv compute shader passes spirv_verify and spirv-val" {
 test "spirv extras vertex and fragment pass spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_extras()
-        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
-        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
+        let (fs, fd) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(vd)
         spv_assert_no_diags(fd)
         assert spv_contains_opcode(fs.clone(), 103u32)
@@ -338,7 +338,7 @@ test "spirv extras vertex and fragment pass spirv_verify and spirv-val" {
 test "spirv storage vertex shader passes spirv_verify and spirv-val" {
     provide { std.sys.Host } {
         let built = build_storage_vs()
-        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
+        let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
         spv_assert_no_diags(vd)
         assert assert_spirv_ok("storage_vs", vs)?
     }
@@ -348,17 +348,17 @@ test "spirv storage vertex shader passes spirv_verify and spirv-val" {
 
 test "spirv emit_spirv_all bundle matches per-stage emission" {
     let built = build_minimap()
-    let (bundle, ds) = emit_spirv_all(built.m.clone(), shader_ir.HostAbi.generic())
+    let (bundle, ds) = emit_spirv_all(built.m.clone(), bgpu.ir.HostAbi.generic())
     spv_assert_no_diags(ds)
-    let (vs, _) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
-    let (fs, _) = emit_spirv(built.m.clone(), .Fragment, shader_ir.HostAbi.generic())
+    let (vs, _) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
+    let (fs, _) = emit_spirv(built.m.clone(), .Fragment, bgpu.ir.HostAbi.generic())
     assert spv_words_eq(bundle.vertex.clone(), vs)
     assert spv_words_eq(bundle.fragment.clone(), fs)
     assert bundle.compute.len() == 0u64
     let comp = build_compute()
-    let (cbundle, cd) = emit_spirv_all(comp.m.clone(), shader_ir.HostAbi.generic())
+    let (cbundle, cd) = emit_spirv_all(comp.m.clone(), bgpu.ir.HostAbi.generic())
     spv_assert_no_diags(cd)
-    let (cs, _) = emit_spirv(comp.m.clone(), .Compute, shader_ir.HostAbi.generic())
+    let (cs, _) = emit_spirv(comp.m.clone(), .Compute, bgpu.ir.HostAbi.generic())
     assert spv_words_eq(cbundle.compute.clone(), cs)
     assert cbundle.vertex.len() == 0u64
     assert cbundle.fragment.len() == 0u64
@@ -368,7 +368,7 @@ test "spirv emit_spirv_all bundle matches per-stage emission" {
 
 test "spirv spirv_verify rejects corrupt binaries" {
     let built = build_minimap()
-    let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_spirv(built.m.clone(), .Vertex, bgpu.ir.HostAbi.generic())
     spv_assert_no_diags(vd)
     assert spirv_verify(vs.clone()).len() == 0u64
     // Bad magic
@@ -403,7 +403,7 @@ test "spirv spirv_verify rejects corrupt binaries" {
 
 test "spirv missing stage fails closed with a diagnostic" {
     let built = build_minimap()
-    let (cs, cd) = emit_spirv(built.m.clone(), .Compute, shader_ir.HostAbi.generic())
+    let (cs, cd) = emit_spirv(built.m.clone(), .Compute, bgpu.ir.HostAbi.generic())
     assert cs.len() == 0u64
     assert cd.len() == 1u64
     assert cd[0u64].message.contains("no entry point")

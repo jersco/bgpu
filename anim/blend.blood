@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 /// Any GPU-friendly value that can be smoothly interpolated: scalars, vectors,
 /// shader material payloads, bone-pose tables, morph weights.

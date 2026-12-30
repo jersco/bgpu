@@ -1,17 +1,17 @@
 /// Shared shader structs and pure helpers for the Wave-3 3D shaders
-/// (`namespace bgpu_shaders.common`, PLAN.md §5.9).
+/// (`namespace bgpu.shaders.common`, PLAN.md §5.9).
 ///
 /// Dual-life file: host-compilable Blood for `blood test` (CPU truth via the
-/// `gpu.*` stubs) AND shader source fed to `shader_front.parse_and_lower`
+/// `bgpu.*` stubs) AND shader source fed to `bgpu.front.parse_and_lower`
 /// together with one shader file. Everything here must therefore lower
-/// through the shader front-end: plain arithmetic, `gpu.Mat3`/`gpu.Mat4` /
-/// `gpu.Vec3` method-style math and `std.f32.*` intrinsics only, written in
+/// through the shader front-end: plain arithmetic, `bgpu.Mat3`/`bgpu.Mat4` /
+/// `bgpu.Vec3` method-style math and `std.f32.*` intrinsics only, written in
 /// the comma style the front-end parser accepts. Host-only bridges (anything
-/// mentioning `anim.SurfaceFx`) deliberately do NOT live here; see
+/// mentioning `bgpu.anim.SurfaceFx`) deliberately do NOT live here; see
 /// `shaders_tests.blood`.
-namespace bgpu_shaders.common
+namespace bgpu.shaders.common
 
-/// GPU upload form of `anim.SurfaceFx`: exactly 48 bytes / 12 `f32` words in
+/// GPU upload form of `bgpu.anim.SurfaceFx`: exactly 48 bytes / 12 `f32` words in
 /// the same order (`tint`, `fx`, `rim`), so a host `SurfaceFx` can be
 /// uploaded verbatim as this uniform. `tint.a` is blood coverage;
 /// `fx` = (wetness, roughness_shift, heat_glow, dissolve);
@@ -23,9 +23,9 @@ pub struct SurfaceFxUniform {
     pub rim: simd<f32, 4>,
 }
 
-/// Clean, untouched surface (mirrors `anim.SurfaceFx.clean()`).
+/// Clean, untouched surface (mirrors `bgpu.anim.SurfaceFx.clean()`).
 pub fn SurfaceFxUniform.clean() -> SurfaceFxUniform {
-    SurfaceFxUniform { tint: gpu.v4(1.0, 1.0, 1.0, 0.0), fx: gpu.v4(0.0, 0.0, 0.0, 0.0), rim: gpu.v4(0.0, 0.0, 0.0, 0.0) }
+    SurfaceFxUniform { tint: bgpu.v4(1.0, 1.0, 1.0, 0.0), fx: bgpu.v4(0.0, 0.0, 0.0, 0.0), rim: bgpu.v4(0.0, 0.0, 0.0, 0.0) }
 }
 
 /// Per-frame uniform block, group 0 binding 0 in `pbr_lit` / `skinned_pbr`
@@ -33,11 +33,11 @@ pub fn SurfaceFxUniform.clean() -> SurfaceFxUniform {
 /// `shadow_texel` is one shadow-map texel in UV units (1/1024 by default).
 @repr(C, nopad) @derive(Copy)
 pub struct FrameUbo {
-    pub view_proj: gpu.Mat4,
-    pub light_view_proj: gpu.Mat4,
-    pub cam_pos: gpu.Vec3,
+    pub view_proj: bgpu.Mat4,
+    pub light_view_proj: bgpu.Mat4,
+    pub cam_pos: bgpu.Vec3,
     pub pad0: f32,
-    pub sun_dir: gpu.Vec3,
+    pub sun_dir: bgpu.Vec3,
     pub shadow_texel: f32,
     pub fog_density: f32,
     pub time: f32,
@@ -50,28 +50,28 @@ pub struct FrameUbo {
 /// Identity view/light transforms, camera at the origin, sun overhead; a
 /// sane starting point that hosts override per frame.
 pub fn FrameUbo.identity() -> FrameUbo {
-    FrameUbo { view_proj: gpu.Mat4.identity(), light_view_proj: gpu.Mat4.identity(), cam_pos: gpu.v3s(0.0), pad0: 0.0, sun_dir: gpu.v3(0.0, 1.0, 0.0), shadow_texel: 0.0009765625, fog_density: 0.0, time: 0.0, pad1: 0.0, pad2: 0.0, sun_color: gpu.v4(1.0, 1.0, 1.0, 1.0), fog_color: gpu.v4(0.55, 0.65, 0.75, 1.0) }
+    FrameUbo { view_proj: bgpu.Mat4.identity(), light_view_proj: bgpu.Mat4.identity(), cam_pos: bgpu.v3s(0.0), pad0: 0.0, sun_dir: bgpu.v3(0.0, 1.0, 0.0), shadow_texel: 0.0009765625, fog_density: 0.0, time: 0.0, pad1: 0.0, pad2: 0.0, sun_color: bgpu.v4(1.0, 1.0, 1.0, 1.0), fog_color: bgpu.v4(0.55, 0.65, 0.75, 1.0) }
 }
 
 /// The host bone matrices for at most 8 bones, uploaded as one uniform at
 /// group 0 binding 1 in `skinned_pbr`.
 @repr(C, nopad) @derive(Copy)
 pub struct BonePalette {
-    pub bones: [gpu.Mat4; 8],
+    pub bones: [bgpu.Mat4; 8],
 }
 
 /// All eight bones at identity (bind pose passes vertices through unchanged).
 pub fn BonePalette.identity() -> BonePalette {
-    BonePalette { bones: [gpu.Mat4.identity(); 8] }
+    BonePalette { bones: [bgpu.Mat4.identity(); 8] }
 }
 
 /// Result of `skin_vertex`: position/normal/tangent are returned in a small
 /// struct (not a tuple) so the helper lowers cleanly through `shader_front`.
 @derive(Copy)
 pub struct SkinnedOut {
-    pub pos: gpu.Vec3,
-    pub normal: gpu.Vec3,
-    pub tangent: gpu.Vec3,
+    pub pos: bgpu.Vec3,
+    pub normal: bgpu.Vec3,
+    pub tangent: bgpu.Vec3,
 }
 
 /// Exponential-style fog factor in `[0, 1]`: `(d * density)^2 / (1 + (d *
@@ -86,12 +86,12 @@ pub fn fog_factor(dist: f32, density: f32) -> f32 {
 /// Blend `color` toward the fog colour by `factor` (clamped to `[0, 1]`).
 pub fn apply_fog(color: simd<f32, 4>, fog: simd<f32, 4>, factor: f32) -> simd<f32, 4> {
     let t = std.f32.min(std.f32.max(factor, 0.0), 1.0)
-    gpu.mix4(color, fog, t)
+    bgpu.mix4(color, fog, t)
 }
 
 /// Unpack the four bone-index bytes of a packed joint word: bone0 in bits
 /// 0..8, bone1 in 8..16, bone2 in 16..24, bone3 in 24..32 (the
-/// `mesh.pack_joints4` layout).
+/// `bgpu.mesh.pack_joints4` layout).
 pub fn unpack_joints(packed: u32) -> [u32; 4] {
     [packed & 0xFFu32, (packed >> 8u32) & 0xFFu32, (packed >> 16u32) & 0xFFu32, (packed >> 24u32) & 0xFFu32]
 }
@@ -105,16 +105,16 @@ fn clamp_bone(b: u32) -> u32 {
 /// matching lane of `weights` and summed. Bone indices above 7 saturate to
 /// bone 7. With an identity palette and unit total weight the input passes
 /// through unchanged (the normal/tangent are renormalized).
-pub fn skin_vertex(pos: gpu.Vec3, nrm: gpu.Vec3, tan: gpu.Vec3, joints: u32, weights: simd<f32, 4>, pal: BonePalette) -> SkinnedOut {
+pub fn skin_vertex(pos: bgpu.Vec3, nrm: bgpu.Vec3, tan: bgpu.Vec3, joints: u32, weights: simd<f32, 4>, pal: BonePalette) -> SkinnedOut {
     let js = unpack_joints(joints)
     let m0 = pal.bones[clamp_bone(js[0])]
     let m1 = pal.bones[clamp_bone(js[1])]
     let m2 = pal.bones[clamp_bone(js[2])]
     let m3 = pal.bones[clamp_bone(js[3])]
-    let w0 = gpu.x(weights)
-    let w1 = gpu.y(weights)
-    let w2 = gpu.z(weights)
-    let w3 = gpu.w(weights)
+    let w0 = bgpu.x(weights)
+    let w1 = bgpu.y(weights)
+    let w2 = bgpu.z(weights)
+    let w3 = bgpu.w(weights)
     let p = m0.mul_vec3(pos).scale(w0).add(m1.mul_vec3(pos).scale(w1)).add(m2.mul_vec3(pos).scale(w2)).add(m3.mul_vec3(pos).scale(w3))
     let n = m0.mul_vec3(nrm).scale(w0).add(m1.mul_vec3(nrm).scale(w1)).add(m2.mul_vec3(nrm).scale(w2)).add(m3.mul_vec3(nrm).scale(w3)).normalize()
     let t = m0.mul_vec3(tan).scale(w0).add(m1.mul_vec3(tan).scale(w1)).add(m2.mul_vec3(tan).scale(w2)).add(m3.mul_vec3(tan).scale(w3)).normalize()
@@ -160,7 +160,7 @@ pub fn smith_g(ndv: f32, ndl: f32, roughness: f32) -> f32 {
 /// need not be normalized. `F0` blends from dielectric 0.04 to the albedo by
 /// `metallic`; the specular denominator is floored at `0.001` so grazing
 /// angles stay finite on the CPU stub and the GPU alike.
-pub fn pbr_direct_sun(albedo: gpu.Vec3, normal: gpu.Vec3, view_dir: gpu.Vec3, sun_dir: gpu.Vec3, sun_color: gpu.Vec3, metallic: f32, roughness: f32, shadow: f32) -> gpu.Vec3 {
+pub fn pbr_direct_sun(albedo: bgpu.Vec3, normal: bgpu.Vec3, view_dir: bgpu.Vec3, sun_dir: bgpu.Vec3, sun_color: bgpu.Vec3, metallic: f32, roughness: f32, shadow: f32) -> bgpu.Vec3 {
     let n = normal.normalize()
     let v = view_dir.normalize()
     let l = sun_dir.normalize()
@@ -173,13 +173,13 @@ pub fn pbr_direct_sun(albedo: gpu.Vec3, normal: gpu.Vec3, view_dir: gpu.Vec3, su
     let metal = std.f32.min(std.f32.max(metallic, 0.0), 1.0)
     let d = ggx_d(ndh, rough)
     let g = smith_g(ndv, ndl, rough)
-    let f0 = gpu.v3s(0.04).mix(albedo, metal)
+    let f0 = bgpu.v3s(0.04).mix(albedo, metal)
     let m = 1.0 - std.f32.min(std.f32.max(ldh, 0.0), 1.0)
     let m2 = m * m
-    let fres = f0.add(gpu.v3s(1.0).sub(f0).scale(m2 * m2 * m))
+    let fres = f0.add(bgpu.v3s(1.0).sub(f0).scale(m2 * m2 * m))
     let denom = std.f32.max(4.0 * ndv * ndl, 0.001)
     let spec = fres.scale(d * g / denom)
-    let kd = gpu.v3s(1.0).sub(fres).scale(1.0 - metal)
+    let kd = bgpu.v3s(1.0).sub(fres).scale(1.0 - metal)
     let diff = albedo.mul(kd).scale(0.3183099)
     diff.add(spec).mul(sun_color).scale(ndl * shadow)
 }

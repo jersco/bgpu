@@ -1,6 +1,6 @@
 /// Small words for vectors: single lanes and pairs of them, a vector with one lane changed, vectors put together out of
 /// smaller ones, and maths that goes lane by lane. Each is written here as it goes on a CPU, and a chip has it built in.
-namespace gpu
+namespace bgpu
 
 // ── Lanes ────────────────────────────────────────────────────────────────────
 
@@ -64,7 +64,7 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 { smoothstep_safe(e0, e1, x) 
 /// -1, 0 or 1.
 pub fn sign(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
 
-/// No colour at all is written for this pixel: a whole statement, `gpu.cut()`. Nothing after it counts.
+/// No colour at all is written for this pixel: a whole statement, `bgpu.cut()`. Nothing after it counts.
 pub fn cut() {}
 
 // ── Of a Vec3 ────────────────────────────────────────────────────────────────

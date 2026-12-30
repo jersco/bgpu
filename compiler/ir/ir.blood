@@ -1,6 +1,6 @@
 /// Canonical typed structured shader IR, spans, diagnostics, and analysis result structs.
 /// Pure Blood, zero external dependencies (`caps: []`).
-namespace shader_ir
+namespace bgpu.ir
 
 // ── Spans & Diagnostics ──────────────────────────────────────────────────────
 

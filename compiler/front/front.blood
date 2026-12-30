@@ -1,8 +1,8 @@
 /// Public entry point of the Blood shader frontend (`namespace shader_front`).
-/// Lexes and parses pure-Blood shader sources, then lowers them into a `shader_ir.Module`.
-namespace shader_front
+/// Lexes and parses pure-Blood shader sources, then lowers them into a `bgpu.ir.Module`.
+namespace bgpu.front
 
-pub fn parse_and_lower(files: Vec<SourceFile>) -> (shader_ir.Module, Vec<shader_ir.Diagnostic>) {
+pub fn parse_and_lower(files: Vec<SourceFile>) -> (bgpu.ir.Module, Vec<bgpu.ir.Diagnostic>) {
     let sm = SourceMap.new(files.clone())
     let lexed = lex(sm)
     let parsed = parse(sm, lexed.tokens.clone(), lexed.diags.clone())

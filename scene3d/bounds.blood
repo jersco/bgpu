@@ -1,19 +1,19 @@
 /// Axis-aligned bounds, spheres, planes and view/projection frustums.
-namespace scene3d
+namespace bgpu.scene3d
 
 /// Axis-aligned bounding box. The empty box (`Aabb.empty()`) has
 /// `min = +inf`, `max = -inf`, so `is_empty` is `min.x > max.x`.
 @derive(Copy)
 pub struct Aabb {
-    pub min: gpu.Vec3
-    pub max: gpu.Vec3
+    pub min: bgpu.Vec3
+    pub max: bgpu.Vec3
 }
 
 fn pos_inf() -> f32 { std.f32.from_bits(0x7F80_0000u32) }
 fn neg_inf() -> f32 { std.f32.from_bits(0xFF80_0000u32) }
 
 pub fn Aabb.empty() -> Aabb {
-    Aabb { min: gpu.v3s(pos_inf()), max: gpu.v3s(neg_inf()) }
+    Aabb { min: bgpu.v3s(pos_inf()), max: bgpu.v3s(neg_inf()) }
 }
 
 /// `min.x > max.x` (true for the empty sentinel).
@@ -29,20 +29,20 @@ pub fn Aabb.union(a: Aabb, b: Aabb) -> Aabb {
 }
 
 /// Smallest box containing `a` and the point `p` (from empty: just `p`).
-pub fn Aabb.expand(a: Aabb, p: gpu.Vec3) -> Aabb {
+pub fn Aabb.expand(a: Aabb, p: bgpu.Vec3) -> Aabb {
     if a.is_empty() { return Aabb { min: p, max: p } }
     Aabb { min: a.min.min(p), max: a.max.max(p) }
 }
 
 /// Box center (the zero vector for the empty box).
-pub fn Aabb.center(a: Aabb) -> gpu.Vec3 {
-    if a.is_empty() { return gpu.v3s(0.0) }
+pub fn Aabb.center(a: Aabb) -> bgpu.Vec3 {
+    if a.is_empty() { return bgpu.v3s(0.0) }
     a.min.add(a.max).scale(0.5)
 }
 
 /// Box extents `max - min` (the zero vector for the empty box).
-pub fn Aabb.size(a: Aabb) -> gpu.Vec3 {
-    if a.is_empty() { return gpu.v3s(0.0) }
+pub fn Aabb.size(a: Aabb) -> bgpu.Vec3 {
+    if a.is_empty() { return bgpu.v3s(0.0) }
     a.max.sub(a.min)
 }
 
@@ -55,7 +55,7 @@ pub fn Aabb.intersects(a: Aabb, b: Aabb) -> bool {
 }
 
 /// Inclusive containment test (false for the empty box).
-pub fn Aabb.contains_point(a: Aabb, p: gpu.Vec3) -> bool {
+pub fn Aabb.contains_point(a: Aabb, p: bgpu.Vec3) -> bool {
     if a.is_empty() { return false }
     p.x >= a.min.x && p.x <= a.max.x
         && p.y >= a.min.y && p.y <= a.max.y
@@ -71,7 +71,7 @@ pub fn Aabb.transform(a: Aabb, m: Mat4) -> Aabb {
         let cx = if (i & 1u64) != 0u64 { a.max.x } else { a.min.x }
         let cy = if (i & 2u64) != 0u64 { a.max.y } else { a.min.y }
         let cz = if (i & 4u64) != 0u64 { a.max.z } else { a.min.z }
-        res = res.expand(m.mul_point(gpu.v3(cx, cy, cz)))
+        res = res.expand(m.mul_point(bgpu.v3(cx, cy, cz)))
     }
     res
 }
@@ -79,7 +79,7 @@ pub fn Aabb.transform(a: Aabb, m: Mat4) -> Aabb {
 /// Bounding sphere.
 @derive(Copy)
 pub struct Sphere {
-    pub center: gpu.Vec3
+    pub center: bgpu.Vec3
     pub radius: f32
 }
 
@@ -87,12 +87,12 @@ pub struct Sphere {
 /// be unit length for `signed_dist` to be a true distance.
 @derive(Copy)
 pub struct Plane {
-    pub n: gpu.Vec3
+    pub n: bgpu.Vec3
     pub d: f32
 }
 
 /// `n·p + d`.
-pub fn Plane.signed_dist(pl: Plane, p: gpu.Vec3) -> f32 {
+pub fn Plane.signed_dist(pl: Plane, p: bgpu.Vec3) -> f32 {
     pl.n.dot(p) + pl.d
 }
 
@@ -118,9 +118,9 @@ fn mat4_row(m: Mat4, row: u64) -> [f32; 4] {
 fn plane_norm(lp: [f32; 4]) -> Plane {
     let len = std.f32.sqrt(lp[0] * lp[0] + lp[1] * lp[1] + lp[2] * lp[2])
     if len > 0.0 {
-        Plane { n: gpu.v3(lp[0] / len, lp[1] / len, lp[2] / len), d: lp[3] / len }
+        Plane { n: bgpu.v3(lp[0] / len, lp[1] / len, lp[2] / len), d: lp[3] / len }
     } else {
-        Plane { n: gpu.v3(lp[0], lp[1], lp[2]), d: lp[3] }
+        Plane { n: bgpu.v3(lp[0], lp[1], lp[2]), d: lp[3] }
     }
 }
 
@@ -175,7 +175,7 @@ pub fn Frustum.intersects_aabb(f: Frustum, a: Aabb) -> bool {
     if a.is_empty() { return false }
     for i in 0..6u64 {
         let pl = f.planes[i]
-        let pv = gpu.v3(
+        let pv = bgpu.v3(
             if pl.n.x >= 0.0 { a.max.x } else { a.min.x },
             if pl.n.y >= 0.0 { a.max.y } else { a.min.y },
             if pl.n.z >= 0.0 { a.max.z } else { a.min.z }

@@ -9,14 +9,14 @@ pub struct Hour { pub lamps: [Lamp; 2], pub many: simd<f32, 4> }
 @repr(C, nopad) @derive(Copy)
 pub struct Lamp { pub at: simd<f32, 4>, pub lit: simd<f32, 4> }
 
-pub const SKEW: gpu.Mat2 = gpu.Mat2.cols(0.8, -0.6, 0.6, 0.8)
+pub const SKEW: bgpu.Mat2 = bgpu.Mat2.cols(0.8, -0.6, 0.6, 0.8)
 
 /// How a thing looks; what is not said is plain.
 @derive(Copy)
-pub struct Look { pub rough: f32 = 0.5, pub tint: simd<f32, 4> = gpu.v4s(1.0) }
+pub struct Look { pub rough: f32 = 0.5, pub tint: simd<f32, 4> = bgpu.v4s(1.0) }
 
-pub fn grain(at: simd<f32, 2>) -> f32 { gpu.fract((gpu.px(at) * 12.9 + gpu.py(at)).sin() * 43758.5) }
-pub fn lamp_of(hour: Hour, i: i32) -> f32 { gpu.x(hour.lamps[i].lit) }
+pub fn grain(at: simd<f32, 2>) -> f32 { bgpu.fract((bgpu.px(at) * 12.9 + bgpu.py(at)).sin() * 43758.5) }
+pub fn lamp_of(hour: Hour, i: i32) -> f32 { bgpu.x(hour.lamps[i].lit) }
 fn helper() -> f32 { 0.25 }
 pub fn one() -> f32 { helper() }
 "#
@@ -25,33 +25,33 @@ pub fn one() -> f32 { helper() }
 const T_USES: str = r#"namespace shared.paint
 
 @derive(Copy)
-pub struct Panel { @gpu.location(0) pub corner: simd<f32, 4> }
+pub struct Panel { @bgpu.location(0) pub corner: simd<f32, 4> }
 
 @derive(Copy)
-pub struct Out { @gpu.builtin(position) pub position: simd<f32, 4>, @gpu.location(0) pub at: simd<f32, 2> }
+pub struct Out { @bgpu.builtin(position) pub position: simd<f32, 4>, @bgpu.location(0) pub at: simd<f32, 2> }
 
 fn helper() -> f32 { 0.75 }
 
 /// @vertex
-pub fn vs(shape: Panel, @gpu.group(0) @gpu.binding(0) door: gpu.Door, @gpu.group(0) @gpu.binding(3) numbers: shared.Hour) -> Out {
-    Out { position: gpu.door_place(door, gpu.xy(shape.corner)), at: gpu.zw(shape.corner) * gpu.x(numbers.many) }
+pub fn vs(shape: Panel, @bgpu.group(0) @bgpu.binding(0) door: bgpu.Door, @bgpu.group(0) @bgpu.binding(3) numbers: shared.Hour) -> Out {
+    Out { position: bgpu.door_place(door, bgpu.xy(shape.corner)), at: bgpu.zw(shape.corner) * bgpu.x(numbers.many) }
 }
 
 /// @fragment
-pub fn fs(v: Out, @gpu.group(0) @gpu.binding(3) numbers: shared.Hour) -> simd<f32, 4> {
-    if gpu.px(v.at) < 0.0 { gpu.cut() }
+pub fn fs(v: Out, @bgpu.group(0) @bgpu.binding(3) numbers: shared.Hour) -> simd<f32, 4> {
+    if bgpu.px(v.at) < 0.0 { bgpu.cut() }
     let look = shared.Look { rough: 0.2 }
-    let p = gpu.Mat2.mul_vec2(shared.SKEW, v.at)
+    let p = bgpu.Mat2.mul_vec2(shared.SKEW, v.at)
     let k = shared.grain(p) + helper() + shared.one() + look.rough + shared.lamp_of(numbers, 1i32)
-    gpu.with_x(look.tint * k, gpu.py(p))
+    bgpu.with_x(look.tint * k, bgpu.py(p))
 }
 "#
 
 test "shared pieces in a namespace of their own come together, each struct after what it is made of" {
     provide { std.sys.Host } {
         let (bundle, diags) = compile_vein_door([
-            shader_front.SourceFile { name: "shared.blood", text: T_SHARED },
-            shader_front.SourceFile { name: "paint.blood", text: T_USES },
+            bgpu.front.SourceFile { name: "shared.blood", text: T_SHARED },
+            bgpu.front.SourceFile { name: "paint.blood", text: T_USES },
         ])
         ext_dump_diags(diags.view_of())
         assert !has_errors(diags.view_of())
@@ -67,16 +67,16 @@ test "shared pieces in a namespace of their own come together, each struct after
     }
 }
 
-fn heap_file(name: str, text: str) -> shader_front.SourceFile { shader_front.SourceFile { name: name.clone(), text: text.clone() } }
+fn heap_file(name: str, text: str) -> bgpu.front.SourceFile { bgpu.front.SourceFile { name: name.clone(), text: text.clone() } }
 
 test "a shader is made of its own file and the pieces it speaks of, not of every file there is" {
-    let heap: Vec<shader_front.SourceFile> = [
-        heap_file("aside.blood", "namespace shared\n/// Nobody asks for it, though it speaks of others.\npub fn aside() -> f32 { grain(gpu.v2s(1.0)) }\n"),
+    let heap: Vec<bgpu.front.SourceFile> = [
+        heap_file("aside.blood", "namespace shared\n/// Nobody asks for it, though it speaks of others.\npub fn aside() -> f32 { grain(bgpu.v2s(1.0)) }\n"),
         heap_file("shared.blood", T_SHARED),
         heap_file("paint.blood", T_USES),
         heap_file("far.blood", "namespace far\n// shared.grain is only spoken of here.\npub const FAR: f32 = 1.0\n"),
-        heap_file("other.blood", "namespace shared.other\n/// @vertex\npub fn vs(shape: P) -> simd<f32, 4> { gpu.v4s(far.FAR) }\n"),
+        heap_file("other.blood", "namespace shared.other\n/// @vertex\npub fn vs(shape: P) -> simd<f32, 4> { bgpu.v4s(far.FAR) }\n"),
     ]
-    let made = shader_front.programs(heap)
+    let made = bgpu.front.programs(heap)
     assert made.map { p => p.files.clone() } == [[2u64, 1u64], [4u64, 3u64]]
 }

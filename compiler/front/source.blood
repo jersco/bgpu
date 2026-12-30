@@ -1,6 +1,6 @@
 /// Source files, per-file line tables, and `file:line:col` diagnostic rendering.
 /// Pure Blood, zero external dependencies.
-namespace shader_front
+namespace bgpu.front
 
 pub struct SourceFile {
     pub name: str
@@ -34,7 +34,7 @@ pub fn SourceMap.new(files: Vec<SourceFile>) -> SourceMap {
 }
 
 /// Returns `(filename, 1-based line, 1-based column)` for a span. Columns are byte columns.
-pub fn SourceMap.location(sm: SourceMap, span: shader_ir.Span) -> (str, u32, u32) {
+pub fn SourceMap.location(sm: SourceMap, span: bgpu.ir.Span) -> (str, u32, u32) {
     let f = span.file
     let name = "<unknown>"
     if f < sm.files.len().to_u32() {
@@ -112,7 +112,7 @@ pub fn SourceMap.line_text(sm: SourceMap, file: u32, line: u32) -> str {
     text[s..e].clone()
 }
 
-fn severity_word(sev: shader_ir.Severity) -> str {
+fn severity_word(sev: bgpu.ir.Severity) -> str {
     match sev {
         .Error => "error"
         .Warning => "warning"
@@ -123,7 +123,7 @@ fn severity_word(sev: shader_ir.Severity) -> str {
 ///   `file:line:col: error: msg`
 ///   `  N | <source line>`
 /// Notes are appended after the source line as `  note: <message>`.
-pub fn render_diagnostic(sm: SourceMap, d: shader_ir.Diagnostic) -> str {
+pub fn render_diagnostic(sm: SourceMap, d: bgpu.ir.Diagnostic) -> str {
     let loc = sm.location(d.span)
     let file = loc.0
     let line = loc.1

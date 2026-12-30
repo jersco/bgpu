@@ -1,61 +1,61 @@
 /// Exhaustive unit tests for shader_check: layout numbers, MSL reconciliation,
 /// call-graph recursion bans, uniformity analysis, and Door ABI validation.
-namespace shader_check_tests
+namespace bgpu.check_tests
 
 // ── Small IR construction helpers ────────────────────────────────────────────
 
-priv fn t_f32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(.Scalar(.F32)) }
-priv fn t_u32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(.Scalar(.U32)) }
-priv fn t_i32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(.Scalar(.I32)) }
-priv fn t_bool(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(.Scalar(.Bool)) }
-priv fn t_f32v(mut m: shader_ir.Module, w: u8) -> shader_ir.TypeId { m.add_type(.Vec { lane: .F32, width: w }) }
-priv fn t_boolv(mut m: shader_ir.Module, w: u8) -> shader_ir.TypeId { m.add_type(.Vec { lane: .Bool, width: w }) }
-priv fn t_matf(mut m: shader_ir.Module, cols: u8, rows: u8) -> shader_ir.TypeId { m.add_type(.Mat { cols, rows, lane: .F32 }) }
-priv fn t_matb(mut m: shader_ir.Module, cols: u8, rows: u8) -> shader_ir.TypeId { m.add_type(.Mat { cols, rows, lane: .Bool }) }
-priv fn t_tex(mut m: shader_ir.Module) -> shader_ir.TypeId {
+priv fn t_f32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(.Scalar(.F32)) }
+priv fn t_u32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(.Scalar(.U32)) }
+priv fn t_i32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(.Scalar(.I32)) }
+priv fn t_bool(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(.Scalar(.Bool)) }
+priv fn t_f32v(mut m: bgpu.ir.Module, w: u8) -> bgpu.ir.TypeId { m.add_type(.Vec { lane: .F32, width: w }) }
+priv fn t_boolv(mut m: bgpu.ir.Module, w: u8) -> bgpu.ir.TypeId { m.add_type(.Vec { lane: .Bool, width: w }) }
+priv fn t_matf(mut m: bgpu.ir.Module, cols: u8, rows: u8) -> bgpu.ir.TypeId { m.add_type(.Mat { cols, rows, lane: .F32 }) }
+priv fn t_matb(mut m: bgpu.ir.Module, cols: u8, rows: u8) -> bgpu.ir.TypeId { m.add_type(.Mat { cols, rows, lane: .Bool }) }
+priv fn t_tex(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId {
     m.add_type(.Texture { dim: .D2, arrayed: false, depth: false, sampled: true })
 }
-priv fn t_sampler(mut m: shader_ir.Module, comparison: bool) -> shader_ir.TypeId {
+priv fn t_sampler(mut m: bgpu.ir.Module, comparison: bool) -> bgpu.ir.TypeId {
     m.add_type(.Sampler { comparison })
 }
-priv fn t_array(mut m: shader_ir.Module, elem: shader_ir.TypeId, len: Option<u32>) -> shader_ir.TypeId { m.add_type(.Array { elem, len }) }
+priv fn t_array(mut m: bgpu.ir.Module, elem: bgpu.ir.TypeId, len: Option<u32>) -> bgpu.ir.TypeId { m.add_type(.Array { elem, len }) }
 
-priv fn fd(name: str, ty: shader_ir.TypeId, loc: Option<u32>) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, location: loc }
+priv fn fd(name: str, ty: bgpu.ir.TypeId, loc: Option<u32>) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, location: loc }
 }
 
-priv fn fd_packed(name: str, ty: shader_ir.TypeId, loc: Option<u32>, pk: shader_ir.PackedKind) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, location: loc, packed: .Some(pk) }
+priv fn fd_packed(name: str, ty: bgpu.ir.TypeId, loc: Option<u32>, pk: bgpu.ir.PackedKind) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, location: loc, packed: .Some(pk) }
 }
 
-priv fn fd_flat(name: str, ty: shader_ir.TypeId, loc: Option<u32>) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, location: loc, interp: .Some(.Flat) }
+priv fn fd_flat(name: str, ty: bgpu.ir.TypeId, loc: Option<u32>) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, location: loc, interp: .Some(.Flat) }
 }
 
-priv fn fd_builtin(name: str, ty: shader_ir.TypeId, b: shader_ir.Builtin) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, builtin: .Some(b) }
+priv fn fd_builtin(name: str, ty: bgpu.ir.TypeId, b: bgpu.ir.Builtin) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, builtin: .Some(b) }
 }
 
 priv fn add_struct(
-    mut m: shader_ir.Module,
+    mut m: bgpu.ir.Module,
     name: str,
-    rule: shader_ir.LayoutRule,
-    fields: Vec<shader_ir.FieldDef>,
-) -> shader_ir.StructId {
-    m.add_struct(shader_ir.StructDef { name: name.clone(), rule, fields: fields.clone() })
+    rule: bgpu.ir.LayoutRule,
+    fields: Vec<bgpu.ir.FieldDef>,
+) -> bgpu.ir.StructId {
+    m.add_struct(bgpu.ir.StructDef { name: name.clone(), rule, fields: fields.clone() })
 }
 
 priv fn add_struct_flags(
-    mut m: shader_ir.Module,
+    mut m: bgpu.ir.Module,
     name: str,
-    rule: shader_ir.LayoutRule,
-    fields: Vec<shader_ir.FieldDef>,
-    flags: shader_ir.StructFlags,
-) -> shader_ir.StructId {
-    m.add_struct(shader_ir.StructDef { name: name.clone(), rule, fields: fields.clone(), flags })
+    rule: bgpu.ir.LayoutRule,
+    fields: Vec<bgpu.ir.FieldDef>,
+    flags: bgpu.ir.StructFlags,
+) -> bgpu.ir.StructId {
+    m.add_struct(bgpu.ir.StructDef { name: name.clone(), rule, fields: fields.clone(), flags })
 }
 
-priv fn contains_diag(diags: Vec<shader_ir.Diagnostic>, needle: str) -> bool {
+priv fn contains_diag(diags: Vec<bgpu.ir.Diagnostic>, needle: str) -> bool {
     for d in diags {
         if d.message.contains(needle) { return true }
     }
@@ -63,42 +63,42 @@ priv fn contains_diag(diags: Vec<shader_ir.Diagnostic>, needle: str) -> bool {
 }
 
 priv fn add_fn(
-    mut m: shader_ir.Module,
+    mut m: bgpu.ir.Module,
     name: str,
-    params: Vec<shader_ir.Param>,
-    result: shader_ir.TypeId,
-    body: shader_ir.BlockId,
-    stage: Option<shader_ir.Stage>,
-) -> shader_ir.FuncId {
-    m.add_func(shader_ir.Function { name: name.clone(), params: params.clone(), result, body, stage })
+    params: Vec<bgpu.ir.Param>,
+    result: bgpu.ir.TypeId,
+    body: bgpu.ir.BlockId,
+    stage: Option<bgpu.ir.Stage>,
+) -> bgpu.ir.FuncId {
+    m.add_func(bgpu.ir.Function { name: name.clone(), params: params.clone(), result, body, stage })
 }
 
 priv fn add_fn_calling(
-    mut m: shader_ir.Module,
+    mut m: bgpu.ir.Module,
     name: str,
-    result: shader_ir.TypeId,
-    callees: Vec<shader_ir.FuncId>,
-) -> shader_ir.FuncId {
-    let stmts = Vec.new<shader_ir.StmtId>()
+    result: bgpu.ir.TypeId,
+    callees: Vec<bgpu.ir.FuncId>,
+) -> bgpu.ir.FuncId {
+    let stmts = Vec.new<bgpu.ir.StmtId>()
     for c in callees {
-        let args = Vec.new<shader_ir.ExprId>()
-        let call = m.add_expr(shader_ir.Expr { kind: .Call { func: c, args }, ty: result })
-        stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(call) }))
+        let args = Vec.new<bgpu.ir.ExprId>()
+        let call = m.add_expr(bgpu.ir.Expr { kind: .Call { func: c, args }, ty: result })
+        stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(call) }))
     }
-    let body = m.add_block(shader_ir.Block { stmts })
-    m.add_func(shader_ir.Function { name: name.clone(), result, body })
+    let body = m.add_block(bgpu.ir.Block { stmts })
+    m.add_func(bgpu.ir.Function { name: name.clone(), result, body })
 }
 
 priv fn add_fn_locals(
-    mut m: shader_ir.Module,
+    mut m: bgpu.ir.Module,
     name: str,
-    params: Vec<shader_ir.Param>,
-    result: shader_ir.TypeId,
-    body: shader_ir.BlockId,
-    stage: Option<shader_ir.Stage>,
-    locals: Vec<shader_ir.Local>,
-) -> shader_ir.FuncId {
-    m.add_func(shader_ir.Function {
+    params: Vec<bgpu.ir.Param>,
+    result: bgpu.ir.TypeId,
+    body: bgpu.ir.BlockId,
+    stage: Option<bgpu.ir.Stage>,
+    locals: Vec<bgpu.ir.Local>,
+) -> bgpu.ir.FuncId {
+    m.add_func(bgpu.ir.Function {
         name: name.clone(),
         params: params.clone(),
         result,
@@ -108,38 +108,38 @@ priv fn add_fn_locals(
     })
 }
 
-priv fn ex_local(mut m: shader_ir.Module, id: u32, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: id }), ty })
+priv fn ex_local(mut m: bgpu.ir.Module, id: u32, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: id }), ty })
 }
 
-priv fn ex_lit_f32(mut m: shader_ir.Module, x: f32, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: .Literal(.F32(x)), ty })
+priv fn ex_lit_f32(mut m: bgpu.ir.Module, x: f32, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: .Literal(.F32(x)), ty })
 }
 
-priv fn ex_lit_u32(mut m: shader_ir.Module, x: u32, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: .Literal(.U32(x)), ty })
+priv fn ex_lit_u32(mut m: bgpu.ir.Module, x: u32, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: .Literal(.U32(x)), ty })
 }
 
-priv fn ex_lit_bool(mut m: shader_ir.Module, x: bool, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: .Literal(.Bool(x)), ty })
+priv fn ex_lit_bool(mut m: bgpu.ir.Module, x: bool, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: .Literal(.Bool(x)), ty })
 }
 
-priv fn stmt_expr(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
-    m.add_stmt(shader_ir.Stmt { kind: .Expr(e) })
+priv fn stmt_expr(mut m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    m.add_stmt(bgpu.ir.Stmt { kind: .Expr(e) })
 }
 
-priv fn stmt_assign(mut m: shader_ir.Module, target: shader_ir.ExprId, value: shader_ir.ExprId) -> shader_ir.StmtId {
-    m.add_stmt(shader_ir.Stmt { kind: .Assign { target, op: .Assign, value } })
+priv fn stmt_assign(mut m: bgpu.ir.Module, target: bgpu.ir.ExprId, value: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    m.add_stmt(bgpu.ir.Stmt { kind: .Assign { target, op: .Assign, value } })
 }
 
 // ── 1. Door Std140 layout == 112 bytes ───────────────────────────────────────
 
 test "Door Std140 layout is 112 bytes with exact offsets" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v2 = t_f32v(mut m, 2u8)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("view", v2, .None))
     fields.push(fd("scale", f32t, .None))
     fields.push(fd("time", f32t, .None))
@@ -152,7 +152,7 @@ test "Door Std140 layout is 112 bytes with exact offsets" {
     fields.push(fd("turn", v4, .None))
     fields.push(fd("orbit", v4, .None))
     let sid = add_struct(mut m, "Door", .Std140, fields)
-    let (lay, diags) = shader_check.compute_layout(m, sid, .Std140)
+    let (lay, diags) = bgpu.check.compute_layout(m, sid, .Std140)
     assert diags.len() == 0u64
     assert lay.size == 112u32
     assert lay.align == 16u32
@@ -167,11 +167,11 @@ test "Door Std140 layout is 112 bytes with exact offsets" {
 // ── 2. Lit + LandNumbers Std140 layout == 3632 / 4032 bytes ──────────────────
 
 test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v4 = t_f32v(mut m, 4u8)
     // Hour { sun, sky, ground, haze, how, mood: vec4<f32> }
-    let hour_fields = Vec.new<shader_ir.FieldDef>()
+    let hour_fields = Vec.new<bgpu.ir.FieldDef>()
     hour_fields.push(fd("sun", v4, .None))
     hour_fields.push(fd("sky", v4, .None))
     hour_fields.push(fd("ground", v4, .None))
@@ -180,10 +180,10 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     hour_fields.push(fd("mood", v4, .None))
     let hour_sid = add_struct(mut m, "Hour", .Std140, hour_fields)
     let hour_ty = m.add_type(.Struct(hour_sid))
-    let (hour_lay, hour_d) = shader_check.compute_layout(m, hour_sid, .Std140)
+    let (hour_lay, hour_d) = bgpu.check.compute_layout(m, hour_sid, .Std140)
     assert hour_d.len() == 0u64 && hour_lay.size == 96u32 && hour_lay.align == 16u32
     // Liquid { deep, edge, glow, misc, bits: vec4<f32> }
-    let liquid_fields = Vec.new<shader_ir.FieldDef>()
+    let liquid_fields = Vec.new<bgpu.ir.FieldDef>()
     liquid_fields.push(fd("deep", v4, .None))
     liquid_fields.push(fd("edge", v4, .None))
     liquid_fields.push(fd("glow", v4, .None))
@@ -197,7 +197,7 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     let a10 = t_array(mut m, v4, .Some(10u32))
     let a8 = t_array(mut m, v4, .Some(8u32))
     let a144 = t_array(mut m, v4, .Some(144u32))
-    let lit_fields = Vec.new<shader_ir.FieldDef>()
+    let lit_fields = Vec.new<bgpu.ir.FieldDef>()
     lit_fields.push(fd("lamps", a40, .None))
     lit_fields.push(fd("stands", a24, .None))
     lit_fields.push(fd("hides", a10, .None))
@@ -206,7 +206,7 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     lit_fields.push(fd("near", a144, .None))
     let lit_sid = add_struct(mut m, "Lit", .Std140, lit_fields)
     let lit_ty = m.add_type(.Struct(lit_sid))
-    let (lit_lay, lit_d) = shader_check.compute_layout(m, lit_sid, .Std140)
+    let (lit_lay, lit_d) = bgpu.check.compute_layout(m, lit_sid, .Std140)
     assert lit_d.len() == 0u64
     assert lit_lay.size == 3632u32
     assert lit_lay.align == 16u32
@@ -218,7 +218,7 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     // LandNumbers
     let a8b = t_array(mut m, v4, .Some(8u32))
     let a2 = t_array(mut m, v4, .Some(2u32))
-    let land_fields = Vec.new<shader_ir.FieldDef>()
+    let land_fields = Vec.new<bgpu.ir.FieldDef>()
     land_fields.push(fd("hour", hour_ty, .None))
     land_fields.push(fd("sheet", v4, .None))
     land_fields.push(fd("lit", lit_ty, .None))
@@ -229,7 +229,7 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     land_fields.push(fd("blocks", v4, .None))
     land_fields.push(fd("liquid", liquid_ty, .None))
     let land_sid = add_struct(mut m, "LandNumbers", .Std140, land_fields)
-    let (land_lay, land_d) = shader_check.compute_layout(m, land_sid, .Std140)
+    let (land_lay, land_d) = bgpu.check.compute_layout(m, land_sid, .Std140)
     assert land_d.len() == 0u64
     assert land_lay.size == 4032u32
     assert land_lay.align == 16u32
@@ -239,17 +239,17 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
     assert land_lay.fields[2].offset == 112u32 && land_lay.fields[2].size == 3632u32
     assert land_lay.fields[8].size == 80u32
     // Nested struct alignment is promoted to 16 and size rounded up to 16.
-    let tiny_fields = Vec.new<shader_ir.FieldDef>()
+    let tiny_fields = Vec.new<bgpu.ir.FieldDef>()
     tiny_fields.push(fd("x", f32t, .None))
     let tiny = add_struct(mut m, "Tiny", .Std140, tiny_fields)
-    let (tiny_lay, _) = shader_check.compute_layout(m, tiny, .Std140)
+    let (tiny_lay, _) = bgpu.check.compute_layout(m, tiny, .Std140)
     assert tiny_lay.align == 16u32 && tiny_lay.size == 16u32
     // f32 array stride is rounded up to 16 under std140.
     let fa = t_array(mut m, f32t, .Some(3u32))
-    let farr_fields = Vec.new<shader_ir.FieldDef>()
+    let farr_fields = Vec.new<bgpu.ir.FieldDef>()
     farr_fields.push(fd("vals", fa, .None))
     let farr = add_struct(mut m, "FArr", .Std140, farr_fields)
-    let (farr_lay, _) = shader_check.compute_layout(m, farr, .Std140)
+    let (farr_lay, _) = bgpu.check.compute_layout(m, farr, .Std140)
     assert farr_lay.fields[0].offset == 0u32 && farr_lay.fields[0].size == 48u32
     assert farr_lay.size == 48u32
 }
@@ -257,17 +257,17 @@ test "Lit is 3632 bytes and LandNumbers is 4032 bytes under Std140" {
 // ── 3. Vein packed record/shape layouts ──────────────────────────────────────
 
 test "minimap Cell packs to record 8 with uint8x1 and unorm8x4 fields" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u32t = t_u32(mut m)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd_packed("x", u32t, .Some(0u32), .Uint8))
     fields.push(fd_packed("y", u32t, .Some(1u32), .Uint8))
     fields.push(fd_packed("known", u32t, .Some(2u32), .Uint8))
     fields.push(fd_packed("watched", u32t, .Some(3u32), .Uint8))
     fields.push(fd_packed("colour", v4, .Some(4u32), .Unorm8))
-    let sid = add_struct_flags(mut m, "Cell", .Packed, fields, shader_ir.StructFlags { record: true })
-    let (lay, d) = shader_check.compute_layout(m, sid, .Packed)
+    let sid = add_struct_flags(mut m, "Cell", .Packed, fields, bgpu.ir.StructFlags { record: true })
+    let (lay, d) = bgpu.check.compute_layout(m, sid, .Packed)
     assert d.len() == 0u64
     assert lay.size == 8u32 && lay.align == 4u32
     let want_off = [0u32, 1u32, 2u32, 3u32, 4u32]
@@ -276,7 +276,7 @@ test "minimap Cell packs to record 8 with uint8x1 and unorm8x4 fields" {
         assert lay.fields[i].offset == want_off[i]
         assert lay.fields[i].size == want_size[i]
     }
-    let (text, rec, shp, fd_diags) = shader_check.format_door_layout(m, .Some(sid), .None)
+    let (text, rec, shp, fd_diags) = bgpu.check.format_door_layout(m, .Some(sid), .None)
     assert fd_diags.len() == 0u64
     assert rec == 8u32 && shp == 0u32
     let want = "record 8\nshape 0\nfield 0 uint8x1 0\nfield 1 uint8x1 1\nfield 2 uint8x1 2\nfield 3 uint8x1 3\nfield 4 unorm8x4 4"
@@ -284,24 +284,24 @@ test "minimap Cell packs to record 8 with uint8x1 and unorm8x4 fields" {
 }
 
 test "figures Figure + Corner pack to record 60 and shape 20" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let v2 = t_f32v(mut m, 2u8)
     let v4 = t_f32v(mut m, 4u8)
     let v4u = m.add_type(.Vec { lane: .U32, width: 4u8 })
-    let fig_fields = Vec.new<shader_ir.FieldDef>()
+    let fig_fields = Vec.new<bgpu.ir.FieldDef>()
     fig_fields.push(fd("at", v4, .Some(0u32)))
     fig_fields.push(fd("how", v4, .Some(1u32)))
     fig_fields.push(fd_packed("tint", v4, .Some(2u32), .Unorm8))
     fig_fields.push(fd("from_", v4, .Some(7u32)))
     fig_fields.push(fd("lift", v2, .Some(8u32)))
-    let fig = add_struct_flags(mut m, "Figure", .Packed, fig_fields, shader_ir.StructFlags { record: true })
-    let corner_fields = Vec.new<shader_ir.FieldDef>()
+    let fig = add_struct_flags(mut m, "Figure", .Packed, fig_fields, bgpu.ir.StructFlags { record: true })
+    let corner_fields = Vec.new<bgpu.ir.FieldDef>()
     corner_fields.push(fd_packed("p", v4, .Some(3u32), .Unorm16))
     corner_fields.push(fd_packed("n", v4, .Some(4u32), .Snorm8))
     corner_fields.push(fd_packed("uv", v2, .Some(5u32), .Unorm16))
     corner_fields.push(fd_packed("b", v4u, .Some(6u32), .Uint8))
-    let corner = add_struct_flags(mut m, "Corner", .Packed, corner_fields, shader_ir.StructFlags { shape: true })
-    let (flay, f_d) = shader_check.compute_layout(m, fig, .Packed)
+    let corner = add_struct_flags(mut m, "Corner", .Packed, corner_fields, bgpu.ir.StructFlags { shape: true })
+    let (flay, f_d) = bgpu.check.compute_layout(m, fig, .Packed)
     assert f_d.len() == 0u64 && flay.size == 60u32 && flay.align == 4u32
     let f_off = [0u32, 16u32, 32u32, 36u32, 52u32]
     let f_sz = [16u32, 16u32, 4u32, 16u32, 8u32]
@@ -309,7 +309,7 @@ test "figures Figure + Corner pack to record 60 and shape 20" {
         assert flay.fields[i].offset == f_off[i]
         assert flay.fields[i].size == f_sz[i]
     }
-    let (clay, c_d) = shader_check.compute_layout(m, corner, .Packed)
+    let (clay, c_d) = bgpu.check.compute_layout(m, corner, .Packed)
     assert c_d.len() == 0u64 && clay.size == 20u32 && clay.align == 4u32
     let c_off = [0u32, 8u32, 12u32, 16u32]
     let c_sz = [8u32, 4u32, 4u32, 4u32]
@@ -317,7 +317,7 @@ test "figures Figure + Corner pack to record 60 and shape 20" {
         assert clay.fields[i].offset == c_off[i]
         assert clay.fields[i].size == c_sz[i]
     }
-    let (text, rec, shp, fd_diags) = shader_check.format_door_layout(m, .Some(fig), .Some(corner))
+    let (text, rec, shp, fd_diags) = bgpu.check.format_door_layout(m, .Some(fig), .Some(corner))
     assert fd_diags.len() == 0u64
     assert rec == 60u32 && shp == 20u32
     let want = "record 60\nshape 20\nfield 0 float32x4 0\nfield 1 float32x4 16\nfield 2 unorm8x4 32\nfield 7 float32x4 36\nfield 8 float32x2 52\nshape_field 3 unorm16x4 0\nshape_field 4 snorm8x4 8\nshape_field 5 unorm16x2 12\nshape_field 6 uint8x4 16"
@@ -327,18 +327,18 @@ test "figures Figure + Corner pack to record 60 and shape 20" {
 // ── 4. MSL reconciliation ────────────────────────────────────────────────────
 
 test "MSL reconciliation packs float3 to 12 bytes when f32 follows at +12" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v3 = t_f32v(mut m, 3u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("a", v3, .None))
     fields.push(fd("b", f32t, .None))
     let sid = add_struct(mut m, "V3F", .Std430, fields)
-    let (lay, d) = shader_check.compute_layout(m, sid, .Std430)
+    let (lay, d) = bgpu.check.compute_layout(m, sid, .Std430)
     assert d.len() == 0u64
     assert lay.fields[0].offset == 0u32 && lay.fields[0].size == 12u32 && lay.fields[0].align == 16u32
     assert lay.fields[1].offset == 12u32
-    let (plan, pd) = shader_check.reconcile_msl(m, sid, lay)
+    let (plan, pd) = bgpu.check.reconcile_msl(m, sid, lay)
     assert pd.len() == 0u64
     assert plan.fields.len() == 2u64
     assert plan.fields[0].use_packed_float3 == true
@@ -349,17 +349,17 @@ test "MSL reconciliation packs float3 to 12 bytes when f32 follows at +12" {
 }
 
 test "MSL reconciliation pads 12 bytes before vec4 at +16" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u32t = t_u32(mut m)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("a", u32t, .None))
     fields.push(fd("b", v4, .None))
     let sid = add_struct(mut m, "U4", .Std430, fields)
-    let (lay, d) = shader_check.compute_layout(m, sid, .Std430)
+    let (lay, d) = bgpu.check.compute_layout(m, sid, .Std430)
     assert d.len() == 0u64
     assert lay.fields[0].offset == 0u32 && lay.fields[1].offset == 16u32
-    let (plan, pd) = shader_check.reconcile_msl(m, sid, lay)
+    let (plan, pd) = bgpu.check.reconcile_msl(m, sid, lay)
     assert pd.len() == 0u64
     assert plan.fields[0].emitted_size == 4u32 && plan.fields[0].pad_before == 0u32
     assert plan.fields[1].pad_before == 12u32
@@ -368,19 +368,19 @@ test "MSL reconciliation pads 12 bytes before vec4 at +16" {
 }
 
 test "MSL reconciliation keeps natural float3 for std140 and pads tail" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v3 = t_f32v(mut m, 3u8)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("a", v3, .None))
     fields.push(fd("b", v4, .None))
     fields.push(fd("c", f32t, .None))
     let sid = add_struct(mut m, "V3F140", .Std140, fields)
-    let (lay, d) = shader_check.compute_layout(m, sid, .Std140)
+    let (lay, d) = bgpu.check.compute_layout(m, sid, .Std140)
     assert d.len() == 0u64 && lay.size == 48u32 && lay.align == 16u32
     assert lay.fields[0].offset == 0u32 && lay.fields[1].offset == 16u32 && lay.fields[2].offset == 32u32
-    let (plan, pd) = shader_check.reconcile_msl(m, sid, lay)
+    let (plan, pd) = bgpu.check.reconcile_msl(m, sid, lay)
     assert pd.len() == 0u64
     assert plan.fields[0].use_packed_float3 == false
     assert plan.fields[0].emitted_size == 16u32 && plan.fields[0].pad_before == 0u32
@@ -390,18 +390,18 @@ test "MSL reconciliation keeps natural float3 for std140 and pads tail" {
 }
 
 test "MSL reconciliation fails closed on unrepresentable canonical offsets" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("a", v4, .None))
     fields.push(fd("b", f32t, .None))
     let sid = add_struct(mut m, "Bad", .Std430, fields)
-    let fl = Vec.new<shader_ir.FieldLayout>()
-    fl.push(shader_ir.FieldLayout { offset: 0u32, size: 16u32, align: 16u32 })
-    fl.push(shader_ir.FieldLayout { offset: 4u32, size: 4u32, align: 4u32 })
-    let canon = shader_ir.StructLayout { size: 16u32, align: 16u32, fields: fl }
-    let (_, diags) = shader_check.reconcile_msl(m, sid, canon)
+    let fl = Vec.new<bgpu.ir.FieldLayout>()
+    fl.push(bgpu.ir.FieldLayout { offset: 0u32, size: 16u32, align: 16u32 })
+    fl.push(bgpu.ir.FieldLayout { offset: 4u32, size: 4u32, align: 4u32 })
+    let canon = bgpu.ir.StructLayout { size: 16u32, align: 16u32, fields: fl }
+    let (_, diags) = bgpu.check.reconcile_msl(m, sid, canon)
     assert diags.len() >= 1u64
     assert contains_diag(diags, "cannot be represented in MSL")
 }
@@ -409,13 +409,13 @@ test "MSL reconciliation fails closed on unrepresentable canonical offsets" {
 // ── 5. Recursion bans and call graph order ───────────────────────────────────
 
 test "call graph bans direct self recursion" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let me = shader_ir.FuncId { index: 0u32 }
-    let callees = Vec.new<shader_ir.FuncId>()
+    let me = bgpu.ir.FuncId { index: 0u32 }
+    let callees = Vec.new<bgpu.ir.FuncId>()
     callees.push(me)
     let _ = add_fn_calling(mut m, "f", t, callees)
-    let (cg, diags) = shader_check.build_call_graph(m)
+    let (cg, diags) = bgpu.check.build_call_graph(m)
     assert diags.len() >= 1u64
     assert contains_diag(diags, "recursive call cycle")
     assert contains_diag(diags, "f -> f")
@@ -423,18 +423,18 @@ test "call graph bans direct self recursion" {
 }
 
 test "call graph bans a 3-node mutual recursion cycle" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let ca = Vec.new<shader_ir.FuncId>()
-    ca.push(shader_ir.FuncId { index: 1u32 })
+    let ca = Vec.new<bgpu.ir.FuncId>()
+    ca.push(bgpu.ir.FuncId { index: 1u32 })
     let _a = add_fn_calling(mut m, "a", t, ca)
-    let cb = Vec.new<shader_ir.FuncId>()
-    cb.push(shader_ir.FuncId { index: 2u32 })
+    let cb = Vec.new<bgpu.ir.FuncId>()
+    cb.push(bgpu.ir.FuncId { index: 2u32 })
     let _b = add_fn_calling(mut m, "b", t, cb)
-    let cc = Vec.new<shader_ir.FuncId>()
-    cc.push(shader_ir.FuncId { index: 0u32 })
+    let cc = Vec.new<bgpu.ir.FuncId>()
+    cc.push(bgpu.ir.FuncId { index: 0u32 })
     let _c = add_fn_calling(mut m, "c", t, cc)
-    let (cg, diags) = shader_check.build_call_graph(m)
+    let (cg, diags) = bgpu.check.build_call_graph(m)
     assert diags.len() >= 1u64
     assert contains_diag(diags, "recursive call cycle")
     assert contains_diag(diags, "a -> b -> c -> a")
@@ -442,21 +442,21 @@ test "call graph bans a 3-node mutual recursion cycle" {
 }
 
 test "call graph accepts a diamond DAG in callee-first order" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let top_c = Vec.new<shader_ir.FuncId>()
-    top_c.push(shader_ir.FuncId { index: 1u32 })
-    top_c.push(shader_ir.FuncId { index: 2u32 })
+    let top_c = Vec.new<bgpu.ir.FuncId>()
+    top_c.push(bgpu.ir.FuncId { index: 1u32 })
+    top_c.push(bgpu.ir.FuncId { index: 2u32 })
     let _top = add_fn_calling(mut m, "top", t, top_c)
-    let left_c = Vec.new<shader_ir.FuncId>()
-    left_c.push(shader_ir.FuncId { index: 3u32 })
+    let left_c = Vec.new<bgpu.ir.FuncId>()
+    left_c.push(bgpu.ir.FuncId { index: 3u32 })
     let _left = add_fn_calling(mut m, "left", t, left_c)
-    let right_c = Vec.new<shader_ir.FuncId>()
-    right_c.push(shader_ir.FuncId { index: 3u32 })
+    let right_c = Vec.new<bgpu.ir.FuncId>()
+    right_c.push(bgpu.ir.FuncId { index: 3u32 })
     let _right = add_fn_calling(mut m, "right", t, right_c)
-    let leaf_c = Vec.new<shader_ir.FuncId>()
+    let leaf_c = Vec.new<bgpu.ir.FuncId>()
     let _leaf = add_fn_calling(mut m, "leaf", t, leaf_c)
-    let (cg, diags) = shader_check.build_call_graph(m)
+    let (cg, diags) = bgpu.check.build_call_graph(m)
     assert diags.len() == 0u64
     assert cg.order.len() == 4u64
     let pos = Vec.filled<u64>(4u64, 0u64)
@@ -468,44 +468,44 @@ test "call graph accepts a diamond DAG in callee-first order" {
 }
 
 test "needs_of and func_needs_globals close transitively" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
-    let inner_fields = Vec.new<shader_ir.FieldDef>()
+    let inner_fields = Vec.new<bgpu.ir.FieldDef>()
     inner_fields.push(fd("x", f32t, .None))
     let inner = add_struct(mut m, "Inner", .Natural, inner_fields)
-    let outer_fields = Vec.new<shader_ir.FieldDef>()
+    let outer_fields = Vec.new<bgpu.ir.FieldDef>()
     outer_fields.push(fd("inner", m.add_type(.Struct(inner)), .None))
     let outer = add_struct(mut m, "Outer", .Natural, outer_fields)
     let outer_ty = m.add_type(.Struct(outer))
-    let g0 = m.add_global(shader_ir.Global { name: "g0", ty: f32t, space: .Uniform, binding: .Some(shader_ir.Binding { group: 0u32, binding: 0u32 }) })
-    let g1 = m.add_global(shader_ir.Global { name: "g1", ty: f32t, space: .Uniform, binding: .Some(shader_ir.Binding { group: 0u32, binding: 1u32 }) })
-    let c0 = m.add_const(shader_ir.ConstDef { name: "c0", ty: f32t, value: .F32(1.5) })
+    let g0 = m.add_global(bgpu.ir.Global { name: "g0", ty: f32t, space: .Uniform, binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }) })
+    let g1 = m.add_global(bgpu.ir.Global { name: "g1", ty: f32t, space: .Uniform, binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }) })
+    let c0 = m.add_const(bgpu.ir.ConstDef { name: "c0", ty: f32t, value: .F32(1.5) })
     // helper: references g0, c0, constructs Outer
-    let h_stmts = Vec.new<shader_ir.StmtId>()
-    let eg = m.add_expr(shader_ir.Expr { kind: .Global(g0), ty: f32t })
-    h_stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(eg) }))
-    let ec = m.add_expr(shader_ir.Expr { kind: .Const(c0), ty: f32t })
-    h_stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(ec) }))
-    let eo = m.add_expr(shader_ir.Expr { kind: .Construct { kind: .Struct(outer), args: Vec.new() }, ty: outer_ty })
-    h_stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(eo) }))
-    let h_body = m.add_block(shader_ir.Block { stmts: h_stmts })
+    let h_stmts = Vec.new<bgpu.ir.StmtId>()
+    let eg = m.add_expr(bgpu.ir.Expr { kind: .Global(g0), ty: f32t })
+    h_stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(eg) }))
+    let ec = m.add_expr(bgpu.ir.Expr { kind: .Const(c0), ty: f32t })
+    h_stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(ec) }))
+    let eo = m.add_expr(bgpu.ir.Expr { kind: .Construct { kind: .Struct(outer), args: Vec.new() }, ty: outer_ty })
+    h_stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(eo) }))
+    let h_body = m.add_block(bgpu.ir.Block { stmts: h_stmts })
     let helper = add_fn(mut m, "helper", Vec.new(), f32t, h_body, .None)
     // top: calls helper, references g1
-    let t_stmts = Vec.new<shader_ir.StmtId>()
-    let args = Vec.new<shader_ir.ExprId>()
-    let ecall = m.add_expr(shader_ir.Expr { kind: .Call { func: helper, args }, ty: f32t })
-    t_stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(ecall) }))
-    let eg1 = m.add_expr(shader_ir.Expr { kind: .Global(g1), ty: f32t })
-    t_stmts.push(m.add_stmt(shader_ir.Stmt { kind: .Expr(eg1) }))
-    let t_body = m.add_block(shader_ir.Block { stmts: t_stmts })
+    let t_stmts = Vec.new<bgpu.ir.StmtId>()
+    let args = Vec.new<bgpu.ir.ExprId>()
+    let ecall = m.add_expr(bgpu.ir.Expr { kind: .Call { func: helper, args }, ty: f32t })
+    t_stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(ecall) }))
+    let eg1 = m.add_expr(bgpu.ir.Expr { kind: .Global(g1), ty: f32t })
+    t_stmts.push(m.add_stmt(bgpu.ir.Stmt { kind: .Expr(eg1) }))
+    let t_body = m.add_block(bgpu.ir.Block { stmts: t_stmts })
     let top = add_fn(mut m, "top", Vec.new(), f32t, t_body, .None)
-    let (cg, _) = shader_check.build_call_graph(m)
-    let needs = shader_check.needs_of(m, cg, top)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let needs = bgpu.check.needs_of(m, cg, top)
     assert needs.funcs[top.index] && needs.funcs[helper.index]
     assert needs.globals[g0.index] && needs.globals[g1.index]
     assert needs.consts[c0.index]
     assert needs.structs[outer.index] && needs.structs[inner.index]
-    let fng = shader_check.func_needs_globals(m, cg)
+    let fng = bgpu.check.func_needs_globals(m, cg)
     assert fng.len() == 2u64
     assert fng[helper.index].len() == 1u64 && fng[helper.index][0] == g0
     assert fng[top.index].len() == 2u64 && fng[top.index][0] == g0 && fng[top.index][1] == g1
@@ -513,157 +513,157 @@ test "needs_of and func_needs_globals close transitively" {
 
 // ── 6. Uniformity analysis ───────────────────────────────────────────────────
 
-priv fn add_fs_entry(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str) {
+priv fn add_fs_entry(mut m: bgpu.ir.Module, fid: bgpu.ir.FuncId, name: str) {
     let pty = m.funcs[fid.index].params[0u64].ty
-    let slot = shader_ir.IoSlot { name: "v", ty: pty, source: .Param(0u32) }
-    m.entries.push(shader_ir.EntryPoint { stage: .Fragment, name: name.clone(), func: fid, io: shader_ir.EntryIo { inputs: [slot] } })
+    let slot = bgpu.ir.IoSlot { name: "v", ty: pty, source: .Param(0u32) }
+    m.entries.push(bgpu.ir.EntryPoint { stage: .Fragment, name: name.clone(), func: fid, io: bgpu.ir.EntryIo { inputs: [slot] } })
 }
 
-priv fn add_compute_entry(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str) {
+priv fn add_compute_entry(mut m: bgpu.ir.Module, fid: bgpu.ir.FuncId, name: str) {
     let pty = m.funcs[fid.index].params[0u64].ty
-    let slot = shader_ir.IoSlot { name: "lid", ty: pty, source: .Param(0u32), builtin: .Some(.LocalInvocationId) }
-    m.entries.push(shader_ir.EntryPoint {
+    let slot = bgpu.ir.IoSlot { name: "lid", ty: pty, source: .Param(0u32), builtin: .Some(.LocalInvocationId) }
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Compute,
         name: name.clone(),
         func: fid,
-        io: shader_ir.EntryIo { inputs: [slot] },
+        io: bgpu.ir.EntryIo { inputs: [slot] },
         workgroup: .Some([64u32, 1u32, 1u32]),
     })
 }
 
 test "fwidth at top level passes uniformity" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: t })
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [lv] }, ty: t })
-    let s = m.add_stmt(shader_ir.Stmt { kind: .Expr(fw) })
-    let body = m.add_block(shader_ir.Block { stmts: [s] })
-    let p = shader_ir.Param { name: "v", ty: t }
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: t })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [lv] }, ty: t })
+    let s = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(fw) })
+    let body = m.add_block(bgpu.ir.Block { stmts: [s] })
+    let p = bgpu.ir.Param { name: "v", ty: t }
     let fid = add_fn(mut m, "fs", [p], t, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, cg_d) = shader_check.build_call_graph(m)
+    let (cg, cg_d) = bgpu.check.build_call_graph(m)
     assert cg_d.len() == 0u64
-    let d = shader_check.check_uniformity(m, cg)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() == 0u64
 }
 
 test "fwidth inside if(varying) fails uniformity" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: t })
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [lv] }, ty: t })
-    let then_s = m.add_stmt(shader_ir.Stmt { kind: .Expr(fw) })
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond: lv, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [iff] })
-    let p = shader_ir.Param { name: "v", ty: t }
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: t })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [lv] }, ty: t })
+    let then_s = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(fw) })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: lv, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff] })
+    let p = bgpu.ir.Param { name: "v", ty: t }
     let fid = add_fn(mut m, "fs", [p], t, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() >= 1u64
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 }
 
 test "fwidth inside a helper called under if(varying) fails uniformity" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
     // helper(x) { fwidth(x) }
-    let hx = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: t })
-    let hfw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [hx] }, ty: t })
-    let hs = m.add_stmt(shader_ir.Stmt { kind: .Expr(hfw) })
-    let hb = m.add_block(shader_ir.Block { stmts: [hs] })
-    let hp = shader_ir.Param { name: "x", ty: t }
+    let hx = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: t })
+    let hfw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [hx] }, ty: t })
+    let hs = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(hfw) })
+    let hb = m.add_block(bgpu.ir.Block { stmts: [hs] })
+    let hp = bgpu.ir.Param { name: "x", ty: t }
     let helper = add_fn(mut m, "helper", [hp], t, hb, .None)
     // fs(v) { if (v) { helper(v) } }
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: t })
-    let vargs = Vec.new<shader_ir.ExprId>()
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: t })
+    let vargs = Vec.new<bgpu.ir.ExprId>()
     vargs.push(lv)
-    let call = m.add_expr(shader_ir.Expr { kind: .Call { func: helper, args: vargs }, ty: t })
-    let cs = m.add_stmt(shader_ir.Stmt { kind: .Expr(call) })
-    let cb = m.add_block(shader_ir.Block { stmts: [cs] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond: lv, then_: cb, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [iff] })
-    let p = shader_ir.Param { name: "v", ty: t }
+    let call = m.add_expr(bgpu.ir.Expr { kind: .Call { func: helper, args: vargs }, ty: t })
+    let cs = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(call) })
+    let cb = m.add_block(bgpu.ir.Block { stmts: [cs] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: lv, then_: cb, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff] })
+    let p = bgpu.ir.Param { name: "v", ty: t }
     let fid = add_fn(mut m, "fs", [p], t, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, cg_d) = shader_check.build_call_graph(m)
+    let (cg, cg_d) = bgpu.check.build_call_graph(m)
     assert cg_d.len() == 0u64
-    let d = shader_check.check_uniformity(m, cg)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() >= 1u64
     assert contains_diag(d, "helper")
     assert contains_diag(d, "uniform control flow")
 }
 
 test "textureSampleLevel inside if(varying) passes uniformity" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: t })
-    let sample = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .TextureSampleLevel, args: [lv] }, ty: t })
-    let then_s = m.add_stmt(shader_ir.Stmt { kind: .Expr(sample) })
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond: lv, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [iff] })
-    let p = shader_ir.Param { name: "v", ty: t }
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: t })
+    let sample = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .TextureSampleLevel, args: [lv] }, ty: t })
+    let then_s = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(sample) })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: lv, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff] })
+    let p = bgpu.ir.Param { name: "v", ty: t }
     let fid = add_fn(mut m, "fs", [p], t, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() == 0u64
 }
 
 test "workgroup_barrier inside if(lid == 0) fails uniformity" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u = t_u32(mut m)
     let b = t_bool(mut m)
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: u })
-    let zero = m.add_expr(shader_ir.Expr { kind: .Literal(.U32(0u32)), ty: u })
-    let cond = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: lv, rhs: zero }, ty: b })
-    let noargs = Vec.new<shader_ir.ExprId>()
-    let wb = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: u })
-    let then_s = m.add_stmt(shader_ir.Stmt { kind: .Expr(wb) })
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [iff] })
-    let p = shader_ir.Param { name: "lid", ty: u }
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: u })
+    let zero = m.add_expr(bgpu.ir.Expr { kind: .Literal(.U32(0u32)), ty: u })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: lv, rhs: zero }, ty: b })
+    let noargs = Vec.new<bgpu.ir.ExprId>()
+    let wb = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: u })
+    let then_s = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(wb) })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff] })
+    let p = bgpu.ir.Param { name: "lid", ty: u }
     let fid = add_fn(mut m, "cs", [p], u, body, .Some(.Compute))
     add_compute_entry(mut m, fid, "cs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() >= 1u64
     assert contains_diag(d, "workgroup_barrier")
     assert contains_diag(d, "non-uniform control flow")
 }
 
 test "barrier under if(param) requires the argument to be uniform at the call site" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u = t_u32(mut m)
     let b = t_bool(mut m)
     // guard(x) { if (x == 0) { workgroup_barrier() } }
-    let gx = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: u })
-    let gz = m.add_expr(shader_ir.Expr { kind: .Literal(.U32(0u32)), ty: u })
-    let gc = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: gx, rhs: gz }, ty: b })
-    let noargs = Vec.new<shader_ir.ExprId>()
-    let wb = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: u })
-    let gs = m.add_stmt(shader_ir.Stmt { kind: .Expr(wb) })
-    let gb = m.add_block(shader_ir.Block { stmts: [gs] })
-    let gi = m.add_stmt(shader_ir.Stmt { kind: .If { cond: gc, then_: gb, else_: .None } })
-    let gbody = m.add_block(shader_ir.Block { stmts: [gi] })
-    let gp = shader_ir.Param { name: "x", ty: u }
+    let gx = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: u })
+    let gz = m.add_expr(bgpu.ir.Expr { kind: .Literal(.U32(0u32)), ty: u })
+    let gc = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: gx, rhs: gz }, ty: b })
+    let noargs = Vec.new<bgpu.ir.ExprId>()
+    let wb = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: u })
+    let gs = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(wb) })
+    let gb = m.add_block(bgpu.ir.Block { stmts: [gs] })
+    let gi = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: gc, then_: gb, else_: .None } })
+    let gbody = m.add_block(bgpu.ir.Block { stmts: [gi] })
+    let gp = bgpu.ir.Param { name: "x", ty: u }
     let guard = add_fn(mut m, "guard", [gp], u, gbody, .None)
     // cs(lid) { guard(lid) }
-    let lv = m.add_expr(shader_ir.Expr { kind: .Local(shader_ir.LocalId { index: 0u32 }), ty: u })
-    let cargs = Vec.new<shader_ir.ExprId>()
+    let lv = m.add_expr(bgpu.ir.Expr { kind: .Local(bgpu.ir.LocalId { index: 0u32 }), ty: u })
+    let cargs = Vec.new<bgpu.ir.ExprId>()
     cargs.push(lv)
-    let call = m.add_expr(shader_ir.Expr { kind: .Call { func: guard, args: cargs }, ty: u })
-    let cs = m.add_stmt(shader_ir.Stmt { kind: .Expr(call) })
-    let cbody = m.add_block(shader_ir.Block { stmts: [cs] })
-    let cp = shader_ir.Param { name: "lid", ty: u }
+    let call = m.add_expr(bgpu.ir.Expr { kind: .Call { func: guard, args: cargs }, ty: u })
+    let cs = m.add_stmt(bgpu.ir.Stmt { kind: .Expr(call) })
+    let cbody = m.add_block(bgpu.ir.Block { stmts: [cs] })
+    let cp = bgpu.ir.Param { name: "lid", ty: u }
     let fid = add_fn(mut m, "cs", [cp], u, cbody, .Some(.Compute))
     add_compute_entry(mut m, fid, "cs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert d.len() >= 1u64
     assert contains_diag(d, "guard")
     assert contains_diag(d, "argument 0 to be uniform")
@@ -672,166 +672,166 @@ test "barrier under if(param) requires the argument to be uniform at the call si
 // ── 7. Door ABI validator ────────────────────────────────────────────────────
 
 test "validator rejects non-monotonic record locations" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("a", t, .Some(1u32)))
     fields.push(fd("b", t, .Some(0u32)))
-    let _r = add_struct_flags(mut m, "BadRecord", .Packed, fields, shader_ir.StructFlags { record: true })
-    let (_, diags) = shader_check.validate_module(m)
+    let _r = add_struct_flags(mut m, "BadRecord", .Packed, fields, bgpu.ir.StructFlags { record: true })
+    let (_, diags) = bgpu.check.validate_module(m)
     assert diags.len() >= 1u64
     assert contains_diag(diags, "strictly increase")
 }
 
 test "validator rejects overlapping record and shape locations" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let rf = Vec.new<shader_ir.FieldDef>()
+    let rf = Vec.new<bgpu.ir.FieldDef>()
     rf.push(fd("a", t, .Some(0u32)))
-    let rid = add_struct_flags(mut m, "Rec", .Packed, rf, shader_ir.StructFlags { record: true })
-    let sf = Vec.new<shader_ir.FieldDef>()
+    let rid = add_struct_flags(mut m, "Rec", .Packed, rf, bgpu.ir.StructFlags { record: true })
+    let sf = Vec.new<bgpu.ir.FieldDef>()
     sf.push(fd("s0", t, .Some(0u32)))
-    let sid = add_struct_flags(mut m, "Shp", .Packed, sf, shader_ir.StructFlags { shape: true })
-    let stmts = Vec.new<shader_ir.StmtId>()
-    let body = m.add_block(shader_ir.Block { stmts })
+    let sid = add_struct_flags(mut m, "Shp", .Packed, sf, bgpu.ir.StructFlags { shape: true })
+    let stmts = Vec.new<bgpu.ir.StmtId>()
+    let body = m.add_block(bgpu.ir.Block { stmts })
     let fid = add_fn(mut m, "vs", Vec.new(), t, body, .Some(.Vertex))
-    m.entries.push(shader_ir.EntryPoint {
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Vertex,
         name: "vs",
         func: fid,
-        io: shader_ir.EntryIo { record: .Some(rid), shape: .Some(sid) },
+        io: bgpu.ir.EntryIo { record: .Some(rid), shape: .Some(sid) },
     })
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "used by both record")
 }
 
 test "validator rejects integer varying without flat and accepts flat" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u32t = t_u32(mut m)
     let v4 = t_f32v(mut m, 4u8)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd_builtin("position", v4, .Position))
     fields.push(fd("id", u32t, .Some(0u32)))
-    let _bad = add_struct_flags(mut m, "Varying", .Natural, fields, shader_ir.StructFlags { varying: true })
-    let (_, diags) = shader_check.validate_module(m)
+    let _bad = add_struct_flags(mut m, "Varying", .Natural, fields, bgpu.ir.StructFlags { varying: true })
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "interpolate(flat)")
     assert contains_diag(diags, "id")
 
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let u32b = t_u32(mut m2)
     let v4b = t_f32v(mut m2, 4u8)
-    let fields2 = Vec.new<shader_ir.FieldDef>()
+    let fields2 = Vec.new<bgpu.ir.FieldDef>()
     fields2.push(fd_builtin("position", v4b, .Position))
     fields2.push(fd_flat("id", u32b, .Some(0u32)))
-    let _good = add_struct_flags(mut m2, "Varying", .Natural, fields2, shader_ir.StructFlags { varying: true })
-    let (_, diags2) = shader_check.validate_module(m2)
+    let _good = add_struct_flags(mut m2, "Varying", .Natural, fields2, bgpu.ir.StructFlags { varying: true })
+    let (_, diags2) = bgpu.check.validate_module(m2)
     assert !contains_diag(diags2, "interpolate(flat)")
 }
 
 test "validator rejects Discard in a vertex shader" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v4 = t_f32v(mut m, 4u8)
-    let ds = m.add_stmt(shader_ir.Stmt { kind: .Discard })
-    let body = m.add_block(shader_ir.Block { stmts: [ds] })
+    let ds = m.add_stmt(bgpu.ir.Stmt { kind: .Discard })
+    let body = m.add_block(bgpu.ir.Block { stmts: [ds] })
     let fid = add_fn(mut m, "vs", Vec.new(), f32t, body, .Some(.Vertex))
-    let slot = shader_ir.IoSlot { name: "position", ty: v4, source: .Result, builtin: .Some(.Position) }
-    m.entries.push(shader_ir.EntryPoint {
+    let slot = bgpu.ir.IoSlot { name: "position", ty: v4, source: .Result, builtin: .Some(.Position) }
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Vertex,
         name: "vs",
         func: fid,
-        io: shader_ir.EntryIo { outputs: [slot] },
+        io: bgpu.ir.EntryIo { outputs: [slot] },
     })
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "discard is only allowed in fragment shaders")
 }
 
 test "validator rejects more than 8 textures" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let tex = m.add_type(.Texture { dim: .D2, arrayed: false, depth: false, sampled: true })
     for i in 0..9u64 {
-        let b = shader_ir.Binding { group: 0u32, binding: 4u32 + i.to_u32() }
-        m.add_global(shader_ir.Global { name: "tex$i", ty: tex, space: .Handle, binding: .Some(b) })
+        let b = bgpu.ir.Binding { group: 0u32, binding: 4u32 + i.to_u32() }
+        m.add_global(bgpu.ir.Global { name: "tex$i", ty: tex, space: .Handle, binding: .Some(b) })
     }
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "at most 8 textures")
 }
 
 test "validator rejects duplicate group and binding pairs" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
-    let b = shader_ir.Binding { group: 0u32, binding: 0u32 }
-    m.add_global(shader_ir.Global { name: "a", ty: f32t, space: .Uniform, binding: .Some(b) })
-    m.add_global(shader_ir.Global { name: "b", ty: f32t, space: .Uniform, binding: .Some(b) })
-    let (_, diags) = shader_check.validate_module(m)
+    let b = bgpu.ir.Binding { group: 0u32, binding: 0u32 }
+    m.add_global(bgpu.ir.Global { name: "a", ty: f32t, space: .Uniform, binding: .Some(b) })
+    m.add_global(bgpu.ir.Global { name: "b", ty: f32t, space: .Uniform, binding: .Some(b) })
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "duplicate @group(0) @binding(0)")
 }
 
 test "validator rejects non-32-bit atomics" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let _bad = m.add_type(.Atomic(.F32))
     let _bool_atomic = m.add_type(.Atomic(.Bool))
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "32-bit")
 }
 
 test "validator rejects runtime-sized arrays outside the last std430 field" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
     let rt = t_array(mut m, t, .None)
     // first field runtime-sized: rejected
-    let f1 = Vec.new<shader_ir.FieldDef>()
+    let f1 = Vec.new<bgpu.ir.FieldDef>()
     f1.push(fd("items", rt, .None))
     f1.push(fd("count", t, .None))
     let _bad = add_struct(mut m, "BadA", .Std430, f1)
     // last field but not std430: rejected
-    let f2 = Vec.new<shader_ir.FieldDef>()
+    let f2 = Vec.new<bgpu.ir.FieldDef>()
     f2.push(fd("count", t, .None))
     f2.push(fd("items", rt, .None))
     let _bad2 = add_struct(mut m, "BadB", .Std140, f2)
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "runtime-sized array")
 
     // last field of a std430 struct: accepted
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let t2 = t_f32(mut m2)
     let rt2 = t_array(mut m2, t2, .None)
-    let f3 = Vec.new<shader_ir.FieldDef>()
+    let f3 = Vec.new<bgpu.ir.FieldDef>()
     f3.push(fd("count", t2, .None))
     f3.push(fd("items", rt2, .None))
     let sid = add_struct(mut m2, "Storage", .Std430, f3)
-    let (lay, d) = shader_check.compute_layout(m2, sid, .Std430)
+    let (lay, d) = bgpu.check.compute_layout(m2, sid, .Std430)
     assert d.len() == 0u64
     assert lay.fields[1].offset == 4u32 && lay.fields[1].size == 0u32
-    let (_, vd) = shader_check.validate_module(m2)
+    let (_, vd) = bgpu.check.validate_module(m2)
     assert !contains_diag(vd, "runtime-sized array")
 }
 
 test "validator rejects workgroup size products over 256 and warns over 128" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u = t_u32(mut m)
-    let body = m.add_block(shader_ir.Block {})
+    let body = m.add_block(bgpu.ir.Block {})
     let fid = add_fn(mut m, "cs", Vec.new(), u, body, .Some(.Compute))
-    m.entries.push(shader_ir.EntryPoint {
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Compute,
         name: "cs",
         func: fid,
         workgroup: .Some([16u32, 16u32, 2u32]),
     })
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "exceeds 256")
 
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let u2 = t_u32(mut m2)
-    let body2 = m2.add_block(shader_ir.Block {})
+    let body2 = m2.add_block(bgpu.ir.Block {})
     let fid2 = add_fn(mut m2, "cs", Vec.new(), u2, body2, .Some(.Compute))
-    m2.entries.push(shader_ir.EntryPoint {
+    m2.entries.push(bgpu.ir.EntryPoint {
         stage: .Compute,
         name: "cs",
         func: fid2,
         workgroup: .Some([8u32, 8u32, 3u32]),
     })
-    let (_, diags2) = shader_check.validate_module(m2)
+    let (_, diags2) = bgpu.check.validate_module(m2)
     let warned = false
     for d in diags2 {
         if d.message.contains("exceeds 128") && d.severity == .Warning { warned = true }
@@ -840,87 +840,87 @@ test "validator rejects workgroup size products over 256 and warns over 128" {
 }
 
 test "validator rejects zero workgroup size and missing position output" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let u = t_u32(mut m)
-    let body = m.add_block(shader_ir.Block {})
+    let body = m.add_block(bgpu.ir.Block {})
     let cs = add_fn(mut m, "cs", Vec.new(), u, body, .Some(.Compute))
-    m.entries.push(shader_ir.EntryPoint {
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Compute,
         name: "cs",
         func: cs,
         workgroup: .Some([0u32, 1u32, 1u32]),
     })
-    let body_vs = m.add_block(shader_ir.Block {})
+    let body_vs = m.add_block(bgpu.ir.Block {})
     let vs = add_fn(mut m, "vs", Vec.new(), u, body_vs, .Some(.Vertex))
-    m.entries.push(shader_ir.EntryPoint { stage: .Vertex, name: "vs", func: vs })
-    let (_, diags) = shader_check.validate_module(m)
-    assert contains_diag(diags, "zero @gpu.workgroup_size")
+    m.entries.push(bgpu.ir.EntryPoint { stage: .Vertex, name: "vs", func: vs })
+    let (_, diags) = bgpu.check.validate_module(m)
+    assert contains_diag(diags, "zero @bgpu.workgroup_size")
     assert contains_diag(diags, "must output @builtin(position)")
 }
 
 test "format_door_layout rejects non-monotonic and overlapping locations" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let t = t_f32(mut m)
-    let rf = Vec.new<shader_ir.FieldDef>()
+    let rf = Vec.new<bgpu.ir.FieldDef>()
     rf.push(fd("a", t, .Some(2u32)))
     rf.push(fd("b", t, .Some(1u32)))
     let rid = add_struct(mut m, "R", .Packed, rf)
-    let sf = Vec.new<shader_ir.FieldDef>()
+    let sf = Vec.new<bgpu.ir.FieldDef>()
     sf.push(fd("c", t, .Some(3u32)))
     sf.push(fd("d", t, .Some(16u32)))
     let sid = add_struct(mut m, "S", .Packed, sf)
-    let (_, _, _, diags) = shader_check.format_door_layout(m, .Some(rid), .Some(sid))
+    let (_, _, _, diags) = bgpu.check.format_door_layout(m, .Some(rid), .Some(sid))
     assert contains_diag(diags, "strictly increase")
     assert contains_diag(diags, "outside 0..=15")
 
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let t2 = t_f32(mut m2)
-    let rf2 = Vec.new<shader_ir.FieldDef>()
+    let rf2 = Vec.new<bgpu.ir.FieldDef>()
     rf2.push(fd("a", t2, .Some(0u32)))
     let rid2 = add_struct(mut m2, "R2", .Packed, rf2)
-    let sf2 = Vec.new<shader_ir.FieldDef>()
+    let sf2 = Vec.new<bgpu.ir.FieldDef>()
     sf2.push(fd("b", t2, .Some(0u32)))
     let sid2 = add_struct(mut m2, "S2", .Packed, sf2)
-    let (_, _, _, diags2) = shader_check.format_door_layout(m2, .Some(rid2), .Some(sid2))
+    let (_, _, _, diags2) = bgpu.check.format_door_layout(m2, .Some(rid2), .Some(sid2))
     assert contains_diag(diags2, "used by both record")
 }
 
 test "natural, std140, std430, and wgsl uniform rules agree on key cases" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v2 = t_f32v(mut m, 2u8)
     let v3 = t_f32v(mut m, 3u8)
     let v4 = t_f32v(mut m, 4u8)
     // { f32, vec4 }
-    let f = Vec.new<shader_ir.FieldDef>()
+    let f = Vec.new<bgpu.ir.FieldDef>()
     f.push(fd("a", f32t, .None))
     f.push(fd("b", v4, .None))
     let sid = add_struct(mut m, "S", .Natural, f)
-    let (n, _) = shader_check.compute_layout(m, sid, .Natural)
-    let (s140, _) = shader_check.compute_layout(m, sid, .Std140)
-    let (s430, _) = shader_check.compute_layout(m, sid, .Std430)
-    let (wg, _) = shader_check.compute_layout(m, sid, .WgslUniform)
+    let (n, _) = bgpu.check.compute_layout(m, sid, .Natural)
+    let (s140, _) = bgpu.check.compute_layout(m, sid, .Std140)
+    let (s430, _) = bgpu.check.compute_layout(m, sid, .Std430)
+    let (wg, _) = bgpu.check.compute_layout(m, sid, .WgslUniform)
     assert n.size == 32u32 && n.fields[1].offset == 16u32
     assert s140.size == 32u32 && s140.fields[1].offset == 16u32
     assert s430.size == 32u32 && s430.fields[1].offset == 16u32
     assert wg.size == 32u32 && wg.fields[1].offset == 16u32
     // { vec2, f32 }: std140 size rounds to 16, std430/natural size 12->rounded
-    let f2 = Vec.new<shader_ir.FieldDef>()
+    let f2 = Vec.new<bgpu.ir.FieldDef>()
     f2.push(fd("a", v2, .None))
     f2.push(fd("b", f32t, .None))
     let sid2 = add_struct(mut m, "S2", .Natural, f2)
-    let (n2, _) = shader_check.compute_layout(m, sid2, .Natural)
-    let (s140_2, _) = shader_check.compute_layout(m, sid2, .Std140)
-    let (wg2, _) = shader_check.compute_layout(m, sid2, .WgslUniform)
+    let (n2, _) = bgpu.check.compute_layout(m, sid2, .Natural)
+    let (s140_2, _) = bgpu.check.compute_layout(m, sid2, .Std140)
+    let (wg2, _) = bgpu.check.compute_layout(m, sid2, .WgslUniform)
     assert n2.size == 16u32 && n2.align == 8u32
     assert s140_2.size == 16u32 && s140_2.align == 16u32
     assert wg2.size == 16u32 && wg2.align == 16u32
     // { vec3 }: std430 align 16 size rounded to 16, natural align 16 size 16
-    let f3 = Vec.new<shader_ir.FieldDef>()
+    let f3 = Vec.new<bgpu.ir.FieldDef>()
     f3.push(fd("a", v3, .None))
     let sid3 = add_struct(mut m, "S3", .Natural, f3)
-    let (n3, _) = shader_check.compute_layout(m, sid3, .Natural)
-    let (s430_3, _) = shader_check.compute_layout(m, sid3, .Std430)
+    let (n3, _) = bgpu.check.compute_layout(m, sid3, .Natural)
+    let (s430_3, _) = bgpu.check.compute_layout(m, sid3, .Std430)
     assert n3.size == 16u32 && n3.align == 16u32
     assert s430_3.size == 16u32 && s430_3.align == 16u32 && s430_3.fields[0].size == 12u32
 }
@@ -928,197 +928,197 @@ test "natural, std140, std430, and wgsl uniform rules agree on key cases" {
 // ── 8. Layout C1–C4: WGSL matrices, rule propagation, bool rejection ─────────
 
 test "WgslUniform mat2x2 is 32 bytes with 16 byte column stride" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let m22 = t_matf(mut m, 2u8, 2u8)
     let m32 = t_matf(mut m, 3u8, 2u8)
-    let f = Vec.new<shader_ir.FieldDef>()
+    let f = Vec.new<bgpu.ir.FieldDef>()
     f.push(fd("mm", m22, .None))
     f.push(fd("tail", f32t, .None))
     let sid = add_struct(mut m, "WM", .WgslUniform, f)
-    let (wg, wg_d) = shader_check.compute_layout(m, sid, .WgslUniform)
+    let (wg, wg_d) = bgpu.check.compute_layout(m, sid, .WgslUniform)
     assert wg_d.len() == 0u64
     assert wg.fields[0].size == 32u32 && wg.fields[0].align == 16u32 && wg.fields[0].offset == 0u32
     assert wg.fields[1].offset == 32u32
     assert wg.size == 48u32 && wg.align == 16u32
     // std140 agrees; std430 keeps packed vec2 columns (stride 8); natural too.
-    let (s140, _) = shader_check.compute_layout(m, sid, .Std140)
+    let (s140, _) = bgpu.check.compute_layout(m, sid, .Std140)
     assert s140.fields[0].size == 32u32 && s140.fields[0].align == 16u32 && s140.size == 48u32
-    let (s430, _) = shader_check.compute_layout(m, sid, .Std430)
+    let (s430, _) = bgpu.check.compute_layout(m, sid, .Std430)
     assert s430.fields[0].size == 16u32 && s430.fields[0].align == 8u32 && s430.fields[1].offset == 16u32
     assert s430.size == 24u32 && s430.align == 8u32
-    let (nat, _) = shader_check.compute_layout(m, sid, .Natural)
+    let (nat, _) = bgpu.check.compute_layout(m, sid, .Natural)
     assert nat.fields[0].size == 16u32 && nat.fields[0].align == 8u32 && nat.fields[1].offset == 16u32
     // mat3x2 under WGSL uniform: three vec2 columns padded to stride 16.
-    let f2 = Vec.new<shader_ir.FieldDef>()
+    let f2 = Vec.new<bgpu.ir.FieldDef>()
     f2.push(fd("mm", m32, .None))
     let sid2 = add_struct(mut m, "WM32", .WgslUniform, f2)
-    let (wg32, _) = shader_check.compute_layout(m, sid2, .WgslUniform)
+    let (wg32, _) = bgpu.check.compute_layout(m, sid2, .WgslUniform)
     assert wg32.fields[0].size == 48u32 && wg32.fields[0].align == 16u32 && wg32.size == 48u32
     // Array of mat2x2 under WGSL uniform: element stride 32, two elements = 64.
     let am = t_array(mut m, m22, .Some(2u32))
-    let f3 = Vec.new<shader_ir.FieldDef>()
+    let f3 = Vec.new<bgpu.ir.FieldDef>()
     f3.push(fd("mats", am, .None))
     let sid3 = add_struct(mut m, "WMA", .WgslUniform, f3)
-    let (wga, _) = shader_check.compute_layout(m, sid3, .WgslUniform)
+    let (wga, _) = bgpu.check.compute_layout(m, sid3, .WgslUniform)
     // array alignment follows the array stride in this engine (32 here)
     assert wga.fields[0].size == 64u32 && wga.fields[0].align == 32u32 && wga.size == 64u32 && wga.align == 32u32
 }
 
 test "outer layout rule propagates into nested structs" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     // Inner declared Natural with a single f32: Natural size 4, Std140 size 16.
-    let inf = Vec.new<shader_ir.FieldDef>()
+    let inf = Vec.new<bgpu.ir.FieldDef>()
     inf.push(fd("x", f32t, .None))
     let inner = add_struct(mut m, "InnerN", .Natural, inf)
     let inner_ty = m.add_type(.Struct(inner))
-    let outf = Vec.new<shader_ir.FieldDef>()
+    let outf = Vec.new<bgpu.ir.FieldDef>()
     outf.push(fd("inner", inner_ty, .None))
     outf.push(fd("tail", f32t, .None))
     let outer = add_struct(mut m, "Outer140", .Std140, outf)
-    let (o140, d140) = shader_check.compute_layout(m, outer, .Std140)
+    let (o140, d140) = bgpu.check.compute_layout(m, outer, .Std140)
     assert d140.len() == 0u64
     assert o140.fields[0].size == 16u32 && o140.fields[0].align == 16u32 && o140.fields[0].offset == 0u32
     assert o140.fields[1].offset == 16u32
     assert o140.size == 32u32 && o140.align == 16u32
-    let (onat, _) = shader_check.compute_layout(m, outer, .Natural)
+    let (onat, _) = bgpu.check.compute_layout(m, outer, .Natural)
     assert onat.fields[0].size == 4u32 && onat.fields[0].align == 4u32 && onat.fields[1].offset == 4u32
     assert onat.size == 8u32 && onat.align == 4u32
     // Reverse direction: a Std140-declared inner under a Natural outer lays
     // out Natural, because the outer rule wins.
-    let inf2 = Vec.new<shader_ir.FieldDef>()
+    let inf2 = Vec.new<bgpu.ir.FieldDef>()
     inf2.push(fd("x", f32t, .None))
     let inner2 = add_struct(mut m, "Inner140", .Std140, inf2)
     let inner2_ty = m.add_type(.Struct(inner2))
-    let outf2 = Vec.new<shader_ir.FieldDef>()
+    let outf2 = Vec.new<bgpu.ir.FieldDef>()
     outf2.push(fd("inner", inner2_ty, .None))
     outf2.push(fd("tail", f32t, .None))
     let outer2 = add_struct(mut m, "OuterNat", .Natural, outf2)
-    let (o2nat, _) = shader_check.compute_layout(m, outer2, .Natural)
+    let (o2nat, _) = bgpu.check.compute_layout(m, outer2, .Natural)
     assert o2nat.fields[0].size == 4u32 && o2nat.fields[1].offset == 4u32 && o2nat.size == 8u32
     // Array of nested structs under Std140: stride 16 per element.
     let arr = t_array(mut m, inner_ty, .Some(3u32))
-    let outf3 = Vec.new<shader_ir.FieldDef>()
+    let outf3 = Vec.new<bgpu.ir.FieldDef>()
     outf3.push(fd("items", arr, .None))
     outf3.push(fd("tail", f32t, .None))
     let outer3 = add_struct(mut m, "OuterArr", .Std140, outf3)
-    let (o3, _) = shader_check.compute_layout(m, outer3, .Std140)
+    let (o3, _) = bgpu.check.compute_layout(m, outer3, .Std140)
     assert o3.fields[0].size == 48u32 && o3.fields[0].align == 16u32 && o3.fields[1].offset == 48u32
     assert o3.size == 64u32 && o3.align == 16u32
 }
 
 test "bool is rejected in ABI structs as scalar vec array matrix and nested field" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let bt = t_bool(mut m)
     let b3 = t_boolv(mut m, 3u8)
     let marr = t_matb(mut m, 2u8, 2u8)
     let barr = t_array(mut m, bt, .Some(4u32))
     // scalar bool under Std140
-    let f1 = Vec.new<shader_ir.FieldDef>()
+    let f1 = Vec.new<bgpu.ir.FieldDef>()
     f1.push(fd("flag", bt, .None))
     let s1 = add_struct(mut m, "B1", .Std140, f1)
-    let (_, d1) = shader_check.compute_layout(m, s1, .Std140)
+    let (_, d1) = bgpu.check.compute_layout(m, s1, .Std140)
     assert contains_diag(d1, "bool is not allowed in ABI structs")
     // bool vector under Std430
-    let f2 = Vec.new<shader_ir.FieldDef>()
+    let f2 = Vec.new<bgpu.ir.FieldDef>()
     f2.push(fd("flags", b3, .None))
     let s2 = add_struct(mut m, "B2", .Std430, f2)
-    let (_, d2) = shader_check.compute_layout(m, s2, .Std430)
+    let (_, d2) = bgpu.check.compute_layout(m, s2, .Std430)
     assert contains_diag(d2, "bool is not allowed in ABI structs")
     // bool array element under WgslUniform
-    let f3 = Vec.new<shader_ir.FieldDef>()
+    let f3 = Vec.new<bgpu.ir.FieldDef>()
     f3.push(fd("flags", barr, .None))
     let s3 = add_struct(mut m, "B3", .WgslUniform, f3)
-    let (_, d3) = shader_check.compute_layout(m, s3, .WgslUniform)
+    let (_, d3) = bgpu.check.compute_layout(m, s3, .WgslUniform)
     assert contains_diag(d3, "bool is not allowed in ABI structs")
     // bool matrix lane under Std140
-    let f4 = Vec.new<shader_ir.FieldDef>()
+    let f4 = Vec.new<bgpu.ir.FieldDef>()
     f4.push(fd("mm", marr, .None))
     let s4 = add_struct(mut m, "B4", .Std140, f4)
-    let (_, d4) = shader_check.compute_layout(m, s4, .Std140)
+    let (_, d4) = bgpu.check.compute_layout(m, s4, .Std140)
     assert contains_diag(d4, "bool is not allowed in ABI structs")
     // scalar bool under Packed
-    let f5 = Vec.new<shader_ir.FieldDef>()
+    let f5 = Vec.new<bgpu.ir.FieldDef>()
     f5.push(fd("flag", bt, .None))
     let s5 = add_struct(mut m, "B5", .Packed, f5)
-    let (_, d5) = shader_check.compute_layout(m, s5, .Packed)
+    let (_, d5) = bgpu.check.compute_layout(m, s5, .Packed)
     assert contains_diag(d5, "bool is not allowed in ABI structs")
     // nested struct (declared Natural) holding a bool, inside a Std140 outer:
     // the outer rule propagates, so the inner bool field is rejected.
-    let fin = Vec.new<shader_ir.FieldDef>()
+    let fin = Vec.new<bgpu.ir.FieldDef>()
     fin.push(fd("flag", bt, .None))
     let sin = add_struct(mut m, "BIn", .Natural, fin)
     let sin_ty = m.add_type(.Struct(sin))
-    let f6 = Vec.new<shader_ir.FieldDef>()
+    let f6 = Vec.new<bgpu.ir.FieldDef>()
     f6.push(fd("inner", sin_ty, .None))
     let s6 = add_struct(mut m, "B6", .Std140, f6)
-    let (_, d6) = shader_check.compute_layout(m, s6, .Std140)
+    let (_, d6) = bgpu.check.compute_layout(m, s6, .Std140)
     assert contains_diag(d6, "bool is not allowed in ABI structs")
     // control: the same bool struct under Natural lays out cleanly.
-    let (nat_lay, dnat) = shader_check.compute_layout(m, sin, .Natural)
+    let (nat_lay, dnat) = bgpu.check.compute_layout(m, sin, .Natural)
     assert dnat.len() == 0u64 && nat_lay.size == 4u32
-    let (_, d6n) = shader_check.compute_layout(m, s6, .Natural)
+    let (_, d6n) = bgpu.check.compute_layout(m, s6, .Natural)
     assert d6n.len() == 0u64
 }
 
 test "MSL reconciliation fails closed on canonical array and matrix strides" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let f32t = t_f32(mut m)
     let v4 = t_f32v(mut m, 4u8)
     // array<f32,3> under Std140: canonical stride 16 vs MSL natural stride 4.
     let af = t_array(mut m, f32t, .Some(3u32))
-    let f1 = Vec.new<shader_ir.FieldDef>()
+    let f1 = Vec.new<bgpu.ir.FieldDef>()
     f1.push(fd("vals", af, .None))
     f1.push(fd("tail", f32t, .None))
     let s1 = add_struct(mut m, "Arr140", .Std140, f1)
-    let (l1, _) = shader_check.compute_layout(m, s1, .Std140)
+    let (l1, _) = bgpu.check.compute_layout(m, s1, .Std140)
     assert l1.fields[0].size == 48u32 && l1.fields[1].offset == 48u32
-    let (_, pd1) = shader_check.reconcile_msl(m, s1, l1)
+    let (_, pd1) = bgpu.check.reconcile_msl(m, s1, l1)
     assert pd1.len() >= 1u64
     assert contains_diag(pd1, "stride")
     assert contains_diag(pd1, "MSL")
     // mat2x2 under Std140: canonical column stride 16 vs natural 8.
     let m22 = t_matf(mut m, 2u8, 2u8)
-    let f2 = Vec.new<shader_ir.FieldDef>()
+    let f2 = Vec.new<bgpu.ir.FieldDef>()
     f2.push(fd("mm", m22, .None))
     f2.push(fd("tail", f32t, .None))
     let s2 = add_struct(mut m, "Mat140", .Std140, f2)
-    let (l2, _) = shader_check.compute_layout(m, s2, .Std140)
-    let (_, pd2) = shader_check.reconcile_msl(m, s2, l2)
+    let (l2, _) = bgpu.check.compute_layout(m, s2, .Std140)
+    let (_, pd2) = bgpu.check.reconcile_msl(m, s2, l2)
     assert contains_diag(pd2, "matrix column stride")
     // Nested: stride mismatch inside a nested struct field also fails closed.
     let an2 = t_array(mut m, f32t, .Some(2u32))
-    let fin = Vec.new<shader_ir.FieldDef>()
+    let fin = Vec.new<bgpu.ir.FieldDef>()
     fin.push(fd("vals", an2, .None))
     let sin = add_struct(mut m, "ArrIn", .Std140, fin)
     let sin_ty = m.add_type(.Struct(sin))
-    let f3 = Vec.new<shader_ir.FieldDef>()
+    let f3 = Vec.new<bgpu.ir.FieldDef>()
     f3.push(fd("inner", sin_ty, .None))
     f3.push(fd("tail", f32t, .None))
     let s3 = add_struct(mut m, "ArrOuter", .Std140, f3)
-    let (l3, _) = shader_check.compute_layout(m, s3, .Std140)
-    let (_, pd3) = shader_check.reconcile_msl(m, s3, l3)
+    let (l3, _) = bgpu.check.compute_layout(m, s3, .Std140)
+    let (_, pd3) = bgpu.check.reconcile_msl(m, s3, l3)
     assert contains_diag(pd3, "stride")
     // Control: array<vec4> under Std140 has stride 16 on both sides.
     let av4 = t_array(mut m, v4, .Some(2u32))
-    let f4 = Vec.new<shader_ir.FieldDef>()
+    let f4 = Vec.new<bgpu.ir.FieldDef>()
     f4.push(fd("vals", av4, .None))
     f4.push(fd("tail", f32t, .None))
     let s4 = add_struct(mut m, "ArrOK", .Std140, f4)
-    let (l4, _) = shader_check.compute_layout(m, s4, .Std140)
-    let (plan4, pd4) = shader_check.reconcile_msl(m, s4, l4)
+    let (l4, _) = bgpu.check.compute_layout(m, s4, .Std140)
+    let (plan4, pd4) = bgpu.check.reconcile_msl(m, s4, l4)
     assert pd4.len() == 0u64
     assert plan4.fields[0].emitted_size == 32u32 && plan4.fields[1].offset == 32u32
     // Control: array<f32,3> under Std430 has stride 4 on both sides, and the
     // emitted size is the natural array size (12), not its alignment (4).
-    let f5 = Vec.new<shader_ir.FieldDef>()
+    let f5 = Vec.new<bgpu.ir.FieldDef>()
     f5.push(fd("vals", af, .None))
     f5.push(fd("tail", f32t, .None))
     let s5 = add_struct(mut m, "Arr430", .Std430, f5)
-    let (l5, _) = shader_check.compute_layout(m, s5, .Std430)
+    let (l5, _) = bgpu.check.compute_layout(m, s5, .Std430)
     assert l5.fields[0].size == 12u32 && l5.fields[1].offset == 12u32
-    let (plan5, pd5) = shader_check.reconcile_msl(m, s5, l5)
+    let (plan5, pd5) = bgpu.check.reconcile_msl(m, s5, l5)
     assert pd5.len() == 0u64
     assert plan5.fields[0].emitted_size == 12u32 && plan5.fields[1].offset == 12u32
 }
@@ -1127,121 +1127,121 @@ test "MSL reconciliation fails closed on canonical array and matrix strides" {
 
 test "field store of a varying taints the struct local (C5)" {
     // s.x = v; if (s.x) { fwidth(...) }
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let bt2 = t_bool(mut m)
     let ft2 = t_f32(mut m)
-    let sf2 = Vec.new<shader_ir.FieldDef>()
+    let sf2 = Vec.new<bgpu.ir.FieldDef>()
     sf2.push(fd("x", bt2, .None))
     let sid2 = add_struct(mut m, "S", .Natural, sf2)
     let sty2 = m.add_type(.Struct(sid2))
     let base_s = ex_local(mut m, 1u32, sty2)
-    let tgt = m.add_expr(shader_ir.Expr { kind: .Field { base: base_s, field: 0u32 }, ty: bt2 })
+    let tgt = m.add_expr(bgpu.ir.Expr { kind: .Field { base: base_s, field: 0u32 }, ty: bt2 })
     let vexpr = ex_local(mut m, 0u32, bt2)
     let assign = stmt_assign(mut m, tgt, vexpr)
     let base_s2 = ex_local(mut m, 1u32, sty2)
-    let cond = m.add_expr(shader_ir.Expr { kind: .Field { base: base_s2, field: 0u32 }, ty: bt2 })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: .Field { base: base_s2, field: 0u32 }, ty: bt2 })
     let fwarg = ex_local(mut m, 0u32, ft2)
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft2 })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft2 })
     let then_s = stmt_expr(mut m, fw)
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [assign, iff] })
-    let p = shader_ir.Param { name: "v", ty: bt2 }
-    let loc = shader_ir.Local { name: "s", ty: sty2 }
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [assign, iff] })
+    let p = bgpu.ir.Param { name: "v", ty: bt2 }
+    let loc = bgpu.ir.Local { name: "s", ty: sty2 }
     let fid = add_fn_locals(mut m, "fs", [p], ft2, body, .Some(.Fragment), [loc])
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 }
 
 test "array element and swizzle stores taint the root local (C5)" {
     // arr[0] = v; if (arr[0] == 0) { fwidth(...) }
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let ut = t_u32(mut m)
     let bt = t_bool(mut m)
     let arr_ty = t_array(mut m, ft, .Some(4u32))
     let base_arr = ex_local(mut m, 1u32, arr_ty)
     let idx0 = ex_lit_u32(mut m, 0u32, ut)
-    let tgt = m.add_expr(shader_ir.Expr { kind: .Index { base: base_arr, index: idx0 }, ty: ft })
+    let tgt = m.add_expr(bgpu.ir.Expr { kind: .Index { base: base_arr, index: idx0 }, ty: ft })
     let vexpr = ex_local(mut m, 0u32, ft)
     let assign = stmt_assign(mut m, tgt, vexpr)
     let base_arr2 = ex_local(mut m, 1u32, arr_ty)
     let idx0b = ex_lit_u32(mut m, 0u32, ut)
-    let elem = m.add_expr(shader_ir.Expr { kind: .Index { base: base_arr2, index: idx0b }, ty: ft })
+    let elem = m.add_expr(bgpu.ir.Expr { kind: .Index { base: base_arr2, index: idx0b }, ty: ft })
     let zero = ex_lit_f32(mut m, 0.0, ft)
-    let cond = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: elem, rhs: zero }, ty: bt })
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr] }, ty: ft })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: elem, rhs: zero }, ty: bt })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr] }, ty: ft })
     let then_s = stmt_expr(mut m, fw)
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [assign, iff] })
-    let p = shader_ir.Param { name: "v", ty: ft }
-    let loc = shader_ir.Local { name: "arr", ty: arr_ty }
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [assign, iff] })
+    let p = bgpu.ir.Param { name: "v", ty: ft }
+    let loc = bgpu.ir.Local { name: "arr", ty: arr_ty }
     let fid = add_fn_locals(mut m, "fs", [p], ft, body, .Some(.Fragment), [loc])
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 
     // p.x = v; if (p.x > 0) { fwidth(...) } with a uniform literal store: clean.
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let ft2 = t_f32(mut m2)
     let bt2 = t_bool(mut m2)
     let v4 = t_f32v(mut m2, 4u8)
     let base_p = ex_local(mut m2, 1u32, v4)
     let parts = Vec.new<u8>()
     parts.push(0u8)
-    let tgt2 = m2.add_expr(shader_ir.Expr { kind: .Swizzle { base: base_p, parts: parts.clone() }, ty: ft2 })
+    let tgt2 = m2.add_expr(bgpu.ir.Expr { kind: .Swizzle { base: base_p, parts: parts.clone() }, ty: ft2 })
     let lit = ex_lit_f32(mut m2, 1.0, ft2)
     let assign2 = stmt_assign(mut m2, tgt2, lit)
     let base_p2 = ex_local(mut m2, 1u32, v4)
-    let swz = m2.add_expr(shader_ir.Expr { kind: .Swizzle { base: base_p2, parts }, ty: ft2 })
+    let swz = m2.add_expr(bgpu.ir.Expr { kind: .Swizzle { base: base_p2, parts }, ty: ft2 })
     let zero2 = ex_lit_f32(mut m2, 0.0, ft2)
-    let cond2 = m2.add_expr(shader_ir.Expr { kind: .Binary { op: .Gt, lhs: swz, rhs: zero2 }, ty: bt2 })
+    let cond2 = m2.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Gt, lhs: swz, rhs: zero2 }, ty: bt2 })
     let vexpr2 = ex_local(mut m2, 0u32, ft2)
-    let fw2 = m2.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr2] }, ty: ft2 })
+    let fw2 = m2.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr2] }, ty: ft2 })
     let then_s2 = stmt_expr(mut m2, fw2)
-    let then_b2 = m2.add_block(shader_ir.Block { stmts: [then_s2] })
-    let iff2 = m2.add_stmt(shader_ir.Stmt { kind: .If { cond: cond2, then_: then_b2, else_: .None } })
-    let body2 = m2.add_block(shader_ir.Block { stmts: [assign2, iff2] })
-    let p2 = shader_ir.Param { name: "v", ty: ft2 }
-    let loc2 = shader_ir.Local { name: "p", ty: v4 }
+    let then_b2 = m2.add_block(bgpu.ir.Block { stmts: [then_s2] })
+    let iff2 = m2.add_stmt(bgpu.ir.Stmt { kind: .If { cond: cond2, then_: then_b2, else_: .None } })
+    let body2 = m2.add_block(bgpu.ir.Block { stmts: [assign2, iff2] })
+    let p2 = bgpu.ir.Param { name: "v", ty: ft2 }
+    let loc2 = bgpu.ir.Local { name: "p", ty: v4 }
     let fid2 = add_fn_locals(mut m2, "fs", [p2], ft2, body2, .Some(.Fragment), [loc2])
     add_fs_entry(mut m2, fid2, "fs")
-    let (cg2, _) = shader_check.build_call_graph(m2)
-    let d2 = shader_check.check_uniformity(m2, cg2)
+    let (cg2, _) = bgpu.check.build_call_graph(m2)
+    let d2 = bgpu.check.check_uniformity(m2, cg2)
     assert d2.len() == 0u64
 
     // p.x = v (varying); if (p.x > 0) { fwidth(...) }: swizzle store taints p.
-    let m3 = shader_ir.Module.new()
+    let m3 = bgpu.ir.Module.new()
     let ft3 = t_f32(mut m3)
     let bt3 = t_bool(mut m3)
     let v43 = t_f32v(mut m3, 4u8)
     let base_p3 = ex_local(mut m3, 1u32, v43)
     let parts3 = Vec.new<u8>()
     parts3.push(0u8)
-    let tgt3 = m3.add_expr(shader_ir.Expr { kind: .Swizzle { base: base_p3, parts: parts3.clone() }, ty: ft3 })
+    let tgt3 = m3.add_expr(bgpu.ir.Expr { kind: .Swizzle { base: base_p3, parts: parts3.clone() }, ty: ft3 })
     let vexpr3 = ex_local(mut m3, 0u32, ft3)
     let assign3 = stmt_assign(mut m3, tgt3, vexpr3)
     let base_p3b = ex_local(mut m3, 1u32, v43)
-    let swz3 = m3.add_expr(shader_ir.Expr { kind: .Swizzle { base: base_p3b, parts: parts3 }, ty: ft3 })
+    let swz3 = m3.add_expr(bgpu.ir.Expr { kind: .Swizzle { base: base_p3b, parts: parts3 }, ty: ft3 })
     let zero3 = ex_lit_f32(mut m3, 0.0, ft3)
-    let cond3 = m3.add_expr(shader_ir.Expr { kind: .Binary { op: .Gt, lhs: swz3, rhs: zero3 }, ty: bt3 })
-    let fw3 = m3.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr3] }, ty: ft3 })
+    let cond3 = m3.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Gt, lhs: swz3, rhs: zero3 }, ty: bt3 })
+    let fw3 = m3.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [vexpr3] }, ty: ft3 })
     let then_s3 = stmt_expr(mut m3, fw3)
-    let then_b3 = m3.add_block(shader_ir.Block { stmts: [then_s3] })
-    let iff3 = m3.add_stmt(shader_ir.Stmt { kind: .If { cond: cond3, then_: then_b3, else_: .None } })
-    let body3 = m3.add_block(shader_ir.Block { stmts: [assign3, iff3] })
-    let p3 = shader_ir.Param { name: "v", ty: ft3 }
-    let loc3 = shader_ir.Local { name: "p", ty: v43 }
+    let then_b3 = m3.add_block(bgpu.ir.Block { stmts: [then_s3] })
+    let iff3 = m3.add_stmt(bgpu.ir.Stmt { kind: .If { cond: cond3, then_: then_b3, else_: .None } })
+    let body3 = m3.add_block(bgpu.ir.Block { stmts: [assign3, iff3] })
+    let p3 = bgpu.ir.Param { name: "v", ty: ft3 }
+    let loc3 = bgpu.ir.Local { name: "p", ty: v43 }
     let fid3 = add_fn_locals(mut m3, "fs", [p3], ft3, body3, .Some(.Fragment), [loc3])
     add_fs_entry(mut m3, fid3, "fs")
-    let (cg3, _) = shader_check.build_call_graph(m3)
-    let d3 = shader_check.check_uniformity(m3, cg3)
+    let (cg3, _) = bgpu.check.build_call_graph(m3)
+    let d3 = bgpu.check.check_uniformity(m3, cg3)
     assert contains_diag(d3, "fwidth")
     assert contains_diag(d3, "non-uniform control flow")
 }
@@ -1250,92 +1250,92 @@ test "array element and swizzle stores taint the root local (C5)" {
 
 test "return or discard under a varying branch taints following statements (C6)" {
     // if (v) { return; } fwidth(...)
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let bt = t_bool(mut m)
     let ft = t_f32(mut m)
     let vexpr = ex_local(mut m, 0u32, bt)
-    let ret = m.add_stmt(shader_ir.Stmt { kind: .Return { value: .None } })
-    let then_b = m.add_block(shader_ir.Block { stmts: [ret] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond: vexpr, then_: then_b, else_: .None } })
+    let ret = m.add_stmt(bgpu.ir.Stmt { kind: .Return { value: .None } })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [ret] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: vexpr, then_: then_b, else_: .None } })
     let fwarg = ex_local(mut m, 0u32, ft)
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
     let fws = stmt_expr(mut m, fw)
-    let body = m.add_block(shader_ir.Block { stmts: [iff, fws] })
-    let p = shader_ir.Param { name: "v", ty: bt }
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff, fws] })
+    let p = bgpu.ir.Param { name: "v", ty: bt }
     let fid = add_fn(mut m, "fs", [p], ft, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 
     // if (v) { discard; } fwidth(...)
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let bt2 = t_bool(mut m2)
     let ft2 = t_f32(mut m2)
     let vexpr2 = ex_local(mut m2, 0u32, bt2)
-    let disc = m2.add_stmt(shader_ir.Stmt { kind: .Discard })
-    let then_b2 = m2.add_block(shader_ir.Block { stmts: [disc] })
-    let iff2 = m2.add_stmt(shader_ir.Stmt { kind: .If { cond: vexpr2, then_: then_b2, else_: .None } })
+    let disc = m2.add_stmt(bgpu.ir.Stmt { kind: .Discard })
+    let then_b2 = m2.add_block(bgpu.ir.Block { stmts: [disc] })
+    let iff2 = m2.add_stmt(bgpu.ir.Stmt { kind: .If { cond: vexpr2, then_: then_b2, else_: .None } })
     let fwarg2 = ex_local(mut m2, 0u32, ft2)
-    let fw2 = m2.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg2] }, ty: ft2 })
+    let fw2 = m2.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg2] }, ty: ft2 })
     let fws2 = stmt_expr(mut m2, fw2)
-    let body2 = m2.add_block(shader_ir.Block { stmts: [iff2, fws2] })
-    let p2 = shader_ir.Param { name: "v", ty: bt2 }
+    let body2 = m2.add_block(bgpu.ir.Block { stmts: [iff2, fws2] })
+    let p2 = bgpu.ir.Param { name: "v", ty: bt2 }
     let fid2 = add_fn(mut m2, "fs", [p2], ft2, body2, .Some(.Fragment))
     add_fs_entry(mut m2, fid2, "fs")
-    let (cg2, _) = shader_check.build_call_graph(m2)
-    let d2 = shader_check.check_uniformity(m2, cg2)
+    let (cg2, _) = bgpu.check.build_call_graph(m2)
+    let d2 = bgpu.check.check_uniformity(m2, cg2)
     assert contains_diag(d2, "fwidth")
     assert contains_diag(d2, "non-uniform control flow")
 
     // control: if (true) { return; } fwidth(...) is uniform and passes.
-    let m3 = shader_ir.Module.new()
+    let m3 = bgpu.ir.Module.new()
     let bt3 = t_bool(mut m3)
     let ft3 = t_f32(mut m3)
     let cond3 = ex_lit_bool(mut m3, true, bt3)
-    let ret3 = m3.add_stmt(shader_ir.Stmt { kind: .Return { value: .None } })
-    let then_b3 = m3.add_block(shader_ir.Block { stmts: [ret3] })
-    let iff3 = m3.add_stmt(shader_ir.Stmt { kind: .If { cond: cond3, then_: then_b3, else_: .None } })
+    let ret3 = m3.add_stmt(bgpu.ir.Stmt { kind: .Return { value: .None } })
+    let then_b3 = m3.add_block(bgpu.ir.Block { stmts: [ret3] })
+    let iff3 = m3.add_stmt(bgpu.ir.Stmt { kind: .If { cond: cond3, then_: then_b3, else_: .None } })
     let arg3 = ex_lit_f32(mut m3, 2.0, ft3)
-    let fw3 = m3.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [arg3] }, ty: ft3 })
+    let fw3 = m3.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [arg3] }, ty: ft3 })
     let fws3 = stmt_expr(mut m3, fw3)
-    let body3 = m3.add_block(shader_ir.Block { stmts: [iff3, fws3] })
-    let p3 = shader_ir.Param { name: "v", ty: ft3 }
+    let body3 = m3.add_block(bgpu.ir.Block { stmts: [iff3, fws3] })
+    let p3 = bgpu.ir.Param { name: "v", ty: ft3 }
     let fid3 = add_fn(mut m3, "fs", [p3], ft3, body3, .Some(.Fragment))
     add_fs_entry(mut m3, fid3, "fs")
-    let (cg3, _) = shader_check.build_call_graph(m3)
-    let d3 = shader_check.check_uniformity(m3, cg3)
+    let (cg3, _) = bgpu.check.build_call_graph(m3)
+    let d3 = bgpu.check.check_uniformity(m3, cg3)
     assert d3.len() == 0u64
 }
 
 test "early return in a helper makes a following barrier param-dependent (C6)" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ut = t_u32(mut m)
     let bt = t_bool(mut m)
     // guard(x) { if (x == 0) { return; } workgroup_barrier() }
     let gx = ex_local(mut m, 0u32, ut)
     let gz = ex_lit_u32(mut m, 0u32, ut)
-    let gc = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: gx, rhs: gz }, ty: bt })
-    let ret = m.add_stmt(shader_ir.Stmt { kind: .Return { value: .None } })
-    let gb = m.add_block(shader_ir.Block { stmts: [ret] })
-    let gi = m.add_stmt(shader_ir.Stmt { kind: .If { cond: gc, then_: gb, else_: .None } })
-    let noargs = Vec.new<shader_ir.ExprId>()
-    let wb = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: ut })
+    let gc = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: gx, rhs: gz }, ty: bt })
+    let ret = m.add_stmt(bgpu.ir.Stmt { kind: .Return { value: .None } })
+    let gb = m.add_block(bgpu.ir.Block { stmts: [ret] })
+    let gi = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond: gc, then_: gb, else_: .None } })
+    let noargs = Vec.new<bgpu.ir.ExprId>()
+    let wb = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .WorkgroupBarrier, args: noargs }, ty: ut })
     let ws = stmt_expr(mut m, wb)
-    let gbody = m.add_block(shader_ir.Block { stmts: [gi, ws] })
-    let gp = shader_ir.Param { name: "x", ty: ut }
+    let gbody = m.add_block(bgpu.ir.Block { stmts: [gi, ws] })
+    let gp = bgpu.ir.Param { name: "x", ty: ut }
     let guard = add_fn(mut m, "guard", [gp], ut, gbody, .None)
     // cs(lid) { guard(lid) }
     let lv = ex_local(mut m, 0u32, ut)
-    let call = m.add_expr(shader_ir.Expr { kind: .Call { func: guard, args: [lv] }, ty: ut })
+    let call = m.add_expr(bgpu.ir.Expr { kind: .Call { func: guard, args: [lv] }, ty: ut })
     let cs = stmt_expr(mut m, call)
-    let cbody = m.add_block(shader_ir.Block { stmts: [cs] })
-    let cp = shader_ir.Param { name: "lid", ty: ut }
+    let cbody = m.add_block(bgpu.ir.Block { stmts: [cs] })
+    let cp = bgpu.ir.Param { name: "lid", ty: ut }
     let fid = add_fn(mut m, "cs", [cp], ut, cbody, .Some(.Compute))
     add_compute_entry(mut m, fid, "cs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "guard")
     assert contains_diag(d, "argument 0 to be uniform")
 }
@@ -1343,139 +1343,139 @@ test "early return in a helper makes a following barrier param-dependent (C6)" {
 // ── 11. Uniformity C7: loop-carried taint reaches a fixpoint ─────────────────
 
 test "for loop carried non-uniformity is caught on a later iteration (C7)" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let bt = t_bool(mut m)
     // x = 0; for (;;) { if (x == 0) { fwidth(1.0) } x = v; }
     // Iteration 1 sees a uniform x and passes; the assignment carries the
     // varying into x, so iteration 2 must diagnose the fwidth.
-    let xloc = shader_ir.LocalId { index: 1u32 }
+    let xloc = bgpu.ir.LocalId { index: 1u32 }
     let zero = ex_lit_f32(mut m, 0.0, ft)
-    let init = m.add_stmt(shader_ir.Stmt { kind: .Var { local: xloc, init: .Some(zero) } })
+    let init = m.add_stmt(bgpu.ir.Stmt { kind: .Var { local: xloc, init: .Some(zero) } })
     let cond_x = ex_local(mut m, 1u32, ft)
     let cond_z = ex_lit_f32(mut m, 0.0, ft)
-    let cond = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: cond_x, rhs: cond_z }, ty: bt })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: cond_x, rhs: cond_z }, ty: bt })
     let fwarg = ex_lit_f32(mut m, 1.0, ft)
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
     let fws = stmt_expr(mut m, fw)
-    let then_b = m.add_block(shader_ir.Block { stmts: [fws] })
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [fws] })
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
     let tgt = ex_local(mut m, 1u32, ft)
     let vexpr = ex_local(mut m, 0u32, ft)
     let assign = stmt_assign(mut m, tgt, vexpr)
-    let loop_body = m.add_block(shader_ir.Block { stmts: [iff, assign] })
+    let loop_body = m.add_block(bgpu.ir.Block { stmts: [iff, assign] })
     let cond = ex_lit_bool(mut m, true, bt)
-    let forstmt = m.add_stmt(shader_ir.Stmt {
+    let forstmt = m.add_stmt(bgpu.ir.Stmt {
         kind: .For { init: .None, cond: .Some(cond), update: .None, body: loop_body },
     })
-    let body = m.add_block(shader_ir.Block { stmts: [init, forstmt] })
-    let p = shader_ir.Param { name: "v", ty: ft }
-    let loc = shader_ir.Local { name: "x", ty: ft }
+    let body = m.add_block(bgpu.ir.Block { stmts: [init, forstmt] })
+    let p = bgpu.ir.Param { name: "v", ty: ft }
+    let loc = bgpu.ir.Local { name: "x", ty: ft }
     let fid = add_fn_locals(mut m, "fs", [p], ft, body, .Some(.Fragment), [loc])
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 }
 
 test "while loop carried condition divergence is caught at the fixpoint (C7)" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let bt = t_bool(mut m)
     // x = 0; while (x == 0) { x = v; fwidth(x); }
-    let xloc = shader_ir.LocalId { index: 1u32 }
+    let xloc = bgpu.ir.LocalId { index: 1u32 }
     let zero = ex_lit_f32(mut m, 0.0, ft)
-    let init = m.add_stmt(shader_ir.Stmt { kind: .Var { local: xloc, init: .Some(zero) } })
+    let init = m.add_stmt(bgpu.ir.Stmt { kind: .Var { local: xloc, init: .Some(zero) } })
     let cond_x = ex_local(mut m, 1u32, ft)
     let cond_z = ex_lit_f32(mut m, 0.0, ft)
-    let cond = m.add_expr(shader_ir.Expr { kind: .Binary { op: .Eq, lhs: cond_x, rhs: cond_z }, ty: bt })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: .Binary { op: .Eq, lhs: cond_x, rhs: cond_z }, ty: bt })
     let tgt = ex_local(mut m, 1u32, ft)
     let vexpr = ex_local(mut m, 0u32, ft)
     let assign = stmt_assign(mut m, tgt, vexpr)
     let fwarg = ex_local(mut m, 1u32, ft)
-    let fw = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
+    let fw = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .Fwidth, args: [fwarg] }, ty: ft })
     let fws = stmt_expr(mut m, fw)
-    let loop_body = m.add_block(shader_ir.Block { stmts: [assign, fws] })
-    let whilestmt = m.add_stmt(shader_ir.Stmt { kind: .While { cond, body: loop_body } })
-    let body = m.add_block(shader_ir.Block { stmts: [init, whilestmt] })
-    let p = shader_ir.Param { name: "v", ty: ft }
-    let loc = shader_ir.Local { name: "x", ty: ft }
+    let loop_body = m.add_block(bgpu.ir.Block { stmts: [assign, fws] })
+    let whilestmt = m.add_stmt(bgpu.ir.Stmt { kind: .While { cond, body: loop_body } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [init, whilestmt] })
+    let p = bgpu.ir.Param { name: "v", ty: ft }
+    let loc = bgpu.ir.Local { name: "x", ty: ft }
     let fid = add_fn_locals(mut m, "fs", [p], ft, body, .Some(.Fragment), [loc])
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "fwidth")
     assert contains_diag(d, "non-uniform control flow")
 }
 
 test "textureSampleCompare requires uniform flow but its level form does not" {
     // compare inside if(varying): rejected
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let lv = ex_local(mut m, 0u32, ft)
-    let sample = m.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .TextureSampleCompare, args: [lv] }, ty: ft })
+    let sample = m.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .TextureSampleCompare, args: [lv] }, ty: ft })
     let then_s = stmt_expr(mut m, sample)
-    let then_b = m.add_block(shader_ir.Block { stmts: [then_s] })
+    let then_b = m.add_block(bgpu.ir.Block { stmts: [then_s] })
     let cond = ex_local(mut m, 0u32, ft)
-    let iff = m.add_stmt(shader_ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
-    let body = m.add_block(shader_ir.Block { stmts: [iff] })
-    let p = shader_ir.Param { name: "v", ty: ft }
+    let iff = m.add_stmt(bgpu.ir.Stmt { kind: .If { cond, then_: then_b, else_: .None } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [iff] })
+    let p = bgpu.ir.Param { name: "v", ty: ft }
     let fid = add_fn(mut m, "fs", [p], ft, body, .Some(.Fragment))
     add_fs_entry(mut m, fid, "fs")
-    let (cg, _) = shader_check.build_call_graph(m)
-    let d = shader_check.check_uniformity(m, cg)
+    let (cg, _) = bgpu.check.build_call_graph(m)
+    let d = bgpu.check.check_uniformity(m, cg)
     assert contains_diag(d, "textureSampleCompare")
     assert contains_diag(d, "non-uniform control flow")
 
     // compare-level inside if(varying): exempt, like textureSampleLevel
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let ft2 = t_f32(mut m2)
     let lv2 = ex_local(mut m2, 0u32, ft2)
-    let sample2 = m2.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .TextureSampleCompareLevel, args: [lv2] }, ty: ft2 })
+    let sample2 = m2.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .TextureSampleCompareLevel, args: [lv2] }, ty: ft2 })
     let then_s2 = stmt_expr(mut m2, sample2)
-    let then_b2 = m2.add_block(shader_ir.Block { stmts: [then_s2] })
+    let then_b2 = m2.add_block(bgpu.ir.Block { stmts: [then_s2] })
     let cond2 = ex_local(mut m2, 0u32, ft2)
-    let iff2 = m2.add_stmt(shader_ir.Stmt { kind: .If { cond: cond2, then_: then_b2, else_: .None } })
-    let body2 = m2.add_block(shader_ir.Block { stmts: [iff2] })
-    let p2 = shader_ir.Param { name: "v", ty: ft2 }
+    let iff2 = m2.add_stmt(bgpu.ir.Stmt { kind: .If { cond: cond2, then_: then_b2, else_: .None } })
+    let body2 = m2.add_block(bgpu.ir.Block { stmts: [iff2] })
+    let p2 = bgpu.ir.Param { name: "v", ty: ft2 }
     let fid2 = add_fn(mut m2, "fs", [p2], ft2, body2, .Some(.Fragment))
     add_fs_entry(mut m2, fid2, "fs")
-    let (cg2, _) = shader_check.build_call_graph(m2)
-    let d2 = shader_check.check_uniformity(m2, cg2)
+    let (cg2, _) = bgpu.check.build_call_graph(m2)
+    let d2 = bgpu.check.check_uniformity(m2, cg2)
     assert d2.len() == 0u64
 
     // compare at top level: accepted
-    let m3 = shader_ir.Module.new()
+    let m3 = bgpu.ir.Module.new()
     let ft3 = t_f32(mut m3)
     let lv3 = ex_local(mut m3, 0u32, ft3)
-    let sample3 = m3.add_expr(shader_ir.Expr { kind: .Intrinsic { which: .TextureSampleCompare, args: [lv3] }, ty: ft3 })
+    let sample3 = m3.add_expr(bgpu.ir.Expr { kind: .Intrinsic { which: .TextureSampleCompare, args: [lv3] }, ty: ft3 })
     let s3 = stmt_expr(mut m3, sample3)
-    let body3 = m3.add_block(shader_ir.Block { stmts: [s3] })
-    let p3 = shader_ir.Param { name: "v", ty: ft3 }
+    let body3 = m3.add_block(bgpu.ir.Block { stmts: [s3] })
+    let p3 = bgpu.ir.Param { name: "v", ty: ft3 }
     let fid3 = add_fn(mut m3, "fs", [p3], ft3, body3, .Some(.Fragment))
     add_fs_entry(mut m3, fid3, "fs")
-    let (cg3, _) = shader_check.build_call_graph(m3)
-    let d3 = shader_check.check_uniformity(m3, cg3)
+    let (cg3, _) = bgpu.check.build_call_graph(m3)
+    let d3 = bgpu.check.check_uniformity(m3, cg3)
     assert d3.len() == 0u64
 }
 
 // ── 12. Validator: C11 bindings, ABI layouts, switch default, builtins ───────
 
 test "validator requires explicit binding on uniform storage and handle globals (C11)" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
-    let sfields = Vec.new<shader_ir.FieldDef>()
+    let sfields = Vec.new<bgpu.ir.FieldDef>()
     sfields.push(fd("x", ft, .None))
     let sid = add_struct(mut m, "S", .Std140, sfields)
     let sty = m.add_type(.Struct(sid))
     let samp_ty = t_sampler(mut m, false)
-    m.add_global(shader_ir.Global { name: "ubo", ty: sty, space: .Uniform })
-    m.add_global(shader_ir.Global { name: "store", ty: sty, space: .Storage })
-    m.add_global(shader_ir.Global { name: "samp", ty: samp_ty, space: .Handle })
-    let b = shader_ir.Binding { group: 0u32, binding: 0u32 }
-    m.add_global(shader_ir.Global { name: "bound_ok", ty: sty, space: .Uniform, binding: .Some(b) })
-    let (_, diags) = shader_check.validate_module(m)
+    m.add_global(bgpu.ir.Global { name: "ubo", ty: sty, space: .Uniform })
+    m.add_global(bgpu.ir.Global { name: "store", ty: sty, space: .Storage })
+    m.add_global(bgpu.ir.Global { name: "samp", ty: samp_ty, space: .Handle })
+    let b = bgpu.ir.Binding { group: 0u32, binding: 0u32 }
+    m.add_global(bgpu.ir.Global { name: "bound_ok", ty: sty, space: .Uniform, binding: .Some(b) })
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "global `ubo` has no @binding")
     assert contains_diag(diags, "global `store` has no @binding")
     assert contains_diag(diags, "global `samp` has no @binding")
@@ -1483,178 +1483,178 @@ test "validator requires explicit binding on uniform storage and handle globals 
 }
 
 test "validator computes ABI layouts so bool-in-ABI diagnostics fire" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let bt = t_bool(mut m)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("flag", bt, .None))
     let sid = add_struct(mut m, "B", .Std140, fields)
     let sty = m.add_type(.Struct(sid))
-    let b = shader_ir.Binding { group: 0u32, binding: 0u32 }
-    m.add_global(shader_ir.Global { name: "ubo", ty: sty, space: .Uniform, binding: .Some(b) })
-    let (_, diags) = shader_check.validate_module(m)
+    let b = bgpu.ir.Binding { group: 0u32, binding: 0u32 }
+    m.add_global(bgpu.ir.Global { name: "ubo", ty: sty, space: .Uniform, binding: .Some(b) })
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "bool is not allowed in ABI structs")
 
     // A Natural-declared struct used as a Uniform global is laid out under
     // the Uniform ABI rule (Std140), so its bool field is rejected too.
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let bt2 = t_bool(mut m2)
-    let fields2 = Vec.new<shader_ir.FieldDef>()
+    let fields2 = Vec.new<bgpu.ir.FieldDef>()
     fields2.push(fd("flag", bt2, .None))
     let sid2 = add_struct(mut m2, "BN", .Natural, fields2)
     let sty2 = m2.add_type(.Struct(sid2))
-    m2.add_global(shader_ir.Global { name: "ubo", ty: sty2, space: .Uniform, binding: .Some(b) })
-    let (_, diags2) = shader_check.validate_module(m2)
+    m2.add_global(bgpu.ir.Global { name: "ubo", ty: sty2, space: .Uniform, binding: .Some(b) })
+    let (_, diags2) = bgpu.check.validate_module(m2)
     assert contains_diag(diags2, "bool is not allowed in ABI structs")
 }
 
 test "validator requires a default case on switch statements" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let it = t_i32(mut m)
     let ft = t_f32(mut m)
-    let scrut = m.add_expr(shader_ir.Expr { kind: .Literal(.I32(0i32)), ty: it })
-    let empty_body = m.add_block(shader_ir.Block { stmts: Vec.new() })
+    let scrut = m.add_expr(bgpu.ir.Expr { kind: .Literal(.I32(0i32)), ty: it })
+    let empty_body = m.add_block(bgpu.ir.Block { stmts: Vec.new() })
     let sels = Vec.new<i32>()
     sels.push(0i32)
-    let case = shader_ir.SwitchCase { selectors: sels, body: empty_body }
-    let sw = m.add_stmt(shader_ir.Stmt { kind: .Switch { scrutinee: scrut, cases: [case] } })
-    let body = m.add_block(shader_ir.Block { stmts: [sw] })
+    let case = bgpu.ir.SwitchCase { selectors: sels, body: empty_body }
+    let sw = m.add_stmt(bgpu.ir.Stmt { kind: .Switch { scrutinee: scrut, cases: [case] } })
+    let body = m.add_block(bgpu.ir.Block { stmts: [sw] })
     let _fid = add_fn(mut m, "fs", Vec.new(), ft, body, .Some(.Fragment))
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "switch statement has no default case")
 
     // control: a default case satisfies the validator
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let it2 = t_i32(mut m2)
     let ft2 = t_f32(mut m2)
-    let scrut2 = m2.add_expr(shader_ir.Expr { kind: .Literal(.I32(0i32)), ty: it2 })
-    let body2a = m2.add_block(shader_ir.Block { stmts: Vec.new() })
-    let body2b = m2.add_block(shader_ir.Block { stmts: Vec.new() })
+    let scrut2 = m2.add_expr(bgpu.ir.Expr { kind: .Literal(.I32(0i32)), ty: it2 })
+    let body2a = m2.add_block(bgpu.ir.Block { stmts: Vec.new() })
+    let body2b = m2.add_block(bgpu.ir.Block { stmts: Vec.new() })
     let sels2 = Vec.new<i32>()
     sels2.push(1i32)
-    let c1 = shader_ir.SwitchCase { selectors: sels2, body: body2a }
-    let c2 = shader_ir.SwitchCase { selectors: Vec.new(), is_default: true, body: body2b }
-    let sw2 = m2.add_stmt(shader_ir.Stmt { kind: .Switch { scrutinee: scrut2, cases: [c1, c2] } })
-    let body2 = m2.add_block(shader_ir.Block { stmts: [sw2] })
+    let c1 = bgpu.ir.SwitchCase { selectors: sels2, body: body2a }
+    let c2 = bgpu.ir.SwitchCase { selectors: Vec.new(), is_default: true, body: body2b }
+    let sw2 = m2.add_stmt(bgpu.ir.Stmt { kind: .Switch { scrutinee: scrut2, cases: [c1, c2] } })
+    let body2 = m2.add_block(bgpu.ir.Block { stmts: [sw2] })
     let _fid2 = add_fn(mut m2, "fs", Vec.new(), ft2, body2, .Some(.Fragment))
-    let (_, diags2) = shader_check.validate_module(m2)
+    let (_, diags2) = bgpu.check.validate_module(m2)
     assert !contains_diag(diags2, "switch statement has no default case")
 }
 
 test "validator enforces stage legality of FragCoord and Position builtins" {
     // FragCoord as a vertex input slot: rejected.
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let vec4 = t_f32v(mut m, 4u8)
-    let body = m.add_block(shader_ir.Block { stmts: Vec.new() })
+    let body = m.add_block(bgpu.ir.Block { stmts: Vec.new() })
     let vs = add_fn(mut m, "vs", Vec.new(), ft, body, .Some(.Vertex))
-    let fc_slot = shader_ir.IoSlot {
+    let fc_slot = bgpu.ir.IoSlot {
         name: "fc",
         ty: vec4,
         source: .Param(0u32),
         builtin: .Some(.FragCoord),
     }
-    let pos_slot = shader_ir.IoSlot {
+    let pos_slot = bgpu.ir.IoSlot {
         name: "position",
         ty: vec4,
         source: .Result,
         builtin: .Some(.Position),
     }
-    m.entries.push(shader_ir.EntryPoint {
+    m.entries.push(bgpu.ir.EntryPoint {
         stage: .Vertex,
         name: "vs",
         func: vs,
-        io: shader_ir.EntryIo { inputs: [fc_slot], outputs: [pos_slot] },
+        io: bgpu.ir.EntryIo { inputs: [fc_slot], outputs: [pos_slot] },
     })
-    let (_, diags) = shader_check.validate_module(m)
+    let (_, diags) = bgpu.check.validate_module(m)
     assert contains_diag(diags, "FragCoord")
     assert contains_diag(diags, "fragment")
 
     // FragCoord as a fragment input slot: accepted; Position as a fragment
     // input is also legal.
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let ft2 = t_f32(mut m2)
     let vec42 = t_f32v(mut m2, 4u8)
-    let body2 = m2.add_block(shader_ir.Block { stmts: Vec.new() })
+    let body2 = m2.add_block(bgpu.ir.Block { stmts: Vec.new() })
     let fs = add_fn(mut m2, "fs", Vec.new(), ft2, body2, .Some(.Fragment))
-    let fc_slot2 = shader_ir.IoSlot {
+    let fc_slot2 = bgpu.ir.IoSlot {
         name: "fc",
         ty: vec42,
         source: .Param(0u32),
         builtin: .Some(.FragCoord),
     }
-    let pos_slot2 = shader_ir.IoSlot {
+    let pos_slot2 = bgpu.ir.IoSlot {
         name: "position",
         ty: vec42,
         source: .Param(1u32),
         builtin: .Some(.Position),
     }
-    m2.entries.push(shader_ir.EntryPoint {
+    m2.entries.push(bgpu.ir.EntryPoint {
         stage: .Fragment,
         name: "fs",
         func: fs,
-        io: shader_ir.EntryIo { inputs: [fc_slot2, pos_slot2] },
+        io: bgpu.ir.EntryIo { inputs: [fc_slot2, pos_slot2] },
     })
-    let (_, diags2) = shader_check.validate_module(m2)
+    let (_, diags2) = bgpu.check.validate_module(m2)
     assert !contains_diag(diags2, "FragCoord")
     assert !contains_diag(diags2, "only valid as a vertex output")
 
     // Position as a compute input slot: rejected.
-    let m3 = shader_ir.Module.new()
+    let m3 = bgpu.ir.Module.new()
     let ft3 = t_f32(mut m3)
     let vec43 = t_f32v(mut m3, 4u8)
-    let body3 = m3.add_block(shader_ir.Block { stmts: Vec.new() })
+    let body3 = m3.add_block(bgpu.ir.Block { stmts: Vec.new() })
     let cs = add_fn(mut m3, "cs", Vec.new(), ft3, body3, .Some(.Compute))
-    let pos_slot3 = shader_ir.IoSlot {
+    let pos_slot3 = bgpu.ir.IoSlot {
         name: "position",
         ty: vec43,
         source: .Param(0u32),
         builtin: .Some(.Position),
     }
-    m3.entries.push(shader_ir.EntryPoint {
+    m3.entries.push(bgpu.ir.EntryPoint {
         stage: .Compute,
         name: "cs",
         func: cs,
-        io: shader_ir.EntryIo { inputs: [pos_slot3] },
+        io: bgpu.ir.EntryIo { inputs: [pos_slot3] },
         workgroup: .Some([1u32, 1u32, 1u32]),
     })
-    let (_, diags3) = shader_check.validate_module(m3)
+    let (_, diags3) = bgpu.check.validate_module(m3)
     assert contains_diag(diags3, "Position")
     assert contains_diag(diags3, "vertex output")
 
     // FragCoord struct field read inside a vertex function: rejected.
-    let m4 = shader_ir.Module.new()
+    let m4 = bgpu.ir.Module.new()
     let ft4 = t_f32(mut m4)
     let vec44 = t_f32v(mut m4, 4u8)
-    let in_fields = Vec.new<shader_ir.FieldDef>()
+    let in_fields = Vec.new<bgpu.ir.FieldDef>()
     in_fields.push(fd_builtin("fc", vec44, .FragCoord))
-    let in_sid = add_struct_flags(mut m4, "In", .Natural, in_fields, shader_ir.StructFlags { varying: true })
+    let in_sid = add_struct_flags(mut m4, "In", .Natural, in_fields, bgpu.ir.StructFlags { varying: true })
     let in_ty = m4.add_type(.Struct(in_sid))
     let base4 = ex_local(mut m4, 0u32, in_ty)
-    let field4 = m4.add_expr(shader_ir.Expr { kind: .Field { base: base4, field: 0u32 }, ty: vec44 })
+    let field4 = m4.add_expr(bgpu.ir.Expr { kind: .Field { base: base4, field: 0u32 }, ty: vec44 })
     let read4 = stmt_expr(mut m4, field4)
-    let body4 = m4.add_block(shader_ir.Block { stmts: [read4] })
-    let p4 = shader_ir.Param { name: "inp", ty: in_ty }
+    let body4 = m4.add_block(bgpu.ir.Block { stmts: [read4] })
+    let p4 = bgpu.ir.Param { name: "inp", ty: in_ty }
     let vs4 = add_fn(mut m4, "vs", [p4], ft4, body4, .Some(.Vertex))
-    let pos_slot4 = shader_ir.IoSlot {
+    let pos_slot4 = bgpu.ir.IoSlot {
         name: "position",
         ty: vec44,
         source: .Result,
         builtin: .Some(.Position),
     }
-    m4.entries.push(shader_ir.EntryPoint {
+    m4.entries.push(bgpu.ir.EntryPoint {
         stage: .Vertex,
         name: "vs",
         func: vs4,
-        io: shader_ir.EntryIo { outputs: [pos_slot4] },
+        io: bgpu.ir.EntryIo { outputs: [pos_slot4] },
     })
-    let (_, diags4) = shader_check.validate_module(m4)
+    let (_, diags4) = bgpu.check.validate_module(m4)
     assert contains_diag(diags4, "FragCoord")
 }
 
 // ── 13. reflect(): sorting, layouts, GLSL names, Metal slots, collisions ─────
 
-priv fn build_reflect_module() -> shader_ir.Module {
-    let m = shader_ir.Module.new()
+priv fn build_reflect_module() -> bgpu.ir.Module {
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
     let ut = t_u32(mut m)
     let v4 = t_f32v(mut m, 4u8)
@@ -1663,69 +1663,69 @@ priv fn build_reflect_module() -> shader_ir.Module {
     let samp = t_sampler(mut m, false)
     let samp_cmp = t_sampler(mut m, true)
     // Frame { mat4, f32 } Std140: size 80, align 16 (struct index 0)
-    let frame_f = Vec.new<shader_ir.FieldDef>()
+    let frame_f = Vec.new<bgpu.ir.FieldDef>()
     frame_f.push(fd("m", mat4, .None))
     frame_f.push(fd("t", ft, .None))
     let frame_sid = add_struct(mut m, "Frame", .Std140, frame_f)
     let frame_ty = m.add_type(.Struct(frame_sid))
     // Fx { vec4 } Std140: size 16, align 16 (struct index 1)
-    let fx_f = Vec.new<shader_ir.FieldDef>()
+    let fx_f = Vec.new<bgpu.ir.FieldDef>()
     fx_f.push(fd("tint", v4, .None))
     let fx_sid = add_struct(mut m, "Fx", .Std140, fx_f)
     let fx_ty = m.add_type(.Struct(fx_sid))
     // Store { u32 } Std430: size 4, align 4 (struct index 2)
-    let store_f = Vec.new<shader_ir.FieldDef>()
+    let store_f = Vec.new<bgpu.ir.FieldDef>()
     store_f.push(fd("count", ut, .None))
     let store_sid = add_struct(mut m, "Store", .Std430, store_f)
     let store_ty = m.add_type(.Struct(store_sid))
     // globals in scrambled declaration order (sorting is reflect's job)
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "albedo",
         ty: tex,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 4u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "depth",
         ty: tex,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 5u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 5u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "frame",
         ty: frame_ty,
         space: .Uniform,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 0u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "linear",
         ty: samp,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 1u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "items",
         ty: store_ty,
         space: .Storage,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 2u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }),
         access: .ReadWrite,
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "shadow_samp",
         ty: samp_cmp,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 2u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "fx",
         ty: fx_ty,
         space: .Uniform,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 3u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 3u32 }),
     })
     m
 }
 
-priv fn reflect_entry_named(table: shader_ir.BindingTable, name: str) -> shader_ir.BindingEntry {
+priv fn reflect_entry_named(table: bgpu.ir.BindingTable, name: str) -> bgpu.ir.BindingEntry {
     for i in 0..table.entries.len() {
         let e = table.entries[i].clone()
         if e.name == name { return e }
@@ -1735,7 +1735,7 @@ priv fn reflect_entry_named(table: shader_ir.BindingTable, name: str) -> shader_
 
 test "reflect under the generic ABI sorts, lays out, and uses identity Metal slots" {
     let m = build_reflect_module()
-    let (table, diags) = shader_check.reflect(m, shader_ir.HostAbi.generic())
+    let (table, diags) = bgpu.check.reflect(m, bgpu.ir.HostAbi.generic())
     assert diags.len() == 0u64
     assert table.entries.len() == 7u64
     // sorted by (group, binding, name): 0 frame, 1 linear, 2 items,
@@ -1749,7 +1749,7 @@ test "reflect under the generic ABI sorts, lays out, and uses identity Metal slo
     assert table.entries[6].name == "depth"
     let frame = table.entries[0].clone()
     assert frame.group == 0u32 && frame.binding == 0u32 && frame.space == .Uniform
-    assert frame.struct_ == .Some(shader_ir.StructId { index: 0u32 })
+    assert frame.struct_ == .Some(bgpu.ir.StructId { index: 0u32 })
     assert frame.layout_size == 80u32 && frame.layout_align == 16u32
     assert frame.msl_buffer == 0u32 && frame.glsl_name == "frame_ubo"
     let linear = table.entries[1].clone()
@@ -1771,7 +1771,7 @@ test "reflect under the generic ABI sorts, lays out, and uses identity Metal slo
 
 test "reflect under the Vein Door ABI applies the frozen Metal slot map" {
     let m = build_reflect_module()
-    let (table, diags) = shader_check.reflect(m, shader_ir.HostAbi.vein_door())
+    let (table, diags) = bgpu.check.reflect(m, bgpu.ir.HostAbi.vein_door())
     assert diags.len() == 0u64
     assert table.entries.len() == 7u64
     let frame = reflect_entry_named(table.clone(), "frame")
@@ -1796,107 +1796,107 @@ test "reflect appends the stage suffix when a global is used by one stage only" 
     let m = build_reflect_module()
     let ft = t_f32(mut m)
     // locate the frame and albedo globals by name
-    let frame_gid = shader_ir.GlobalId { index: 4294967295u32 }
-    let albedo_gid = shader_ir.GlobalId { index: 4294967295u32 }
+    let frame_gid = bgpu.ir.GlobalId { index: 4294967295u32 }
+    let albedo_gid = bgpu.ir.GlobalId { index: 4294967295u32 }
     for gi in 0..m.globals.len() {
-        if m.globals[gi].name == "frame" { frame_gid = shader_ir.GlobalId { index: gi.to_u32() } }
-        if m.globals[gi].name == "albedo" { albedo_gid = shader_ir.GlobalId { index: gi.to_u32() } }
+        if m.globals[gi].name == "frame" { frame_gid = bgpu.ir.GlobalId { index: gi.to_u32() } }
+        if m.globals[gi].name == "albedo" { albedo_gid = bgpu.ir.GlobalId { index: gi.to_u32() } }
     }
-    let eg1 = m.add_expr(shader_ir.Expr { kind: .Global(frame_gid), ty: ft })
-    let eg2 = m.add_expr(shader_ir.Expr { kind: .Global(albedo_gid), ty: ft })
+    let eg1 = m.add_expr(bgpu.ir.Expr { kind: .Global(frame_gid), ty: ft })
+    let eg2 = m.add_expr(bgpu.ir.Expr { kind: .Global(albedo_gid), ty: ft })
     let s1 = stmt_expr(mut m, eg1)
     let s2 = stmt_expr(mut m, eg2)
-    let body = m.add_block(shader_ir.Block { stmts: [s1, s2] })
+    let body = m.add_block(bgpu.ir.Block { stmts: [s1, s2] })
     let fid = add_fn(mut m, "fs", Vec.new(), ft, body, .Some(.Fragment))
-    m.entries.push(shader_ir.EntryPoint { stage: .Fragment, name: "fs", func: fid })
-    let (table, diags) = shader_check.reflect(m.clone(), shader_ir.HostAbi.vein_door())
+    m.entries.push(bgpu.ir.EntryPoint { stage: .Fragment, name: "fs", func: fid })
+    let (table, diags) = bgpu.check.reflect(m.clone(), bgpu.ir.HostAbi.vein_door())
     assert diags.len() == 0u64
     assert reflect_entry_named(table.clone(), "frame").glsl_name == "frame_fs"
     assert reflect_entry_named(table.clone(), "albedo").glsl_name == "picture0_fs"
     assert reflect_entry_named(table.clone(), "depth").glsl_name == "picture1"
-    let (table2, _) = shader_check.reflect(m, shader_ir.HostAbi.generic())
+    let (table2, _) = bgpu.check.reflect(m, bgpu.ir.HostAbi.generic())
     assert reflect_entry_named(table2.clone(), "frame").glsl_name == "frame_ubo"
     assert reflect_entry_named(table2.clone(), "albedo").glsl_name == "albedo"
 }
 
 test "reflect reports effective Metal slot collisions per resource class" {
     // Vein buffers: binding 2 -> buffer(5) collides with binding 5 -> buffer(5).
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let ft = t_f32(mut m)
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "buf_a",
         ty: ft,
         space: .Uniform,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 2u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 2u32 }),
     })
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "buf_b",
         ty: ft,
         space: .Uniform,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 5u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 5u32 }),
     })
-    let (_, dv) = shader_check.reflect(m.clone(), shader_ir.HostAbi.vein_door())
+    let (_, dv) = bgpu.check.reflect(m.clone(), bgpu.ir.HostAbi.vein_door())
     assert contains_diag(dv, "collision")
     assert contains_diag(dv, "buffer(5)")
     assert contains_diag(dv, "buf_a")
     assert contains_diag(dv, "buf_b")
     // identity mapping has no collision here
-    let (_, dg) = shader_check.reflect(m, shader_ir.HostAbi.generic())
+    let (_, dg) = bgpu.check.reflect(m, bgpu.ir.HostAbi.generic())
     assert dg.len() == 0u64
 
     // Vein samplers: binding 0 -> sampler(0) collides with binding 1 -> sampler(0).
-    let m2 = shader_ir.Module.new()
+    let m2 = bgpu.ir.Module.new()
     let samp = t_sampler(mut m2, false)
-    m2.add_global(shader_ir.Global {
+    m2.add_global(bgpu.ir.Global {
         name: "samp_a",
         ty: samp,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 0u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }),
     })
-    m2.add_global(shader_ir.Global {
+    m2.add_global(bgpu.ir.Global {
         name: "samp_b",
         ty: samp,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 1u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }),
     })
-    let (_, dv2) = shader_check.reflect(m2, shader_ir.HostAbi.vein_door())
+    let (_, dv2) = bgpu.check.reflect(m2, bgpu.ir.HostAbi.vein_door())
     assert contains_diag(dv2, "collision")
     assert contains_diag(dv2, "sampler(0)")
 
     // Generic textures sharing a binding collide on texture(4).
-    let m3 = shader_ir.Module.new()
+    let m3 = bgpu.ir.Module.new()
     let tex = t_tex(mut m3)
-    m3.add_global(shader_ir.Global {
+    m3.add_global(bgpu.ir.Global {
         name: "tex_a",
         ty: tex,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 4u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }),
     })
-    m3.add_global(shader_ir.Global {
+    m3.add_global(bgpu.ir.Global {
         name: "tex_b",
         ty: tex,
         space: .Handle,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 4u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 4u32 }),
     })
-    let (_, dg3) = shader_check.reflect(m3, shader_ir.HostAbi.generic())
+    let (_, dg3) = bgpu.check.reflect(m3, bgpu.ir.HostAbi.generic())
     assert contains_diag(dg3, "collision")
     assert contains_diag(dg3, "texture(4)")
 }
 
 test "reflect forwards ABI layout diagnostics for uniform struct globals" {
-    let m = shader_ir.Module.new()
+    let m = bgpu.ir.Module.new()
     let bt = t_bool(mut m)
-    let fields = Vec.new<shader_ir.FieldDef>()
+    let fields = Vec.new<bgpu.ir.FieldDef>()
     fields.push(fd("flag", bt, .None))
     let sid = add_struct(mut m, "B", .Std140, fields)
     let sty = m.add_type(.Struct(sid))
-    m.add_global(shader_ir.Global {
+    m.add_global(bgpu.ir.Global {
         name: "ubo",
         ty: sty,
         space: .Uniform,
-        binding: .Some(shader_ir.Binding { group: 0u32, binding: 0u32 }),
+        binding: .Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }),
     })
-    let (table, diags) = shader_check.reflect(m, shader_ir.HostAbi.generic())
+    let (table, diags) = bgpu.check.reflect(m, bgpu.ir.HostAbi.generic())
     assert contains_diag(diags, "bool is not allowed in ABI structs")
     assert table.entries.len() == 1u64
     assert table.entries[0].layout_size == 16u32 && table.entries[0].layout_align == 16u32

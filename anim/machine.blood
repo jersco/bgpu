@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 /// Policy applied when `Machine.request` targets a state while another state or
 /// transition is active.

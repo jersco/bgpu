@@ -1,5 +1,5 @@
 /// Shared output writer and small text helpers used by the GLSL / MSL / WGSL backends.
-namespace shader_emit
+namespace bgpu.emit
 
 pub struct Writer {
     pub text: str = ""
@@ -7,14 +7,14 @@ pub struct Writer {
     /// GLSL stage suffix (`vs`/`fs`/`cs`) for UBO block names and texture uniforms.
     pub suffix: str = ""
     /// Active host ABI profile (generic by default; Vein Door opt-in).
-    pub abi: shader_ir.HostAbi = shader_ir.HostAbi.vein_door()
+    pub abi: bgpu.ir.HostAbi = bgpu.ir.HostAbi.vein_door()
 }
 
 pub fn Writer.new() -> Writer {
-    Writer { text: "", tmp: 0u32, suffix: "", abi: shader_ir.HostAbi.vein_door() }
+    Writer { text: "", tmp: 0u32, suffix: "", abi: bgpu.ir.HostAbi.vein_door() }
 }
 
-pub fn Writer.with_abi(abi: shader_ir.HostAbi) -> Writer {
+pub fn Writer.with_abi(abi: bgpu.ir.HostAbi) -> Writer {
     Writer { text: "", tmp: 0u32, suffix: "", abi }
 }
 
@@ -61,7 +61,7 @@ pub fn push_with_nl(mut w: Writer, s: str) {
 }
 
 /// Human-readable stage suffix used for GLSL uniform block names and texture uniform names.
-pub fn stage_suffix(stage: shader_ir.Stage) -> str {
+pub fn stage_suffix(stage: bgpu.ir.Stage) -> str {
     match stage {
         .Vertex => "vs".clone()
         .Fragment => "fs".clone()

@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 /// Bitmask selecting bones for masked blends: bit `i` (`0..8`) selects bone `i`
 /// of a `BonePose`, and bit 8 (`BONE_MASK_ROOT`) additionally selects the root.

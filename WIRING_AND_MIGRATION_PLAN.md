@@ -37,7 +37,7 @@
 
 **Dependency direction (never inverted):**
 - `bgpu` → std only (`caps: []`). It **never** imports `vein`, `life`, `osmosis`, or `protect-the-blood`.
-- `vein` (cli + ui) → `bgpu` (for compiling shaders, `HostAbi.vein_door()`, later `gpu.Mat4`/`render_graph` types in `ui`).
+- `vein` (cli + ui) → `bgpu` (for compiling shaders, `HostAbi.vein_door()`, later `bgpu.Mat4`/`render_graph` types in `ui`).
 - `life` → `ui`, `motion`, `abi`, **`bgpu`** (`gpu` DSL for its shaders, `anim` for gait/crowds, `scene3d`/`mesh`/`graph`/`shaders` for 3D mode).
 - `osmosis` → **nothing** (keep zero deps pure simulation). Rendering adapters live in the consumer (`life` or game), never inside `osmosis`.
 - `protect-the-blood` → `life`, `osmosis` (through its show adapter), `vein`, `bgpu`.
@@ -58,7 +58,7 @@
 - Keep `ui.Shader { id, record, shape, code }` **byte-compatible** in Phase 1:
   - `code` stays `record/shape/field/shape_field` + `--- vertex` (GLSL ES 300) + `--- fragment` + `--- metal` (MSL), FNV-1a `id`.
   - `model = HostAbi.vein_door()` already produces `door_vs/fs`, `numbers_vs/fs`, `picture<n>_vs/fs`, `gl_Position.z = 2.0*z - w`, Metal slots `buffer(2/3)`, `sampler(0/1)`, `texture(n)`, layout header + `\n` separator.
-- **Shader file discovery:** stop scanning `.wgsl`; scan shader-tagged Blood files. Recommended convention: normal `.blood` modules in a package whose files carry `/// @vertex` / `/// @fragment` / `/// @compute` doc pragmas (front parser already ignores `test "..."` blocks and doc-pragmas are exact-token). `shader_folders` detects folders containing such files; helper/part files (no entry pragma) are included by reference (`bgpu`/`shader_front.parse_and_lower` resolves modules by namespace/package, not `#include` text). `shaders/common.blood` in `bgpu` is an example of a helper-only module.
+- **Shader file discovery:** stop scanning `.wgsl`; scan shader-tagged Blood files. Recommended convention: normal `.blood` modules in a package whose files carry `/// @vertex` / `/// @fragment` / `/// @compute` doc pragmas (front parser already ignores `test "..."` blocks and doc-pragmas are exact-token). `shader_folders` detects folders containing such files; helper/part files (no entry pragma) are included by reference (`bgpu`/`bgpu.front.parse_and_lower` resolves modules by namespace/package, not `#include` text). `shaders/common.blood` in `bgpu` is an example of a helper-only module.
 - **Dev loop:** `vein/cli/watch.blood` + `cli/session.blood` + `cli/dev.blood`:
   - Watch shader-tagged `.blood` files and run `Session.shaders()` on save.
   - Prevent `swaps()` from hot-swapping shader entry files independently of `shaders.gen.blood` regeneration.
@@ -75,13 +75,13 @@ Add a generic pass/target model to `ui` while keeping `ui.Door { draws, ... }` a
 - New value/kept types in `pkg/ui/ext/door.blood` + `door_engine.blood`:
   - `ui.Shader` optional binary/text stages: `spirv_vertex/fragment/compute: Vec<u32>`, `hlsl_vertex/fragment/compute: str`, `wgsl: str`, and `compute` entry points.
   - `ui.Target` (`wide, high, format: Rgba8|Rgba16F|R16F|R32F|Depth32F|Depth24, samples, external`), `ui.Buffer` (persistent storage/vertex/index/indirect bytes, kept via `ui.Kept`-like handles), `ui.Pass` (`Render { colors, depth, load/store/clear }`, `Compute { workgroup, storage binds }`, `Copy`), `ui.Door { passes: Vec<ui.Pass>, ... }`.
-- **`bgpu.graph` is the planner:** build `render_graph.RenderGraph` from `ui.Pass` list; `render_graph.compile(g)` produces `order`, `culled`, `transitions`, `allocations`, `diagnostics`; Vein's `door_engine` forwards the compiled plan through new `door()` op codes to painters.
-- Extend `pkg/gpu` (`Gpu` service + `Gpu.Sim`) for the new needs: depth attachment & MRT in `begin_render`, comparison sampler, `draw_indirect`/`dispatch_indirect`, storage access kind (`Uniform/StorageRead/StorageWrite`), texture arrays/layers, `Depth24Plus`/`Depth32Float`, viewport. Implement a `render_graph.Driver` adapter over `Gpu` (or directly over each painter) and verify with `DriverSim`.
+- **`bgpu.graph` is the planner:** build `bgpu.graph.RenderGraph` from `ui.Pass` list; `bgpu.graph.compile(g)` produces `order`, `culled`, `transitions`, `allocations`, `diagnostics`; Vein's `door_engine` forwards the compiled plan through new `door()` op codes to painters.
+- Extend `pkg/gpu` (`Gpu` service + `Gpu.Sim`) for the new needs: depth attachment & MRT in `begin_render`, comparison sampler, `draw_indirect`/`dispatch_indirect`, storage access kind (`Uniform/StorageRead/StorageWrite`), texture arrays/layers, `Depth24Plus`/`Depth32Float`, viewport. Implement a `bgpu.graph.Driver` adapter over `Gpu` (or directly over each painter) and verify with `DriverSim`.
 - **Backends:**
   - macOS/iOS: extend `metal_door.inc` (or new pure-Blood Metal driver via `pkg/objc`) with `MTLComputeCommandEncoder`, depth-only render passes, MRT, `MTLBuffer` storage, `MTLTexture` targets, `sampler_compare`.
   - Android: GLES 3.0 → GLES 3.1 context for compute/SSBO (`#version 310 es`) or Vulkan door using `bgpu` SPIR-V.
   - Web: keep WebGL2 path (fragment-pass fallback for clustered lighting, shadow-map via FBO); add WebGPU painter using WGSL for compute/SSBO.
-  - **Linux & Windows (new):** Vulkan backend consuming `bgpu` binary SPIR-V 1.3 on both (one backend covers both OSes; `caps.reverse_z` = true, `Y-flip` handled in Vulkan projection/viewport per `scene3d.DepthMode.ReverseZ`), plus optional D3D12 backend consuming `bgpu` HLSL SM 6.0. Expose `metal/vulkan/d3d12/webgl2/webgpu` as capability flags on `ui.quality`/`pkg/gpu`.
+  - **Linux & Windows (new):** Vulkan backend consuming `bgpu` binary SPIR-V 1.3 on both (one backend covers both OSes; `caps.reverse_z` = true, `Y-flip` handled in Vulkan projection/viewport per `bgpu.scene3d.DepthMode.ReverseZ`), plus optional D3D12 backend consuming `bgpu` HLSL SM 6.0. Expose `metal/vulkan/d3d12/webgl2/webgpu` as capability flags on `ui.quality`/`pkg/gpu`.
 - **Order of landing:** shadow-map depth-only render pass first (works on all 3 current painters including WebGL2), then compute + storage (Metal + Vulkan + GLES 3.1), then WebGPU painter.
 
 ---
@@ -95,7 +95,7 @@ Add a generic pass/target model to `ui` while keeping `ui.Door { draws, ... }` a
 - Add `Dep { name: "bgpu" }` to `life/package.blood`.
 - Move every `.wgsl` to Blood shader modules in `life/` (e.g. `life/shader/air.blood`, `life/shader/light.blood`, `life/shader/lamps.blood`, `life/shader/bones.blood`, `life/shader/earth.blood`, etc., namespaces `life.shader.*` or `life.shaders.*`):
   - Shared modules replace `#include`: `light`, `lamps`, `bones`, `earth`, `crop`, `chunk`, `drift`, `blaze`, `spells`, `crisp`, `leaves`, `numbers`, `records`.
-  - Entry shaders carry `/// @vertex` / `/// @fragment`; helpers are plain Blood functions with `gpu.*` types.
+  - Entry shaders carry `/// @vertex` / `/// @fragment`; helpers are plain Blood functions with `bgpu.*` types.
 - **ABI single source of truth:** delete `life.numbers_part()`/`life.records_part()` WGSL string emitters and replace with shared Blood shader structs (or `bgpu` `compute_layout`/`reflect` assertions) verifying:
   - `Life` `LandNumbers` = 4,032 B / `Lit` = 3,632 B / `Hour` 96 B / `GroundNumbers` offsets, `Figure`, `Flare`, `Chunk`, `Solid`, `Standing`, `Sprite`, `Piece`, `Flame`, etc. match `bgpu`'s `compute_layout(Std140)` / `Packed` results.
   - CPU record packing (`life.Record.put`, `life.told`) stays in `records.blood`/`numbers.blood`; add compile-time `assert`/test comparing packed bytes with `bgpu.shader_check.compute_layout` offsets.
@@ -106,21 +106,21 @@ Add a generic pass/target model to `ui` while keeping `ui.Door { draws, ... }` a
 
 #### Seam L2: 3D render + anim + mesh seam (new `life` path, optional on top of legacy `ui.Door`)
 - **Legacy isometric path stays** (best for phones/web town scale). Add a sibling `life` 3D module (`life/view3d.blood` or `life3d/` package) built only on `bgpu`:
-  - `life.Show` / world tiles → `scene3d.Scene` nodes (`Transform3D`, `Aabb`) → `scene3d.Camera3D` (perspective/orthographic; `OrbitCam` mirrors `ui.Zoom` pan/pinch/tilt) → `scene3d.Frustum` visibility/`Ray` picking (replaces 2D tap math when in 3D mode).
+  - `life.Show` / world tiles → `bgpu.scene3d.Scene` nodes (`Transform3D`, `Aabb`) → `bgpu.scene3d.Camera3D` (perspective/orthographic; `OrbitCam` mirrors `ui.Zoom` pan/pinch/tilt) → `bgpu.scene3d.Frustum` visibility/`Ray` picking (replaces 2D tap math when in 3D mode).
   - Terrain: `life.Relief` / height fields → `bgpu.mesh.heightfield_mesh` (or `grid_mesh`).
-  - Props/buildings/units: `mesh.box_mesh`/`lathe_mesh`/`sphere_mesh`/`cylinder_mesh` or `.glb` loaded via `mesh.load_glb`; `mesh.pack_static`/`pack_skinned` into `ui.Kept`.
+  - Props/buildings/units: `bgpu.mesh.box_mesh`/`lathe_mesh`/`sphere_mesh`/`cylinder_mesh` or `.glb` loaded via `bgpu.mesh.load_glb`; `bgpu.mesh.pack_static`/`pack_skinned` into `ui.Kept`.
   - Frame graph via `bgpu.graph` + `bgpu/shaders`:
     1. `ShadowDepth` pass (depth-only 2048² `Depth32F`, sun `light_view_proj`).
     2. Main `Render` HDR (`Rgba16F` + `Depth32F`, reverse-Z on Metal/Vulkan; `ZeroToOne`/`NegOneToOne` on GL) using `pbr_lit.blood`.
     3. Optional `Compute` clustered lighting (`Storage<Lamp>` from `life.Lamps`, no 40-lamp cap).
     4. `TonemapPost` (AgX/ACES + exposure + vignette) → `Present`.
     5. `skybox.blood` background.
-  - `life.Lamps`/`life.Sky`/`life.Fog` map to `FrameUbo` (`view_proj`, `light_view_proj`, `sun_dir`, `sun_color`, `fog_color`, `fog_density`, `time`) + `SurfaceFxUniform` (driven by `bgpu.anim.Machine<MaterialState, anim.SurfaceFx>`).
+  - `life.Lamps`/`life.Sky`/`life.Fog` map to `FrameUbo` (`view_proj`, `light_view_proj`, `sun_dir`, `sun_color`, `fog_color`, `fog_density`, `time`) + `SurfaceFxUniform` (driven by `bgpu.anim.Machine<MaterialState, bgpu.anim.SurfaceFx>`).
   - **Crowds/gait:** `life.Gait`/`life.Crowd` adopt `bgpu.anim`:
     - Locomotion = `BlendSpace1D` (idle↔walk↔run by speed) with `BonePose`;
     - `Machine<Act, AnimPose>` for birth/swing/hit/fall/carry with cues → `life.Notice` / Sinew sounds;
     - `Inertializer` for turning/stopping; `PackedAnim` record for GPU crowd blending (replaces magic pose numbers in `figures.part`/`folk.part`).
-    - `anim.BonePose` ↔ `gpu.BonePalette` via `scene3d.Quat.from_bone_vec4` + `scene3d.Mat4.to_gpu` → `skinned_pbr.blood`.
+    - `bgpu.anim.BonePose` ↔ `bgpu.BonePalette` via `bgpu.scene3d.Quat.from_bone_vec4` + `bgpu.scene3d.Mat4.to_gpu` → `skinned_pbr.blood`.
   - `life` `pkg` dep additions: `bgpu`, `abi` (already), `motion` (already), `ui` (already). `life` does not depend on `osmosis`.
 
 ---
@@ -131,15 +131,15 @@ Add a generic pass/target model to `ui` while keeping `ui.Door { draws, ... }` a
 
 | Osmosis value | Adapter destination | `bgpu` consumer |
 |---|---|---|
-| `osmosis.Piece { at, turn, half, kind, material, fade, number }` | `scene3d.Transform3D` (`translation = Vec3(at)`, `rotation = Quat(turn)`, `scale = 2*half`) → `scene3d.Mat4` | `render_graph` instance/vertex buffer → `mesh.box_mesh` + `pbr_lit` (per-`kind` mesh/material) |
-| `osmosis.Hit { at, speed, mass }` | `anim` cue / `SurfaceFx` trigger (`scorch`/`dust`/`blood`/`break`) + `scene3d.Particle`-like burst | `anim.Machine<Damage, SurfaceFx>` → `SurfaceFxUniform`; `bgpu` shader dissolve/discard |
-| `osmosis.Kind` + `Material (.Stone/.Wood/.Own)` | `mesh.PbrMaterial` + `scene3d.Aabb` | `pbr_lit` + `shadow_depth` caster; `scene3d.Frustum.intersects_aabb` culling |
-| `osmosis.Doll` + `Make` + `Stick` | stick endpoints → `anim.BonePose` (up to 8 bones) → `BonePalette` | `skinned_pbr` or bone-instanced `pbr_lit` |
-| `osmosis.Flight` + `Spring` | `scene3d.Transform3D` / `anim.Machine` pose | `pbr_lit` arrow/stone instance; camera `Spring` → `scene3d.OrbitCam`/`Camera3D` |
-| `osmosis.Solid` / `Heap` / `Litter` / `Spill` / `Burst` | `scene3d.Aabb` for cull; `Heap` heights → `mesh.heightfield_mesh` rubble mound | `render_graph` culling / `ShadowDepth` casters |
+| `osmosis.Piece { at, turn, half, kind, material, fade, number }` | `bgpu.scene3d.Transform3D` (`translation = Vec3(at)`, `rotation = Quat(turn)`, `scale = 2*half`) → `bgpu.scene3d.Mat4` | `render_graph` instance/vertex buffer → `bgpu.mesh.box_mesh` + `pbr_lit` (per-`kind` mesh/material) |
+| `osmosis.Hit { at, speed, mass }` | `anim` cue / `SurfaceFx` trigger (`scorch`/`dust`/`blood`/`break`) + `scene3d.Particle`-like burst | `bgpu.anim.Machine<Damage, SurfaceFx>` → `SurfaceFxUniform`; `bgpu` shader dissolve/discard |
+| `osmosis.Kind` + `Material (.Stone/.Wood/.Own)` | `bgpu.mesh.PbrMaterial` + `bgpu.scene3d.Aabb` | `pbr_lit` + `shadow_depth` caster; `bgpu.scene3d.Frustum.intersects_aabb` culling |
+| `osmosis.Doll` + `Make` + `Stick` | stick endpoints → `bgpu.anim.BonePose` (up to 8 bones) → `BonePalette` | `skinned_pbr` or bone-instanced `pbr_lit` |
+| `osmosis.Flight` + `Spring` | `bgpu.scene3d.Transform3D` / `bgpu.anim.Machine` pose | `pbr_lit` arrow/stone instance; camera `Spring` → `bgpu.scene3d.OrbitCam`/`Camera3D` |
+| `osmosis.Solid` / `Heap` / `Litter` / `Spill` / `Burst` | `bgpu.scene3d.Aabb` for cull; `Heap` heights → `bgpu.mesh.heightfield_mesh` rubble mound | `render_graph` culling / `ShadowDepth` casters |
 | `osmosis.World.pieces()` / `hits()` / `settled()` | Adapter `PhysicsView { instances: Vec<Mat4>, aabbs: Vec<Aabb>, hits: Vec<Hit> }` | `render_graph` per-frame `Render` pass, deterministic 1/60 step unchanged |
 
-Physics timing stays CPU-authoritative (`osmosis.World.advance(1/60)`), deterministic/replay-safe; `anim.Inertializer` only smooths presentation, never touches the simulation state.
+Physics timing stays CPU-authoritative (`osmosis.World.advance(1/60)`), deterministic/replay-safe; `bgpu.anim.Inertializer` only smooths presentation, never touches the simulation state.
 
 ---
 
@@ -185,12 +185,12 @@ Current non-Blood inventory (audited):
 
 | Step | Port | Pure-Blood `bgpu` building blocks | Parity gate |
 |---|---|---|---|
-| **A1** | `art/moves/*.js` (5 files, 491 lines) → `tools/art/moves.blood` | `bgpu.anim` (`BonePose`, `Ease`, `BlendSpace1D`, `Machine`), `scene3d.Quat` | regenerates identical `scene/moves.gen.blood` (`TOLD: [i16; 24064]`; ±1 LSB allowed if trig differs) |
-| **A2** | `art/look.c` (22) + `art/fewer.c` (125) + `fewer.py`/`sculpt.py` → `tools/art/look.blood`, `tools/art/fewer.blood`, `tools/art/glb.blood` | `bgpu.mesh` (`load_glb`, `Aabb`), `scene3d.Frustum`/`Ray` | same visible triangle sets & decimated output on sample models |
+| **A1** | `art/moves/*.js` (5 files, 491 lines) → `tools/art/moves.blood` | `bgpu.anim` (`BonePose`, `Ease`, `BlendSpace1D`, `Machine`), `bgpu.scene3d.Quat` | regenerates identical `scene/moves.gen.blood` (`TOLD: [i16; 24064]`; ±1 LSB allowed if trig differs) |
+| **A2** | `art/look.c` (22) + `art/fewer.c` (125) + `fewer.py`/`sculpt.py` → `tools/art/look.blood`, `tools/art/fewer.blood`, `tools/art/glb.blood` | `bgpu.mesh` (`load_glb`, `Aabb`), `bgpu.scene3d.Frustum`/`Ray` | same visible triangle sets & decimated output on sample models |
 | **A3** | `art/drape/*` + `folds.npz` → `tools/art/drape.blood` (deterministic PBD/Verlet cloth sim) | `bgpu.anim`/`scene3d` math | regenerates `folk` with matching or approved fold look (checked via Bloodshot `stills`) |
 | **A4** | `art/mesh.py`, `model.py`, `parts.py` → `tools/art/mesh.blood` | `bgpu.mesh` builders, `VertexStatic`/`VertexSkinned`, `pack_static`/`pack_skinned` | byte-identical `.v`/`.i` (`VertexStatic` 48 B, `VertexSkinned` 60 B, `u32` indices) |
 | **A5** | `art/solid.py`, `quarters.py`, `fewer.py`, `table.py` → `tools/art/solid.blood` | `bgpu.mesh`, `scene3d`, `tools/art/look+fewer`, pure-Blood PNG encoder (`std.compress.deflate`) | byte parity on `assets/solids/*.v/.i` & `solids.webp`/PNG tiles + `sheet.json`, `show/pieces/sheet.blood` |
-| **A6** | `art/folk.py`, `iron.py`, `heavies.py`, `mages.py`, `plates.py`, `life.py`, `models.py`, `engines.py`, `skeleton.py`, `banners.py`, `undergrowth.py` → `tools/art/folk.blood` (+ friends) | `bgpu.mesh`, `anim.BonePose`, `scene3d` | byte/pixel parity on `assets/folk/*`, `assets/models/*`, `assets/solids/*` |
+| **A6** | `art/folk.py`, `iron.py`, `heavies.py`, `mages.py`, `plates.py`, `life.py`, `models.py`, `engines.py`, `skeleton.py`, `banners.py`, `undergrowth.py` → `tools/art/folk.blood` (+ friends) | `bgpu.mesh`, `bgpu.anim.BonePose`, `scene3d` | byte/pixel parity on `assets/folk/*`, `assets/models/*`, `assets/solids/*` |
 | **A7** | `art/textures.py`, `surface.py`, `ground.py`, `noise.py`, `grain.py`, `paints.py`, `marks.py`, `fur.py`, `icons.py`, `forged.py`, `fonts.py`, `board.py` → `tools/art/paint.blood`, `encode.blood` | pure-Blood noise + PNG encoder (`std.compress.deflate`); for `fonts.py` emit `.ttf` + optional `woff2` (brotli: either port brotli or keep `.woff2` as checked-in binary / implement minimal brotli; no Python `brotli` CLI) | pixel parity on `assets/pictures/*`, `assets/ground.webp`/PNG, `assets/board.png`, `assets/fonts/*.ttf` |
 | **A8** | `art/homes.py`, `works.py`, `walls.py`, `interior.py`, `castle.py`, `gloom.py`, `nature.py`, `mountain.py`, `people.py`, `props.py`, `gothic.py`, `roster.py`, `mats.py`, `rooms.py`, `fighters.py`, `beasts.py`, `meadow.py`, `clouds.py`, `clutter.py`, `hearth.py`, `relics.py`, `scatter.py`, `spans.py`, `stairs.py`, `table.py`, `wolf.py`, `woods.py`, `stills.py`, `pack.py`, `job.py`, `raw.py`, `sculpt.py` (remaining Python) → `tools/art/*.blood` | `bgpu.mesh`, `scene3d`, `materials`/`color`/`noise`/`image` std packages | regenerate assets & compare via Bloodshot `stills` + pixel/byte diffs |
 | **A9** | `art/make.sh` → `tools/art/main.blood` CLI (build jobs, invoke Bloodshot binary for `.film` renders, pack sheets, run parity checks). Keep pinned Bloodshot binary as build-time renderer; the 6 `.film` renderers are already pure Blood. | `std.json` job writer in Blood; `bgpu.mesh` for `sculpt.glb` ingest | single command rebuilds all assets with zero Python/Node/C |

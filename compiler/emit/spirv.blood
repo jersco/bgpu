@@ -11,7 +11,7 @@
 /// A pure-Blood structural verifier (`spirv_verify`) checks header, section ordering, capabilities,
 /// memory model, entry point, ID bounds, define-before-use, label targets, merge placement, and
 /// function terminators.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── Public Bundle ─────────────────────────────────────────────────────────────
 
@@ -246,8 +246,8 @@ const GX_REFLECT: u32 = 71u32
 // ── Small Value Types ─────────────────────────────────────────────────────────
 
 pub struct Ctx {
-    pub m: shader_ir.Module
-    pub diags: Vec<shader_ir.Diagnostic> = []
+    pub m: bgpu.ir.Module
+    pub diags: Vec<bgpu.ir.Diagnostic> = []
     pub next_id: u32 = 1u32
     pub tybuf: Vec<u32> = []
     pub annbuf: Vec<u32> = []
@@ -311,25 +311,25 @@ pub struct Ctx {
 
 pub struct FCtx {
     pub fid: u32 = 0u32
-    pub func: shader_ir.Function
+    pub func: bgpu.ir.Function
     pub param_ids: Vec<u32> = []
     pub local_ptr: Vec<u32> = []
     pub local_ssa: Vec<u32> = []
     pub temp_ptr: Vec<u32> = []
     pub break_stack: Vec<u32> = []
     pub cont_stack: Vec<u32> = []
-    pub result_ty: shader_ir.TypeId
+    pub result_ty: bgpu.ir.TypeId
     pub result_spv: u32 = 0u32
 }
 
 pub struct Ev {
     pub id: u32
-    pub ty: shader_ir.TypeId
+    pub ty: bgpu.ir.TypeId
 }
 
 pub struct PtrRes {
     pub id: u32
-    pub ty: shader_ir.TypeId
+    pub ty: bgpu.ir.TypeId
     pub storage: u32
     pub spv: u32
 }
@@ -355,7 +355,7 @@ pub fn Ctx.ins_glob(mut c: Ctx, op: u32, ops: Vec<u32>) { buf_push_ins(mut c.glo
 pub fn Ctx.ins_func(mut c: Ctx, op: u32, ops: Vec<u32>) { buf_push_ins(mut c.funcbuf, op, ops) }
 
 pub fn Ctx.err(mut c: Ctx, move msg: str) {
-    c.diags.push(shader_ir.diag_err(msg, shader_ir.Span {}))
+    c.diags.push(bgpu.ir.diag_err(msg, bgpu.ir.Span {}))
 }
 
 fn pack_str_into(mut out: Vec<u32>, s: str) {
@@ -418,7 +418,7 @@ fn ops6(a: u32, b: u32, d: u32, e: u32, f: u32, g: u32) -> Vec<u32> { [a, b, d, 
 
 // ── Small Type Queries ────────────────────────────────────────────────────────
 
-fn lane_code(s: shader_ir.Scalar) -> u32 {
+fn lane_code(s: bgpu.ir.Scalar) -> u32 {
     match s {
         .Bool => 0u32
         .F32 => 1u32
@@ -427,7 +427,7 @@ fn lane_code(s: shader_ir.Scalar) -> u32 {
     }
 }
 
-fn lane_of_code(code: u32) -> shader_ir.Scalar {
+fn lane_of_code(code: u32) -> bgpu.ir.Scalar {
     match code {
         0u32 => .Bool
         2u32 => .I32
@@ -436,7 +436,7 @@ fn lane_of_code(code: u32) -> shader_ir.Scalar {
     }
 }
 
-fn is_opaque_ty(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn is_opaque_ty(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Texture { .. } => true
         .Sampler { .. } => true
@@ -444,7 +444,7 @@ fn is_opaque_ty(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
     }
 }
 
-fn ty_class(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+fn ty_class(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     // 0 scalar, 1 vector, 2 matrix, 3 other
     match m.types[ty.index.to_u64()].kind {
         .Scalar(_) => 0u32
@@ -455,7 +455,7 @@ fn ty_class(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
     }
 }
 
-fn mat_dims(m: shader_ir.Module, ty: shader_ir.TypeId) -> (u32, u32) {
+fn mat_dims(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> (u32, u32) {
     match m.types[ty.index.to_u64()].kind {
         .Mat { cols, rows, lane: _ } => (cols.to_u32(), rows.to_u32()),
         _ => (0u32, 0u32),
@@ -510,7 +510,7 @@ fn mat_col_stride(rows: u32, rule: u32) -> u32 {
     align_up(col_bytes, vec_align_of(rows))
 }
 
-fn blk_layout(mut c: Ctx, ty: shader_ir.TypeId, rule: u32, depth: u32) -> (u32, u32) {
+fn blk_layout(mut c: Ctx, ty: bgpu.ir.TypeId, rule: u32, depth: u32) -> (u32, u32) {
     if depth > 32u32 {
         c.err("spirv: type nesting too deep in block layout".clone())
         return (4u32, 4u32)
@@ -555,7 +555,7 @@ fn blk_array_stride_of(esize: u32, ealign: u32, rule: u32) -> u32 {
     align_up(esize, ealign)
 }
 
-fn blk_struct_layout(mut c: Ctx, sid: shader_ir.StructId, rule: u32, depth: u32) -> (Vec<u32>, u32, u32) {
+fn blk_struct_layout(mut c: Ctx, sid: bgpu.ir.StructId, rule: u32, depth: u32) -> (Vec<u32>, u32, u32) {
     let m = c.m
     let sd = m.structs[sid.index.to_u64()]
     let offsets: Vec<u32> = []
@@ -576,7 +576,7 @@ fn blk_struct_layout(mut c: Ctx, sid: shader_ir.StructId, rule: u32, depth: u32)
     (offsets, size, salign)
 }
 
-fn contains_bool(mut c: Ctx, ty: shader_ir.TypeId, depth: u32) -> bool {
+fn contains_bool(mut c: Ctx, ty: bgpu.ir.TypeId, depth: u32) -> bool {
     if depth > 32u32 { return false }
     let m = c.m
     match m.types[ty.index.to_u64()].kind {
@@ -600,7 +600,7 @@ fn contains_bool(mut c: Ctx, ty: shader_ir.TypeId, depth: u32) -> bool {
 
 // ── Type Creation ─────────────────────────────────────────────────────────────
 
-pub fn Ctx.scalar_ty(mut c: Ctx, lane: shader_ir.Scalar) -> u32 {
+pub fn Ctx.scalar_ty(mut c: Ctx, lane: bgpu.ir.Scalar) -> u32 {
     match lane {
         .Bool => c.bool_id
         .F32 => c.f32_id
@@ -609,7 +609,7 @@ pub fn Ctx.scalar_ty(mut c: Ctx, lane: shader_ir.Scalar) -> u32 {
     }
 }
 
-pub fn Ctx.vec_ty(mut c: Ctx, lane: shader_ir.Scalar, width: u32) -> u32 {
+pub fn Ctx.vec_ty(mut c: Ctx, lane: bgpu.ir.Scalar, width: u32) -> u32 {
     if width <= 1u32 { return c.scalar_ty(lane) }
     let key = lane_code(lane) * 16u32 + width
     let i = 0u64
@@ -698,7 +698,7 @@ fn ty_key_join(move prefix: str, ids: Vec<u32>) -> str {
 }
 
 // Plain (non-block) SPIR-V type for an IR type. Id 0 with a diagnostic on failure.
-pub fn Ctx.ty_plain(mut c: Ctx, ty: shader_ir.TypeId) -> u32 {
+pub fn Ctx.ty_plain(mut c: Ctx, ty: bgpu.ir.TypeId) -> u32 {
     let idx = ty.index.to_u64()
     if idx < c.irty.len() && c.irty[idx] != 0u32 { return c.irty[idx] }
     let m = c.m
@@ -813,7 +813,7 @@ pub fn Ctx.ty_plain(mut c: Ctx, ty: shader_ir.TypeId) -> u32 {
     }
 }
 
-fn tex_dim_value(dim: shader_ir.TexDim) -> u32 {
+fn tex_dim_value(dim: bgpu.ir.TexDim) -> u32 {
     match dim {
         .D1 => 0u32
         .D2 => 1u32
@@ -822,7 +822,7 @@ fn tex_dim_value(dim: shader_ir.TexDim) -> u32 {
     }
 }
 
-pub fn Ctx.ty_struct_plain(mut c: Ctx, sid: shader_ir.StructId) -> u32 {
+pub fn Ctx.ty_struct_plain(mut c: Ctx, sid: bgpu.ir.StructId) -> u32 {
     let idx = sid.index.to_u64()
     if c.struct_plain[idx] != 0u32 { return c.struct_plain[idx] }
     let m = c.m
@@ -851,7 +851,7 @@ pub fn Ctx.ty_struct_plain(mut c: Ctx, sid: shader_ir.StructId) -> u32 {
 }
 
 // Block-context struct (nested inside a buffer block): member Offset decorations, no Block.
-pub fn Ctx.ty_struct_block(mut c: Ctx, sid: shader_ir.StructId, rule: u32) -> u32 {
+pub fn Ctx.ty_struct_block(mut c: Ctx, sid: bgpu.ir.StructId, rule: u32) -> u32 {
     let idx = sid.index.to_u64()
     let cached = if rule == 0u32 { c.struct_blk140[idx] } else { c.struct_blk430[idx] }
     if cached != 0u32 { return cached }
@@ -886,7 +886,7 @@ pub fn Ctx.ty_struct_block(mut c: Ctx, sid: shader_ir.StructId, rule: u32) -> u3
     id
 }
 
-fn spv_mat_rows_of(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+fn spv_mat_rows_of(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     let cur = ty
     let depth = 0u32
     while depth < 16u32 {
@@ -903,7 +903,7 @@ fn spv_mat_rows_of(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
 }
 
 // Top-level buffer block struct (Block for Uniform, BufferBlock for StorageBuffer).
-pub fn Ctx.ty_struct_top(mut c: Ctx, sid: shader_ir.StructId, rule: u32) -> u32 {
+pub fn Ctx.ty_struct_top(mut c: Ctx, sid: bgpu.ir.StructId, rule: u32) -> u32 {
     let idx = sid.index.to_u64()
     let cached = if rule == 0u32 { c.struct_top140[idx] } else { c.struct_top430[idx] }
     if cached != 0u32 { return cached }
@@ -940,7 +940,7 @@ pub fn Ctx.ty_struct_top(mut c: Ctx, sid: shader_ir.StructId, rule: u32) -> u32 
 }
 
 // Block-context type (rule 0 = std140, rule 1 = std430). Arrays gain ArrayStride.
-pub fn Ctx.ty_block(mut c: Ctx, ty: shader_ir.TypeId, rule: u32) -> u32 {
+pub fn Ctx.ty_block(mut c: Ctx, ty: bgpu.ir.TypeId, rule: u32) -> u32 {
     let idx = ty.index.to_u64()
     let cached = if rule == 0u32 { c.irty_blk140[idx] } else { c.irty_blk430[idx] }
     if cached != 0u32 { return cached }
@@ -1002,7 +1002,7 @@ pub fn Ctx.ty_block(mut c: Ctx, ty: shader_ir.TypeId, rule: u32) -> u32 {
 }
 
 // Pointee type for a Uniform/Storage global: top block struct or a synthesized wrapper.
-pub fn Ctx.block_pointee(mut c: Ctx, g: shader_ir.Global, rule: u32) -> u32 {
+pub fn Ctx.block_pointee(mut c: Ctx, g: bgpu.ir.Global, rule: u32) -> u32 {
     let m = c.m
     let k = m.types[g.ty.index.to_u64()].kind
     match k {
@@ -1033,7 +1033,7 @@ pub fn Ctx.block_pointee(mut c: Ctx, g: shader_ir.Global, rule: u32) -> u32 {
     }
 }
 
-pub fn Ctx.wrap_struct(mut c: Ctx, mem_id: u32, rule: u32, mem_ty: shader_ir.TypeId) -> u32 {
+pub fn Ctx.wrap_struct(mut c: Ctx, mem_id: u32, rule: u32, mem_ty: bgpu.ir.TypeId) -> u32 {
     let wid = c.fresh()
     c.ins_ty(OP_TYPE_STRUCT, ops2(wid, mem_id))
     c.decorate0(wid, DEC_BLOCK)
@@ -1123,7 +1123,7 @@ pub fn Ctx.const_composite(mut c: Ctx, ty_spv: u32, parts: Vec<u32>) -> u32 {
     id
 }
 
-pub fn Ctx.const_scalar_lane(mut c: Ctx, lane: shader_ir.Scalar, lit: shader_ir.Literal) -> u32 {
+pub fn Ctx.const_scalar_lane(mut c: Ctx, lane: bgpu.ir.Scalar, lit: bgpu.ir.Literal) -> u32 {
     match lit {
         .Bool(b) => c.const_bool(b),
         .F32(x) => c.const_f32(x),
@@ -1133,7 +1133,7 @@ pub fn Ctx.const_scalar_lane(mut c: Ctx, lane: shader_ir.Scalar, lit: shader_ir.
 }
 
 // Value of a ConstDef (cached per ConstId).
-pub fn Ctx.const_def_value(mut c: Ctx, cid: shader_ir.ConstId) -> u32 {
+pub fn Ctx.const_def_value(mut c: Ctx, cid: bgpu.ir.ConstId) -> u32 {
     let idx = cid.index.to_u64()
     if c.constdef_id[idx] != 0u32 { return c.constdef_id[idx] }
     let cd = c.m.consts[idx]
@@ -1143,7 +1143,7 @@ pub fn Ctx.const_def_value(mut c: Ctx, cid: shader_ir.ConstId) -> u32 {
     id
 }
 
-pub fn Ctx.const_value(mut c: Ctx, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> u32 {
+pub fn Ctx.const_value(mut c: Ctx, ty: bgpu.ir.TypeId, cv: bgpu.ir.ConstValue) -> u32 {
     let m = c.m
     match cv {
         .Bool(b) => c.const_bool(b),
@@ -1213,7 +1213,7 @@ pub fn Ctx.const_value(mut c: Ctx, ty: shader_ir.TypeId, cv: shader_ir.ConstValu
 }
 
 // Constant expression evaluation for global initializers.
-pub fn Ctx.eval_const(mut c: Ctx, e: shader_ir.ExprId) -> u32 {
+pub fn Ctx.eval_const(mut c: Ctx, e: bgpu.ir.ExprId) -> u32 {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => {
@@ -1242,7 +1242,7 @@ pub fn Ctx.eval_const(mut c: Ctx, e: shader_ir.ExprId) -> u32 {
 
 // ── Globals ───────────────────────────────────────────────────────────────────
 
-fn space_storage(space: shader_ir.Space) -> u32 {
+fn space_storage(space: bgpu.ir.Space) -> u32 {
     match space {
         .Uniform => SC_UNIFORM
         .Storage => SC_STORAGE_BUFFER
@@ -1252,7 +1252,7 @@ fn space_storage(space: shader_ir.Space) -> u32 {
     }
 }
 
-pub fn Ctx.setup_globals(mut c: Ctx, needs: shader_ir.Needs) {
+pub fn Ctx.setup_globals(mut c: Ctx, needs: bgpu.ir.Needs) {
     let m = c.m
     let i = 0u64
     while i < m.globals.len() {
@@ -1320,7 +1320,7 @@ pub fn Ctx.setup_globals(mut c: Ctx, needs: shader_ir.Needs) {
 
 // ── Conversions ───────────────────────────────────────────────────────────────
 
-pub fn Ctx.zero_id(mut c: Ctx, ty: shader_ir.TypeId) -> Ev {
+pub fn Ctx.zero_id(mut c: Ctx, ty: bgpu.ir.TypeId) -> Ev {
     if is_opaque_ty(c.m, ty) {
         c.err("spirv: cannot materialize a zero value for an opaque type".clone())
         return Ev { id: 0u32, ty }
@@ -1331,7 +1331,7 @@ pub fn Ctx.zero_id(mut c: Ctx, ty: shader_ir.TypeId) -> Ev {
     Ev { id, ty }
 }
 
-pub fn Ctx.splat_scalar(mut c: Ctx, val: Ev, to_ty: shader_ir.TypeId) -> Ev {
+pub fn Ctx.splat_scalar(mut c: Ctx, val: Ev, to_ty: bgpu.ir.TypeId) -> Ev {
     let width = type_vec_width(c.m, to_ty)
     if width <= 1u32 { return val }
     let ty_spv = c.ty_plain(to_ty)
@@ -1364,7 +1364,7 @@ pub fn Ctx.splat_spv(mut c: Ctx, val_id: u32, to_spv: u32, tw: u32) -> u32 {
     id
 }
 
-pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: shader_ir.Scalar, fw: u32, to_spv: u32, tl: shader_ir.Scalar, tw: u32, kind: shader_ir.ConvertKind) -> u32 {
+pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: bgpu.ir.Scalar, fw: u32, to_spv: u32, tl: bgpu.ir.Scalar, tw: u32, kind: bgpu.ir.ConvertKind) -> u32 {
     if val_id == 0u32 {
         c.err("spirv: conversion of a missing value".clone())
         return 0u32
@@ -1457,7 +1457,7 @@ pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: shader_ir.Sca
     id
 }
 
-pub fn Ctx.convert_value(mut c: Ctx, val: Ev, to_ty: shader_ir.TypeId, kind: shader_ir.ConvertKind) -> Ev {
+pub fn Ctx.convert_value(mut c: Ctx, val: Ev, to_ty: bgpu.ir.TypeId, kind: bgpu.ir.ConvertKind) -> Ev {
     if val.id == 0u32 { return val }
     if val.ty == to_ty { return val }
     let m = c.m
@@ -1477,7 +1477,7 @@ pub fn Ctx.convert_value(mut c: Ctx, val: Ev, to_ty: shader_ir.TypeId, kind: sha
     Ev { id: nid, ty: to_ty }
 }
 
-pub fn Ctx.zero_const_lane(mut c: Ctx, lane: shader_ir.Scalar) -> u32 {
+pub fn Ctx.zero_const_lane(mut c: Ctx, lane: bgpu.ir.Scalar) -> u32 {
     match lane {
         .Bool => c.const_bool(false),
         .F32 => c.const_f32(0.0),
@@ -1486,7 +1486,7 @@ pub fn Ctx.zero_const_lane(mut c: Ctx, lane: shader_ir.Scalar) -> u32 {
     }
 }
 
-fn convert_opcode(fl: shader_ir.Scalar, tl: shader_ir.Scalar) -> u32 {
+fn convert_opcode(fl: bgpu.ir.Scalar, tl: bgpu.ir.Scalar) -> u32 {
     if fl == .F32 && tl == .U32 { return OP_CONVERT_F_TO_U }
     if fl == .F32 && tl == .I32 { return OP_CONVERT_F_TO_S }
     if fl == .I32 && tl == .F32 { return OP_CONVERT_S_TO_F }
@@ -1495,7 +1495,7 @@ fn convert_opcode(fl: shader_ir.Scalar, tl: shader_ir.Scalar) -> u32 {
 }
 // ── Per-function emission context ─────────────────────────────────────────────
 
-fn ext_inst(mut c: Ctx, result_ty: shader_ir.TypeId, enum_v: u32, args: Vec<u32>) -> Ev {
+fn ext_inst(mut c: Ctx, result_ty: bgpu.ir.TypeId, enum_v: u32, args: Vec<u32>) -> Ev {
     let ty_spv = c.ty_plain(result_ty)
     let id = c.fresh()
     let ops: Vec<u32> = []
@@ -1508,19 +1508,19 @@ fn ext_inst(mut c: Ctx, result_ty: shader_ir.TypeId, enum_v: u32, args: Vec<u32>
     Ev { id, ty: result_ty }
 }
 
-fn emit_bin_op(mut c: Ctx, op: u32, result_ty_spv: u32, result_ir: shader_ir.TypeId, a: u32, b: u32) -> Ev {
+fn emit_bin_op(mut c: Ctx, op: u32, result_ty_spv: u32, result_ir: bgpu.ir.TypeId, a: u32, b: u32) -> Ev {
     let id = c.fresh()
     c.ins_func(op, ops4(result_ty_spv, id, a, b))
     Ev { id, ty: result_ir }
 }
 
-fn emit_un_op(mut c: Ctx, op: u32, result_ty_spv: u32, result_ir: shader_ir.TypeId, a: u32) -> Ev {
+fn emit_un_op(mut c: Ctx, op: u32, result_ty_spv: u32, result_ir: bgpu.ir.TypeId, a: u32) -> Ev {
     let id = c.fresh()
     c.ins_func(op, ops3(result_ty_spv, id, a))
     Ev { id, ty: result_ir }
 }
 
-fn arith_opcode(op: shader_ir.BinOp, lane: shader_ir.Scalar) -> u32 {
+fn arith_opcode(op: bgpu.ir.BinOp, lane: bgpu.ir.Scalar) -> u32 {
     let is_f = lane == .F32
     match op {
         .Add => if is_f { OP_F_ADD } else { OP_I_ADD }
@@ -1532,7 +1532,7 @@ fn arith_opcode(op: shader_ir.BinOp, lane: shader_ir.Scalar) -> u32 {
     }
 }
 
-fn cmp_opcode(op: shader_ir.BinOp, lane: shader_ir.Scalar) -> u32 {
+fn cmp_opcode(op: bgpu.ir.BinOp, lane: bgpu.ir.Scalar) -> u32 {
     match lane {
         .F32 => match op {
             .Eq => OP_F_ORD_EQUAL
@@ -1569,7 +1569,7 @@ fn cmp_opcode(op: shader_ir.BinOp, lane: shader_ir.Scalar) -> u32 {
     }
 }
 
-fn is_cmp_op(op: shader_ir.BinOp) -> bool {
+fn is_cmp_op(op: bgpu.ir.BinOp) -> bool {
     match op {
         .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
         _ => false,
@@ -1577,7 +1577,7 @@ fn is_cmp_op(op: shader_ir.BinOp) -> bool {
 }
 
 // Pointer-ability (pure check, no emission): can `e` be used as an OpAccessChain base / store target?
-fn fn_ptr_able(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> bool {
+fn fn_ptr_able(mut c: Ctx, fc: FCtx, e: bgpu.ir.ExprId) -> bool {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Local(id) => {
@@ -1603,7 +1603,7 @@ fn fn_ptr_able(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> bool {
     }
 }
 
-fn ptr_storage_kind(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> u32 {
+fn ptr_storage_kind(mut c: Ctx, fc: FCtx, e: bgpu.ir.ExprId) -> u32 {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Local(_) => SC_FUNCTION
@@ -1618,7 +1618,7 @@ fn ptr_storage_kind(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> u32 {
     }
 }
 
-pub fn Ctx.pointee_spv_for(mut c: Ctx, ir_ty: shader_ir.TypeId, storage: u32) -> u32 {
+pub fn Ctx.pointee_spv_for(mut c: Ctx, ir_ty: bgpu.ir.TypeId, storage: u32) -> u32 {
     if storage == SC_UNIFORM { return c.ty_block(ir_ty, 0u32) }
     if storage == SC_STORAGE_BUFFER { return c.ty_block(ir_ty, 1u32) }
     c.ty_plain(ir_ty)
@@ -1631,7 +1631,7 @@ fn rule_for_storage(storage: u32) -> u32 {
 
 // Rebuild a composite value with a different (block <-> plain) SPIR-V struct/array type,
 // preserving the IR type. Member types follow `src_block`/`dst_block` contexts.
-pub fn Ctx.retype_value(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, src_spv: u32, dst_spv: u32, rule: u32, src_block: bool, dst_block: bool) -> u32 {
+pub fn Ctx.retype_value(mut c: Ctx, val_id: u32, ty: bgpu.ir.TypeId, src_spv: u32, dst_spv: u32, rule: u32, src_block: bool, dst_block: bool) -> u32 {
     if src_spv == dst_spv { return val_id }
     let m = c.m
     let k = m.types[ty.index.to_u64()].kind
@@ -1696,7 +1696,7 @@ pub fn Ctx.retype_value(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, src_spv: 
 }
 
 // Block-typed value -> plain-typed value (for by-value uses of buffer globals).
-pub fn Ctx.retype_blk_to_plain(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, src_spv: u32, rule: u32) -> u32 {
+pub fn Ctx.retype_blk_to_plain(mut c: Ctx, val_id: u32, ty: bgpu.ir.TypeId, src_spv: u32, rule: u32) -> u32 {
     let dst_spv = c.ty_plain(ty)
     if src_spv == dst_spv { return val_id }
     let k = c.m.types[ty.index.to_u64()].kind
@@ -1718,7 +1718,7 @@ pub fn Ctx.retype_blk_to_plain(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, sr
 }
 
 // Plain-typed value -> block-typed value (for stores into buffer members).
-pub fn Ctx.retype_plain_to_block(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, dst_spv: u32, rule: u32) -> u32 {
+pub fn Ctx.retype_plain_to_block(mut c: Ctx, val_id: u32, ty: bgpu.ir.TypeId, dst_spv: u32, rule: u32) -> u32 {
     let src_spv = c.ty_plain(ty)
     if src_spv == dst_spv { return val_id }
     let k = c.m.types[ty.index.to_u64()].kind
@@ -1740,7 +1740,7 @@ pub fn Ctx.retype_plain_to_block(mut c: Ctx, val_id: u32, ty: shader_ir.TypeId, 
 }
 
 // Emit an access-chain pointer to `e` (must be fn_ptr_able). Result ty = pointee IR type.
-fn expr_ptr(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId) -> PtrRes {
+fn expr_ptr(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId) -> PtrRes {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Local(id) => {
@@ -1785,7 +1785,7 @@ fn expr_ptr(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId) -> PtrRes {
     }
 }
 
-pub fn Ctx.unwrap_root(mut c: Ctx, bp: PtrRes, base: shader_ir.ExprId) -> PtrRes {
+pub fn Ctx.unwrap_root(mut c: Ctx, bp: PtrRes, base: bgpu.ir.ExprId) -> PtrRes {
     let bex = c.m.exprs[base.index.to_u64()]
     match bex.kind {
         .Global(gid) => {
@@ -1842,7 +1842,7 @@ fn store_ptr(mut c: Ctx, pr: PtrRes, val: Ev) {
     c.ins_func(OP_STORE, ops2(pr.id, out_id))
 }
 
-fn const_index_of(mut c: Ctx, e: shader_ir.ExprId) -> Option<u32> {
+fn const_index_of(mut c: Ctx, e: bgpu.ir.ExprId) -> Option<u32> {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(.U32(x)) => .Some(x),
@@ -1852,7 +1852,7 @@ fn const_index_of(mut c: Ctx, e: shader_ir.ExprId) -> Option<u32> {
 }
 
 // Materialize an rvalue base into its predeclared temp variable; returns pointer id.
-fn base_temp_ptr(mut c: Ctx, mut fc: FCtx, base: shader_ir.ExprId) -> u32 {
+fn base_temp_ptr(mut c: Ctx, mut fc: FCtx, base: bgpu.ir.ExprId) -> u32 {
     let bi = base.index.to_u64()
     if bi >= fc.temp_ptr.len() || fc.temp_ptr[bi] == 0u32 {
         c.err("spirv: dynamic index into a temporary composite is unsupported here".clone())
@@ -1865,7 +1865,7 @@ fn base_temp_ptr(mut c: Ctx, mut fc: FCtx, base: shader_ir.ExprId) -> u32 {
     p
 }
 
-fn needs_temp(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> bool {
+fn needs_temp(mut c: Ctx, fc: FCtx, e: bgpu.ir.ExprId) -> bool {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Index { base, index } => {
@@ -1884,7 +1884,7 @@ fn needs_temp(mut c: Ctx, fc: FCtx, e: shader_ir.ExprId) -> bool {
 
 // ── Expression Evaluation ─────────────────────────────────────────────────────
 
-pub fn ev_expr(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId) -> Ev {
+pub fn ev_expr(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId) -> Ev {
     let ex = c.m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => {
@@ -2041,7 +2041,7 @@ pub fn ev_expr(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId) -> Ev {
 
 fn vec_ops4(a: u32, b: u32, d: u32, e: u32) -> Vec<u32> { [a, b, d, e].to_vec() }
 
-pub fn ev_index(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, base: shader_ir.ExprId, index: shader_ir.ExprId) -> Ev {
+pub fn ev_index(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, base: bgpu.ir.ExprId, index: bgpu.ir.ExprId) -> Ev {
     let ex_ty = c.m.exprs[e.index.to_u64()].ty
     let bty = c.m.exprs[base.index.to_u64()].ty
     let bk = c.m.types[bty.index.to_u64()].kind
@@ -2100,7 +2100,7 @@ pub fn ev_index(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, base: shader_ir.E
     }
 }
 
-pub fn ev_call(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>) -> Ev {
+pub fn ev_call(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, func: bgpu.ir.FuncId, args: Vec<bgpu.ir.ExprId>) -> Ev {
     let ex_ty = c.m.exprs[e.index.to_u64()].ty
     let fi = func.index.to_u64()
     let fid = c.func_spv[fi]
@@ -2143,7 +2143,7 @@ pub fn ev_call(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, func: shader_ir.Fu
     Ev { id, ty: ex_ty }
 }
 
-pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>) -> Ev {
+pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>) -> Ev {
     let ex_ty = c.m.exprs[e.index.to_u64()].ty
     let ty_spv = c.ty_plain(ex_ty)
     match kind {
@@ -2221,7 +2221,7 @@ pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, kind: shader_
     Ev { id, ty: ex_ty }
 }
 
-pub fn ev_binary(mut c: Ctx, op: shader_ir.BinOp, lhs: Ev, rhs: Ev, result_ty: shader_ir.TypeId) -> Ev {
+pub fn ev_binary(mut c: Ctx, op: bgpu.ir.BinOp, lhs: Ev, rhs: Ev, result_ty: bgpu.ir.TypeId) -> Ev {
     let m = c.m
     // Comparisons
     if is_cmp_op(op) {
@@ -2376,7 +2376,7 @@ pub fn Ctx.bcast_pair(mut c: Ctx, lhs: Ev, rhs: Ev) -> (u32, u32) {
 
 // ── Intrinsics ────────────────────────────────────────────────────────────────
 
-fn tex_coord_start(mut c: Ctx, args: Vec<shader_ir.ExprId>) -> u64 {
+fn tex_coord_start(mut c: Ctx, args: Vec<bgpu.ir.ExprId>) -> u64 {
     if args.len() >= 3u64 {
         let a1_ty = c.m.exprs[args[1u64].index.to_u64()].ty
         if type_is_sampler(c.m, a1_ty) { return 2u64 }
@@ -2394,21 +2394,21 @@ fn tex_coord_start(mut c: Ctx, args: Vec<shader_ir.ExprId>) -> u64 {
     1u64
 }
 
-fn tex_arrayed(mut c: Ctx, tex_ty: shader_ir.TypeId) -> bool {
+fn tex_arrayed(mut c: Ctx, tex_ty: bgpu.ir.TypeId) -> bool {
     match c.m.types[tex_ty.index.to_u64()].kind {
         .Texture { dim: _, arrayed, depth: _, sampled: _ } => arrayed
         _ => false,
     }
 }
 
-fn tex_depth(mut c: Ctx, tex_ty: shader_ir.TypeId) -> bool {
+fn tex_depth(mut c: Ctx, tex_ty: bgpu.ir.TypeId) -> bool {
     match c.m.types[tex_ty.index.to_u64()].kind {
         .Texture { dim: _, arrayed: _, depth, sampled: _ } => depth
         _ => false,
     }
 }
 
-fn tex_dim_of(mut c: Ctx, tex_ty: shader_ir.TypeId) -> shader_ir.TexDim {
+fn tex_dim_of(mut c: Ctx, tex_ty: bgpu.ir.TypeId) -> bgpu.ir.TexDim {
     match c.m.types[tex_ty.index.to_u64()].kind {
         .Texture { dim, arrayed: _, depth: _, sampled: _ } => dim
         _ => .D2,
@@ -2417,7 +2417,7 @@ fn tex_dim_of(mut c: Ctx, tex_ty: shader_ir.TypeId) -> shader_ir.TexDim {
 
 // Evaluate the texture coordinate, combining a separate layer argument for arrayed
 // textures when the IR passes (vec2 coord, layer) instead of a vec3 coordinate.
-pub fn Ctx.tex_coord(mut c: Ctx, mut fc: FCtx, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, layer_idx: Option<u64>) -> Ev {
+pub fn Ctx.tex_coord(mut c: Ctx, mut fc: FCtx, tex_ty: bgpu.ir.TypeId, args: Vec<bgpu.ir.ExprId>, ci: u64, layer_idx: Option<u64>) -> Ev {
     let coord = ev_expr(mut c, mut fc, args[ci])
     if coord.id == 0u32 { return coord }
     let cw = type_vec_width(c.m, coord.ty)
@@ -2440,13 +2440,13 @@ pub fn Ctx.tex_coord(mut c: Ctx, mut fc: FCtx, tex_ty: shader_ir.TypeId, args: V
     coord
 }
 
-fn existing_vec_ty(mut c: Ctx, lane: shader_ir.Scalar, width: u32) -> Option<shader_ir.TypeId> {
+fn existing_vec_ty(mut c: Ctx, lane: bgpu.ir.Scalar, width: u32) -> Option<bgpu.ir.TypeId> {
     let m = c.m
     let i = 0u64
     while i < m.types.len() {
         match m.types[i].kind {
             .Vec { lane: l2, width: w2 } => {
-                if l2 == lane && w2.to_u32() == width { return .Some(shader_ir.TypeId { index: i.to_u32() }) }
+                if l2 == lane && w2.to_u32() == width { return .Some(bgpu.ir.TypeId { index: i.to_u32() }) }
             }
             _ => {}
         }
@@ -2455,12 +2455,12 @@ fn existing_vec_ty(mut c: Ctx, lane: shader_ir.Scalar, width: u32) -> Option<sha
     .None
 }
 
-fn existing_scalar_ty(mut c: Ctx, lane: shader_ir.Scalar) -> Option<shader_ir.TypeId> {
+fn existing_scalar_ty(mut c: Ctx, lane: bgpu.ir.Scalar) -> Option<bgpu.ir.TypeId> {
     let m = c.m
     let i = 0u64
     while i < m.types.len() {
         match m.types[i].kind {
-            .Scalar(l2) => if l2 == lane { return .Some(shader_ir.TypeId { index: i.to_u32() }) },
+            .Scalar(l2) => if l2 == lane { return .Some(bgpu.ir.TypeId { index: i.to_u32() }) },
             _ => {}
         }
         i += 1u64
@@ -2468,7 +2468,7 @@ fn existing_scalar_ty(mut c: Ctx, lane: shader_ir.Scalar) -> Option<shader_ir.Ty
     .None
 }
 
-fn eval_arg_list(mut c: Ctx, mut fc: FCtx, list: Vec<shader_ir.ExprId>) -> Vec<Ev> {
+fn eval_arg_list(mut c: Ctx, mut fc: FCtx, list: Vec<bgpu.ir.ExprId>) -> Vec<Ev> {
     let out: Vec<Ev> = []
     for a in list {
         let v = ev_expr(mut c, mut fc, a)
@@ -2477,7 +2477,7 @@ fn eval_arg_list(mut c: Ctx, mut fc: FCtx, list: Vec<shader_ir.ExprId>) -> Vec<E
     out
 }
 
-pub fn ev_intrinsic(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>) -> Ev {
+pub fn ev_intrinsic(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>) -> Ev {
     let ex_ty = c.m.exprs[e.index.to_u64()].ty
     let m = c.m
     // Evaluate value arguments (texture/atomic handled specially below).
@@ -2672,7 +2672,7 @@ fn vec_ids_of(v: Vec<Ev>, n: u64) -> Vec<u32> {
     out
 }
 
-pub fn ev_atomic(mut c: Ctx, mut fc: FCtx, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>) -> Ev {
+pub fn ev_atomic(mut c: Ctx, mut fc: FCtx, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>) -> Ev {
     let ptr_ev_ty = c.m.exprs[args[0u64].index.to_u64()].ty
     if !fn_ptr_able(mut c, fc, args[0u64]) {
         c.err("spirv: atomic operand must be an addressable lvalue".clone())
@@ -2756,7 +2756,7 @@ fn atomic_scope_sem(mut c: Ctx, storage: u32) -> (u32, u32) {
 // SPIR-V operand-list helpers (small Vec<u32> builders used at call sites).
 // ── Texture Sampling ──────────────────────────────────────────────────────────
 
-pub fn ev_texture(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>) -> Ev {
+pub fn ev_texture(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>) -> Ev {
     let ex_ty = c.m.exprs[e.index.to_u64()].ty
     let tex_expr = args[0u64]
     let tex_ty = c.m.exprs[tex_expr.index.to_u64()].ty
@@ -2925,7 +2925,7 @@ pub fn ev_texture(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId, which: shader_i
     Ev { id, ty: ex_ty }
 }
 
-fn query_size_shape(dim: shader_ir.TexDim) -> (u32, bool) {
+fn query_size_shape(dim: bgpu.ir.TexDim) -> (u32, bool) {
     match dim {
         .D1 => (1u32, true)
         .D2 => (2u32, false)
@@ -2934,7 +2934,7 @@ fn query_size_shape(dim: shader_ir.TexDim) -> (u32, bool) {
     }
 }
 
-fn spirv_tex_layer_idx(arrayed: bool, coord_w: u32, ci: u64, n: u64, which: shader_ir.Intrinsic) -> Option<u64> {
+fn spirv_tex_layer_idx(arrayed: bool, coord_w: u32, ci: u64, n: u64, which: bgpu.ir.Intrinsic) -> Option<u64> {
     if !arrayed || coord_w != 2u32 { return .None }
     let has_extra = match which {
         .TextureSample => ci + 1u64 < n,
@@ -2964,7 +2964,7 @@ fn compare_ref_idx_level(ci: u64, layer_idx: Option<u64>, _n: u64) -> u64 {
 
 // ── Stores / Assignment ───────────────────────────────────────────────────────
 
-pub fn store_value(mut c: Ctx, mut fc: FCtx, target: shader_ir.ExprId, val: Ev) {
+pub fn store_value(mut c: Ctx, mut fc: FCtx, target: bgpu.ir.ExprId, val: Ev) {
     let tex = c.m.exprs[target.index.to_u64()]
     match tex.kind {
         .Local(id) => {
@@ -3078,7 +3078,7 @@ pub fn store_value(mut c: Ctx, mut fc: FCtx, target: shader_ir.ExprId, val: Ev) 
     }
 }
 
-fn store_base_of(mut c: Ctx, target: shader_ir.ExprId) -> shader_ir.ExprId {
+fn store_base_of(mut c: Ctx, target: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let tex = c.m.exprs[target.index.to_u64()]
     match tex.kind {
         .Field { base, field: _ } => base,
@@ -3096,7 +3096,7 @@ fn extract_lane(mut c: Ctx, v: Ev, lane_idx: u32) -> u32 {
     id
 }
 
-fn insert_component(mut c: Ctx, mut fc: FCtx, target: shader_ir.ExprId, old: Ev, val: Ev) -> Ev {
+fn insert_component(mut c: Ctx, mut fc: FCtx, target: bgpu.ir.ExprId, old: Ev, val: Ev) -> Ev {
     let tex = c.m.exprs[target.index.to_u64()]
     match tex.kind {
         .Index { base, index } => {
@@ -3128,7 +3128,7 @@ fn insert_component(mut c: Ctx, mut fc: FCtx, target: shader_ir.ExprId, old: Ev,
 
 // ── Statements ────────────────────────────────────────────────────────────────
 
-pub fn emit_block_stmts(mut c: Ctx, mut fc: FCtx, b: shader_ir.BlockId) -> bool {
+pub fn emit_block_stmts(mut c: Ctx, mut fc: FCtx, b: bgpu.ir.BlockId) -> bool {
     let blk = c.m.blocks[b.index.to_u64()]
     let terminated = false
     for s in blk.stmts {
@@ -3146,7 +3146,7 @@ fn branch_to(mut c: Ctx, id: u32) {
     c.ins_func(OP_BRANCH, [id].to_vec())
 }
 
-pub fn assign_op_to_binop(op: shader_ir.AssignOp) -> Option<shader_ir.BinOp> {
+pub fn assign_op_to_binop(op: bgpu.ir.AssignOp) -> Option<bgpu.ir.BinOp> {
     match op {
         .Assign => .None
         .Add => .Some(.Add)
@@ -3163,7 +3163,7 @@ pub fn assign_op_to_binop(op: shader_ir.AssignOp) -> Option<shader_ir.BinOp> {
 }
 
 // Returns true when the current block was terminated (return/branch/kill).
-pub fn emit_stmt(mut c: Ctx, mut fc: FCtx, s: shader_ir.StmtId) -> bool {
+pub fn emit_stmt(mut c: Ctx, mut fc: FCtx, s: bgpu.ir.StmtId) -> bool {
     let st = c.m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -3279,7 +3279,7 @@ pub fn emit_stmt(mut c: Ctx, mut fc: FCtx, s: shader_ir.StmtId) -> bool {
     }
 }
 
-fn store_local(mut c: Ctx, mut fc: FCtx, local: shader_ir.LocalId, v: Ev) {
+fn store_local(mut c: Ctx, mut fc: FCtx, local: bgpu.ir.LocalId, v: Ev) {
     let li = local.index.to_u64()
     let lty = local_ty(fc.func, local)
     if li < fc.local_ptr.len() && fc.local_ptr[li] != 0u32 {
@@ -3294,7 +3294,7 @@ fn store_local(mut c: Ctx, mut fc: FCtx, local: shader_ir.LocalId, v: Ev) {
     c.err("spirv: store to an unknown local".clone())
 }
 
-pub fn emit_if(mut c: Ctx, mut fc: FCtx, cond: shader_ir.ExprId, then_b: shader_ir.BlockId, else_b: Option<shader_ir.BlockId>) -> bool {
+pub fn emit_if(mut c: Ctx, mut fc: FCtx, cond: bgpu.ir.ExprId, then_b: bgpu.ir.BlockId, else_b: Option<bgpu.ir.BlockId>) -> bool {
     let cv = ev_expr(mut c, mut fc, cond)
     let then_lbl = c.fresh()
     let merge_lbl = c.fresh()
@@ -3330,7 +3330,7 @@ pub fn emit_if(mut c: Ctx, mut fc: FCtx, cond: shader_ir.ExprId, then_b: shader_
     false
 }
 
-pub fn emit_for(mut c: Ctx, mut fc: FCtx, init: Option<shader_ir.StmtId>, cond: Option<shader_ir.ExprId>, update: Option<shader_ir.StmtId>, body: shader_ir.BlockId) -> bool {
+pub fn emit_for(mut c: Ctx, mut fc: FCtx, init: Option<bgpu.ir.StmtId>, cond: Option<bgpu.ir.ExprId>, update: Option<bgpu.ir.StmtId>, body: bgpu.ir.BlockId) -> bool {
     if init is .Some(is_) {
         let _ = emit_stmt(mut c, mut fc, is_)
     }
@@ -3372,7 +3372,7 @@ pub fn emit_for(mut c: Ctx, mut fc: FCtx, init: Option<shader_ir.StmtId>, cond: 
     false
 }
 
-pub fn emit_while(mut c: Ctx, mut fc: FCtx, cond: shader_ir.ExprId, body: shader_ir.BlockId) -> bool {
+pub fn emit_while(mut c: Ctx, mut fc: FCtx, cond: bgpu.ir.ExprId, body: bgpu.ir.BlockId) -> bool {
     let header = c.fresh()
     let body_lbl = c.fresh()
     let merge_lbl = c.fresh()
@@ -3395,7 +3395,7 @@ pub fn emit_while(mut c: Ctx, mut fc: FCtx, cond: shader_ir.ExprId, body: shader
     false
 }
 
-pub fn emit_switch(mut c: Ctx, mut fc: FCtx, scrutinee: shader_ir.ExprId, cases: Vec<shader_ir.SwitchCase>) -> bool {
+pub fn emit_switch(mut c: Ctx, mut fc: FCtx, scrutinee: bgpu.ir.ExprId, cases: Vec<bgpu.ir.SwitchCase>) -> bool {
     let sv = ev_expr(mut c, mut fc, scrutinee)
     let merge_lbl = c.fresh()
     let default_case = find_default_case(cases.clone())
@@ -3449,7 +3449,7 @@ pub fn emit_switch(mut c: Ctx, mut fc: FCtx, scrutinee: shader_ir.ExprId, cases:
     false
 }
 
-fn find_default_case(cases: Vec<shader_ir.SwitchCase>) -> Option<u32> {
+fn find_default_case(cases: Vec<bgpu.ir.SwitchCase>) -> Option<u32> {
     let i = 0u64
     while i < cases.len() {
         if cases[i].is_default { return .Some(i.to_u32()) }
@@ -3460,7 +3460,7 @@ fn find_default_case(cases: Vec<shader_ir.SwitchCase>) -> Option<u32> {
 
 // ── Function Emission ─────────────────────────────────────────────────────────
 
-fn total_locals(f: shader_ir.Function) -> u64 {
+fn total_locals(f: bgpu.ir.Function) -> u64 {
     let p = f.params.len()
     if locals_mirror_params(f) {
         if f.locals.len() > p { return f.locals.len() }
@@ -3474,13 +3474,13 @@ fn scan_temps_for_function(mut c: Ctx, mut fc: FCtx) {
     scan_temps_block(mut c, mut fc, body)
 }
 
-fn scan_temps_block(mut c: Ctx, mut fc: FCtx, b: shader_ir.BlockId) {
+fn scan_temps_block(mut c: Ctx, mut fc: FCtx, b: bgpu.ir.BlockId) {
     let blk = c.m.blocks[b.index.to_u64()]
     let stmts = blk.stmts.clone()
     for s in stmts { scan_temps_stmt(mut c, mut fc, s) }
 }
 
-fn scan_temps_stmt(mut c: Ctx, mut fc: FCtx, s: shader_ir.StmtId) {
+fn scan_temps_stmt(mut c: Ctx, mut fc: FCtx, s: bgpu.ir.StmtId) {
     let st = c.m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local: _, init } => scan_temps_expr(mut c, mut fc, init),
@@ -3518,7 +3518,7 @@ fn scan_temps_stmt(mut c: Ctx, mut fc: FCtx, s: shader_ir.StmtId) {
     }
 }
 
-fn scan_temps_expr(mut c: Ctx, mut fc: FCtx, e: shader_ir.ExprId) {
+fn scan_temps_expr(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId) {
     if needs_temp(mut c, fc, e) {
         let ex0 = c.m.exprs[e.index.to_u64()]
         match ex0.kind {
@@ -3613,7 +3613,7 @@ pub fn emit_function(mut c: Ctx, fi: u32) {
     let var_ids: Vec<u32> = []
     let li = 0u64
     while li < total {
-        let lid = shader_ir.LocalId { index: li.to_u32() }
+        let lid = bgpu.ir.LocalId { index: li.to_u32() }
         let lty = local_ty(f, lid)
         let pidx = param_index_of(f, lid)
         let is_param = pidx is .Some(_)
@@ -3659,7 +3659,7 @@ pub fn emit_function(mut c: Ctx, fi: u32) {
         let lj = 0u64
         while lj < total {
             if fc.local_ptr[lj] == vid {
-                found_ty = c.ty_plain(local_ty(f, shader_ir.LocalId { index: lj.to_u32() }))
+                found_ty = c.ty_plain(local_ty(f, bgpu.ir.LocalId { index: lj.to_u32() }))
             }
             lj += 1u64
         }
@@ -3683,7 +3683,7 @@ pub fn emit_function(mut c: Ctx, fi: u32) {
     // Copy non-by-ref, non-opaque parameters into their locals.
     let ki = 0u64
     while ki < f.params.len() {
-        let lid = shader_ir.LocalId { index: ki.to_u32() }
+        let lid = bgpu.ir.LocalId { index: ki.to_u32() }
         let lty = local_ty(f, lid)
         if !f.params[ki].by_ref && !is_opaque_ty(c.m, lty) {
             let lidx = ki
@@ -3713,7 +3713,7 @@ pub fn emit_function(mut c: Ctx, fi: u32) {
 
 // ── Entry Resolution (mirrors the GLSL backend's view of EntryIo) ────────────
 
-fn find_param_slot_local(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
+fn find_param_slot_local(e: bgpu.ir.EntryPoint, pi: u32) -> Option<u32> {
     let i = 0u64
     while i < e.io.inputs.len() {
         match e.io.inputs[i].source {
@@ -3725,7 +3725,7 @@ fn find_param_slot_local(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
     .None
 }
 
-fn find_global_by_name_local(m: shader_ir.Module, name: str) -> Option<u32> {
+fn find_global_by_name_local(m: bgpu.ir.Module, name: str) -> Option<u32> {
     let i = 0u64
     while i < m.globals.len() {
         if m.globals[i].name == name { return .Some(i.to_u32()) }
@@ -3734,7 +3734,7 @@ fn find_global_by_name_local(m: shader_ir.Module, name: str) -> Option<u32> {
     .None
 }
 
-fn entry_struct_by_flag_local(m: shader_ir.Module, f: shader_ir.Function, record: bool) -> Option<shader_ir.StructId> {
+fn entry_struct_by_flag_local(m: bgpu.ir.Module, f: bgpu.ir.Function, record: bool) -> Option<bgpu.ir.StructId> {
     let i = 0u64
     while i < f.params.len() {
         match type_struct_sid(m, f.params[i].ty) {
@@ -3760,7 +3760,7 @@ fn entry_struct_by_flag_local(m: shader_ir.Module, f: shader_ir.Function, record
     .None
 }
 
-fn entry_varying_sid_local(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Option<shader_ir.StructId> {
+fn entry_varying_sid_local(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function) -> Option<bgpu.ir.StructId> {
     if e.io.varyings is .Some(sid) { return .Some(sid) }
     match type_struct_sid(m, f.result) {
         .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
@@ -3777,7 +3777,7 @@ fn entry_varying_sid_local(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shad
     .None
 }
 
-fn builtin_ordinal(b: shader_ir.Builtin) -> u32 {
+fn builtin_ordinal(b: bgpu.ir.Builtin) -> u32 {
     match b {
         .Position => 0u32
         .VertexIndex => 1u32
@@ -3793,7 +3793,7 @@ fn builtin_ordinal(b: shader_ir.Builtin) -> u32 {
     }
 }
 
-fn builtin_ir_ty_name(b: shader_ir.Builtin) -> str {
+fn builtin_ir_ty_name(b: bgpu.ir.Builtin) -> str {
     match b {
         .Position => "position".clone()
         .VertexIndex => "vertex_index".clone()
@@ -3809,7 +3809,7 @@ fn builtin_ir_ty_name(b: shader_ir.Builtin) -> str {
     }
 }
 
-pub fn Ctx.builtin_var(mut c: Ctx, b: shader_ir.Builtin, stage: shader_ir.Stage) -> u32 {
+pub fn Ctx.builtin_var(mut c: Ctx, b: bgpu.ir.Builtin, stage: bgpu.ir.Stage) -> u32 {
     let ord = builtin_ordinal(b)
     if c.bi_var[ord.to_u64()] != 0u32 { return c.bi_var[ord.to_u64()] }
     let (pointee, storage, bin) = builtin_shape(mut c, b, stage)
@@ -3827,7 +3827,7 @@ pub fn Ctx.builtin_var(mut c: Ctx, b: shader_ir.Builtin, stage: shader_ir.Stage)
     vid
 }
 
-fn builtin_shape(mut c: Ctx, b: shader_ir.Builtin, stage: shader_ir.Stage) -> (u32, u32, u32) {
+fn builtin_shape(mut c: Ctx, b: bgpu.ir.Builtin, stage: bgpu.ir.Stage) -> (u32, u32, u32) {
     // (pointee spv type, storage, BuiltIn value); pointee 0 = unavailable in stage.
     match b {
         .Position => {
@@ -3870,7 +3870,7 @@ fn builtin_shape(mut c: Ctx, b: shader_ir.Builtin, stage: shader_ir.Stage) -> (u
     }
 }
 
-fn attr_family_lane(packed: Option<shader_ir.PackedKind>) -> shader_ir.Scalar {
+fn attr_family_lane(packed: Option<bgpu.ir.PackedKind>) -> bgpu.ir.Scalar {
     match packed {
         .Some(p) => match p {
             .Float32 | .Float16 | .Unorm16 | .Snorm16 | .Unorm8 | .Snorm8 => .F32,
@@ -3881,7 +3881,7 @@ fn attr_family_lane(packed: Option<shader_ir.PackedKind>) -> shader_ir.Scalar {
     }
 }
 
-pub fn Ctx.attr_type_spv(mut c: Ctx, ir_ty: shader_ir.TypeId, packed: Option<shader_ir.PackedKind>) -> u32 {
+pub fn Ctx.attr_type_spv(mut c: Ctx, ir_ty: bgpu.ir.TypeId, packed: Option<bgpu.ir.PackedKind>) -> u32 {
     let width = type_vec_width(c.m, ir_ty)
     match packed {
         .Some(_) => c.vec_ty(attr_family_lane(packed), width),
@@ -3889,7 +3889,7 @@ pub fn Ctx.attr_type_spv(mut c: Ctx, ir_ty: shader_ir.TypeId, packed: Option<sha
     }
 }
 
-pub fn Ctx.in_var_for_loc(mut c: Ctx, loc: u32, ir_ty: shader_ir.TypeId, packed: Option<shader_ir.PackedKind>, interp: Option<shader_ir.Interp>, stage_tag: str) -> u32 {
+pub fn Ctx.in_var_for_loc(mut c: Ctx, loc: u32, ir_ty: bgpu.ir.TypeId, packed: Option<bgpu.ir.PackedKind>, interp: Option<bgpu.ir.Interp>, stage_tag: str) -> u32 {
     let hit = find_u32_pair(c.in_loc_key.clone(), c.in_loc_id.clone(), loc)
     if hit != 0u32 { return hit }
     let pointee = c.attr_type_spv(ir_ty, packed)
@@ -3905,7 +3905,7 @@ pub fn Ctx.in_var_for_loc(mut c: Ctx, loc: u32, ir_ty: shader_ir.TypeId, packed:
     vid
 }
 
-pub fn Ctx.out_var_for_loc(mut c: Ctx, loc: u32, ir_ty: shader_ir.TypeId, interp: Option<shader_ir.Interp>, stage_tag: str) -> u32 {
+pub fn Ctx.out_var_for_loc(mut c: Ctx, loc: u32, ir_ty: bgpu.ir.TypeId, interp: Option<bgpu.ir.Interp>, stage_tag: str) -> u32 {
     let hit = find_u32_pair(c.out_loc_key.clone(), c.out_loc_id.clone(), loc)
     if hit != 0u32 { return hit }
     let pointee = c.ty_plain(ir_ty)
@@ -3921,7 +3921,7 @@ pub fn Ctx.out_var_for_loc(mut c: Ctx, loc: u32, ir_ty: shader_ir.TypeId, interp
     vid
 }
 
-pub fn Ctx.load_convert(mut c: Ctx, ptr_id: u32, from_spv: u32, from_lane: shader_ir.Scalar, from_w: u32, to_ty: shader_ir.TypeId) -> Ev {
+pub fn Ctx.load_convert(mut c: Ctx, ptr_id: u32, from_spv: u32, from_lane: bgpu.ir.Scalar, from_w: u32, to_ty: bgpu.ir.TypeId) -> Ev {
     let id = c.fresh()
     c.ins_func(OP_LOAD, ops3(from_spv, id, ptr_id))
     let to_spv = c.ty_plain(to_ty)
@@ -3933,7 +3933,7 @@ pub fn Ctx.load_convert(mut c: Ctx, ptr_id: u32, from_spv: u32, from_lane: shade
 }
 
 
-fn extract_field_value(mut c: Ctx, res_id: u32, res_ty: shader_ir.TypeId, field_idx: u32, field_ty: shader_ir.TypeId) -> u32 {
+fn extract_field_value(mut c: Ctx, res_id: u32, res_ty: bgpu.ir.TypeId, field_idx: u32, field_ty: bgpu.ir.TypeId) -> u32 {
     let ty_spv = c.ty_plain(field_ty)
     let id = c.fresh()
     c.ins_func(OP_COMPOSITE_EXTRACT, vec_ops4(ty_spv, id, res_id, field_idx))
@@ -3942,7 +3942,7 @@ fn extract_field_value(mut c: Ctx, res_id: u32, res_ty: shader_ir.TypeId, field_
 }
 
 // Build an entry-function argument value (SPIR-V id) for parameter `pi`.
-pub fn Ctx.wrapper_arg(mut c: Ctx, e: shader_ir.EntryPoint, f: shader_ir.Function, pi: u32, stage: shader_ir.Stage) -> Ev {
+pub fn Ctx.wrapper_arg(mut c: Ctx, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function, pi: u32, stage: bgpu.ir.Stage) -> Ev {
     let p = f.params[pi.to_u64()]
     let slot_idx = find_param_slot_local(e, pi)
     if slot_idx is .Some(si) {
@@ -4009,7 +4009,7 @@ pub fn Ctx.wrapper_arg(mut c: Ctx, e: shader_ir.EntryPoint, f: shader_ir.Functio
     c.zero_id(p.ty)
 }
 
-fn builtin_lane_width(b: shader_ir.Builtin) -> (shader_ir.Scalar, u32) {
+fn builtin_lane_width(b: bgpu.ir.Builtin) -> (bgpu.ir.Scalar, u32) {
     match b {
         .Position | .FragCoord => (.F32, 4u32),
         .VertexIndex | .InstanceIndex => (.I32, 1u32),
@@ -4020,10 +4020,10 @@ fn builtin_lane_width(b: shader_ir.Builtin) -> (shader_ir.Scalar, u32) {
     }
 }
 
-pub fn Ctx.construct_record(mut c: Ctx, sid: shader_ir.StructId) -> Ev {
+pub fn Ctx.construct_record(mut c: Ctx, sid: bgpu.ir.StructId) -> Ev {
     let sd = c.m.structs[sid.index.to_u64()]
     let ty_spv = c.ty_struct_plain(sid)
-    let ty_id = shader_ir.TypeId { index: 0u32 }
+    let ty_id = bgpu.ir.TypeId { index: 0u32 }
     let parts: Vec<u32> = []
     let i = 0u64
     while i < sd.fields.len() {
@@ -4058,21 +4058,21 @@ pub fn Ctx.construct_record(mut c: Ctx, sid: shader_ir.StructId) -> Ev {
     Ev { id, ty: s_ty }
 }
 
-fn find_struct_ty(mut c: Ctx, sid: shader_ir.StructId) -> shader_ir.TypeId {
+fn find_struct_ty(mut c: Ctx, sid: bgpu.ir.StructId) -> bgpu.ir.TypeId {
     let m = c.m
     let i = 0u64
     while i < m.types.len() {
         match m.types[i].kind {
-            .Struct(s2) => if s2 == sid { return shader_ir.TypeId { index: i.to_u32() } },
+            .Struct(s2) => if s2 == sid { return bgpu.ir.TypeId { index: i.to_u32() } },
             _ => {}
         }
         i += 1u64
     }
     c.err("spirv: no IR type for struct in entry construction".clone())
-    shader_ir.TypeId { index: 0u32 }
+    bgpu.ir.TypeId { index: 0u32 }
 }
 
-pub fn Ctx.construct_varying_fs(mut c: Ctx, sid: shader_ir.StructId) -> Ev {
+pub fn Ctx.construct_varying_fs(mut c: Ctx, sid: bgpu.ir.StructId) -> Ev {
     let sd = c.m.structs[sid.index.to_u64()]
     let ty_spv = c.ty_struct_plain(sid)
     let parts: Vec<u32> = []
@@ -4139,7 +4139,7 @@ pub fn Ctx.construct_varying_fs(mut c: Ctx, sid: shader_ir.StructId) -> Ev {
 
 // ── Entry Wrapper ─────────────────────────────────────────────────────────────
 
-pub fn emit_wrapper(mut c: Ctx, ei: u32, stage: shader_ir.Stage) {
+pub fn emit_wrapper(mut c: Ctx, ei: u32, stage: bgpu.ir.Stage) {
     let e = c.m.entries[ei.to_u64()]
     let f = c.m.funcs[e.func.index.to_u64()]
     let entry_spv = c.func_spv[e.func.index.to_u64()]
@@ -4204,7 +4204,7 @@ pub fn emit_wrapper(mut c: Ctx, ei: u32, stage: shader_ir.Stage) {
     let _ = entry_name
 }
 
-fn wrapper_entry_name(stage: shader_ir.Stage) -> str {
+fn wrapper_entry_name(stage: bgpu.ir.Stage) -> str {
     match stage {
         .Vertex => "vs_main".clone()
         .Fragment => "fs_main".clone()
@@ -4212,7 +4212,7 @@ fn wrapper_entry_name(stage: shader_ir.Stage) -> str {
     }
 }
 
-fn wrapper_model(stage: shader_ir.Stage) -> u32 {
+fn wrapper_model(stage: bgpu.ir.Stage) -> u32 {
     match stage {
         .Vertex => 0u32
         .Fragment => 4u32
@@ -4220,7 +4220,7 @@ fn wrapper_model(stage: shader_ir.Stage) -> u32 {
     }
 }
 
-pub fn emit_wrapper_stores(mut c: Ctx, e: shader_ir.EntryPoint, f: shader_ir.Function, stage: shader_ir.Stage, res_id: u32, result_ty: shader_ir.TypeId) {
+pub fn emit_wrapper_stores(mut c: Ctx, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function, stage: bgpu.ir.Stage, res_id: u32, result_ty: bgpu.ir.TypeId) {
     match type_struct_sid(c.m, result_ty) {
         .Some(sid) => {
             let sd = c.m.structs[sid.index.to_u64()]
@@ -4341,13 +4341,13 @@ pub fn emit_wrapper_stores(mut c: Ctx, e: shader_ir.EntryPoint, f: shader_ir.Fun
 
 // ── Driver ────────────────────────────────────────────────────────────────────
 
-fn emit_spirv_impl(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (Vec<u32>, Vec<shader_ir.Diagnostic>) {
+fn emit_spirv_impl(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) -> (Vec<u32>, Vec<bgpu.ir.Diagnostic>) {
     let _ = abi
-    let diags: Vec<shader_ir.Diagnostic> = []
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let ei = match find_entry(m, stage) {
         .Some(i) => i,
         .None => {
-            diags.push(shader_ir.diag_err("spirv: no entry point for the requested stage".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv: no entry point for the requested stage".clone(), bgpu.ir.Span {}))
             return (Vec.new<u32>(), diags)
         }
     }
@@ -4492,7 +4492,7 @@ fn emit_spirv_impl(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.H
     (words, c.diags.clone())
 }
 
-fn has_errors(diags: Vec<shader_ir.Diagnostic>) -> bool {
+fn has_errors(diags: Vec<bgpu.ir.Diagnostic>) -> bool {
     for d in diags {
         if d.severity == .Error { return true }
     }
@@ -4504,7 +4504,7 @@ fn has_errors(diags: Vec<shader_ir.Diagnostic>) -> bool {
 /// are empty (fail-closed). `abi` is accepted for API symmetry with the other backends;
 /// Vulkan SPIR-V always uses the zero-to-one depth convention, so the profile does not
 /// change the emitted binary.
-pub fn emit_spirv(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (Vec<u32>, Vec<shader_ir.Diagnostic>) {
+pub fn emit_spirv(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) -> (Vec<u32>, Vec<bgpu.ir.Diagnostic>) {
     let (words, diags) = emit_spirv_impl(m, stage, abi)
     if has_errors(diags.clone()) {
         return (Vec.new<u32>(), diags)
@@ -4515,10 +4515,10 @@ pub fn emit_spirv(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.Ho
 /// Emit every stage present in `m` as a `SpirvBundle` (vertex/fragment/compute).
 /// Stages without an entry point are left empty; a stage that fails to emit contributes
 /// diagnostics and an empty word list.
-pub fn emit_spirv_all(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (SpirvBundle, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn emit_spirv_all(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (SpirvBundle, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let bundle = SpirvBundle {}
-    let stages: Vec<shader_ir.Stage> = [shader_ir.Stage.Vertex, shader_ir.Stage.Fragment, shader_ir.Stage.Compute].to_vec()
+    let stages: Vec<bgpu.ir.Stage> = [bgpu.ir.Stage.Vertex, bgpu.ir.Stage.Fragment, bgpu.ir.Stage.Compute].to_vec()
     let si = 0u64
     while si < stages.len() {
         let st = stages[si]
@@ -4619,28 +4619,28 @@ fn v_name_words(words: [u32], start: u64, wc: u64) -> u64 {
 /// define-before-use (single forward pass, labels and entry-point targets exempt),
 /// branch-target-is-label, merge-before-conditional-branch, and function terminators.
 /// Returns an empty diagnostic list for a structurally valid module.
-pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn spirv_verify(words: [u32]) -> Vec<bgpu.ir.Diagnostic> {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let n = words.len()
     if n < 5u64 {
-        diags.push(shader_ir.diag_err("spirv_verify: module shorter than the 5-word header".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: module shorter than the 5-word header".clone(), bgpu.ir.Span {}))
         return diags
     }
     if words[0u64] != 0x07230203u32 {
-        diags.push(shader_ir.diag_err("spirv_verify: bad magic number".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: bad magic number".clone(), bgpu.ir.Span {}))
         return diags
     }
     if words[1u64] != 0x00010300u32 {
-        diags.push(shader_ir.diag_err("spirv_verify: expected SPIR-V version 1.3 (0x00010300)".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: expected SPIR-V version 1.3 (0x00010300)".clone(), bgpu.ir.Span {}))
         return diags
     }
     let bound = words[3u64]
     if bound == 0u32 {
-        diags.push(shader_ir.diag_err("spirv_verify: bound is zero".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: bound is zero".clone(), bgpu.ir.Span {}))
         return diags
     }
     if bound > 4000000u32 {
-        diags.push(shader_ir.diag_err("spirv_verify: bound is unreasonably large".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: bound is unreasonably large".clone(), bgpu.ir.Span {}))
         return diags
     }
     let defined = Vec.filled<bool>(bound.to_u64(), false)
@@ -4662,32 +4662,32 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
         let wc = (first >> 16u32).to_u64()
         let op = first & 65535u32
         if wc == 0u64 {
-            diags.push(shader_ir.diag_err("spirv_verify: zero word count at word ${fmt_u64(i)}".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: zero word count at word ${fmt_u64(i)}".clone(), bgpu.ir.Span {}))
             break
         }
         if i + wc > n {
-            diags.push(shader_ir.diag_err("spirv_verify: truncated instruction at word ${fmt_u64(i)}".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: truncated instruction at word ${fmt_u64(i)}".clone(), bgpu.ir.Span {}))
             break
         }
         // Section ordering (coarse; function bodies are rank 9).
         let rank = v_section_rank(op, in_func)
         if !in_func && rank < prev_rank {
-            diags.push(shader_ir.diag_err("spirv_verify: section ordering violated by opcode ${fmt_u32(op)} at word ${fmt_u64(i)}".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: section ordering violated by opcode ${fmt_u32(op)} at word ${fmt_u64(i)}".clone(), bgpu.ir.Span {}))
         }
         if !in_func && rank > prev_rank { prev_rank = rank }
         if in_func && op != OP_VARIABLE {
             if op != OP_FUNCTION_END && rank < 9u32 && !(op >= 19u32 && op <= 46u32) && op != 59u32 {
                 // Instructions inside a function must not be module-level declarations.
                 if v_is_module_op(op) {
-                    diags.push(shader_ir.diag_err("spirv_verify: module-level opcode ${fmt_u32(op)} inside a function".clone(), shader_ir.Span {}))
+                    diags.push(bgpu.ir.diag_err("spirv_verify: module-level opcode ${fmt_u32(op)} inside a function".clone(), bgpu.ir.Span {}))
                 }
             }
         }
         if block_terminated && op != OP_LABEL && op != OP_FUNCTION_END {
-            diags.push(shader_ir.diag_err("spirv_verify: instruction after block terminator at word ${fmt_u64(i)}".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: instruction after block terminator at word ${fmt_u64(i)}".clone(), bgpu.ir.Span {}))
         }
         if in_func && op == OP_BRANCH_COND && !block_has_merge {
-            diags.push(shader_ir.diag_err("spirv_verify: OpBranchConditional without a preceding merge instruction at word ${fmt_u64(i)}".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: OpBranchConditional without a preceding merge instruction at word ${fmt_u64(i)}".clone(), bgpu.ir.Span {}))
         }
         let info = v_classify(words, i, wc, op)
         // Capability / memory model / entry point bookkeeping.
@@ -4709,9 +4709,9 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
         if info.result != 0u32 {
             let r = info.result
             if r >= bound {
-                diags.push(shader_ir.diag_err("spirv_verify: result id ${fmt_u32(r)} is not below the bound".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: result id ${fmt_u32(r)} is not below the bound".clone(), bgpu.ir.Span {}))
             } else if defined[r.to_u64()] {
-                diags.push(shader_ir.diag_err("spirv_verify: id ${fmt_u32(r)} is defined more than once".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: id ${fmt_u32(r)} is defined more than once".clone(), bgpu.ir.Span {}))
             } else {
                 defined[r.to_u64()] = true
                 if info.is_label { is_label[r.to_u64()] = true }
@@ -4720,19 +4720,19 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
         // Operand id checks.
         for id in info.chk.clone() {
             if id >= bound {
-                diags.push(shader_ir.diag_err("spirv_verify: operand id ${fmt_u32(id)} is not below the bound".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: operand id ${fmt_u32(id)} is not below the bound".clone(), bgpu.ir.Span {}))
             } else if !defined[id.to_u64()] {
-                diags.push(shader_ir.diag_err("spirv_verify: id ${fmt_u32(id)} is used before it is defined".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: id ${fmt_u32(id)} is used before it is defined".clone(), bgpu.ir.Span {}))
             }
         }
         for id in info.ex.clone() {
             if id >= bound {
-                diags.push(shader_ir.diag_err("spirv_verify: operand id ${fmt_u32(id)} is not below the bound".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: operand id ${fmt_u32(id)} is not below the bound".clone(), bgpu.ir.Span {}))
             }
         }
         for id in info.lab.clone() {
             if id >= bound {
-                diags.push(shader_ir.diag_err("spirv_verify: branch target id ${fmt_u32(id)} is not below the bound".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: branch target id ${fmt_u32(id)} is not below the bound".clone(), bgpu.ir.Span {}))
             } else {
                 branch_targets.push(id)
             }
@@ -4756,7 +4756,7 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
         }
         if op == OP_FUNCTION_END {
             if !func_last_term {
-                diags.push(shader_ir.diag_err("spirv_verify: function does not end with a terminator (OpReturn/OpKill/OpUnreachable)".clone(), shader_ir.Span {}))
+                diags.push(bgpu.ir.diag_err("spirv_verify: function does not end with a terminator (OpReturn/OpKill/OpUnreachable)".clone(), bgpu.ir.Span {}))
             }
             in_func = false
             block_terminated = false
@@ -4764,13 +4764,13 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
         i += wc
     }
     if !seen_cap_shader {
-        diags.push(shader_ir.diag_err("spirv_verify: OpCapability Shader is missing".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: OpCapability Shader is missing".clone(), bgpu.ir.Span {}))
     }
     if !seen_mm {
-        diags.push(shader_ir.diag_err("spirv_verify: OpMemoryModel Logical GLSL450 is missing".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: OpMemoryModel Logical GLSL450 is missing".clone(), bgpu.ir.Span {}))
     }
     if entry_count != 1u32 {
-        diags.push(shader_ir.diag_err("spirv_verify: expected exactly one OpEntryPoint, found ${fmt_u32(entry_count)}".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: expected exactly one OpEntryPoint, found ${fmt_u32(entry_count)}".clone(), bgpu.ir.Span {}))
     } else {
         let expect = match entry_model {
             0u32 => "vs_main"
@@ -4779,16 +4779,16 @@ pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic> {
             _ => "",
         }
         if entry_name != expect {
-            diags.push(shader_ir.diag_err("spirv_verify: entry point name '${entry_name}' does not match its execution model".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: entry point name '${entry_name}' does not match its execution model".clone(), bgpu.ir.Span {}))
         }
     }
     for t in branch_targets {
         if t < bound && !is_label[t.to_u64()] {
-            diags.push(shader_ir.diag_err("spirv_verify: branch target id ${fmt_u32(t)} is not an OpLabel".clone(), shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("spirv_verify: branch target id ${fmt_u32(t)} is not an OpLabel".clone(), bgpu.ir.Span {}))
         }
     }
     if in_func {
-        diags.push(shader_ir.diag_err("spirv_verify: module ends inside a function".clone(), shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("spirv_verify: module ends inside a function".clone(), bgpu.ir.Span {}))
     }
     diags
 }

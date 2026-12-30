@@ -3,26 +3,26 @@
 /// `std.json.Cursor` walk of the JSON chunk. Only embedded data is read:
 /// buffer 0 is the BIN chunk and images must come from `bufferView`s;
 /// external URIs produce diagnostics. Malformed input of any kind yields
-/// `shader_ir.Diagnostic`s — this file never traps (every byte read is
+/// `bgpu.ir.Diagnostic`s — this file never traps (every byte read is
 /// bounds-checked, every JSON fetch is caught, counts are sanity-checked
 /// against the actual BIN size before allocation-sized loops run).
-namespace mesh
+namespace bgpu.mesh
 
 // ── Diagnostics ──────────────────────────────────────────────────────────────
 
-fn err_diag(msg: str) -> shader_ir.Diagnostic {
-    shader_ir.Diagnostic { severity: .Error, message: msg.clone(), span: shader_ir.Span {}, notes: [] }
+fn err_diag(msg: str) -> bgpu.ir.Diagnostic {
+    bgpu.ir.Diagnostic { severity: .Error, message: msg.clone(), span: bgpu.ir.Span {}, notes: [] }
 }
 
-fn warn_diag(msg: str) -> shader_ir.Diagnostic {
-    shader_ir.Diagnostic { severity: .Warning, message: msg.clone(), span: shader_ir.Span {}, notes: [] }
+fn warn_diag(msg: str) -> bgpu.ir.Diagnostic {
+    bgpu.ir.Diagnostic { severity: .Warning, message: msg.clone(), span: bgpu.ir.Span {}, notes: [] }
 }
 
-fn push_err(mut diags: Vec<shader_ir.Diagnostic>, msg: str) {
+fn push_err(mut diags: Vec<bgpu.ir.Diagnostic>, msg: str) {
     diags.push(err_diag(msg))
 }
 
-fn push_warn(mut diags: Vec<shader_ir.Diagnostic>, msg: str) {
+fn push_warn(mut diags: Vec<bgpu.ir.Diagnostic>, msg: str) {
     diags.push(warn_diag(msg))
 }
 
@@ -263,7 +263,7 @@ fn read_comp_u64(bin: [u8], off: u64, ctype: u64) -> u64 {
     }
 }
 
-fn acc_count(accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> u64 {
+fn acc_count(accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> u64 {
     if acc_idx >= accs.len() {
         push_err(mut diags, "glb: accessor index out of range")
         return 0u64
@@ -271,8 +271,8 @@ fn acc_count(accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnost
     accs[acc_idx].count
 }
 
-fn decode_vec3(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<gpu.Vec3> {
-    let out: Vec<gpu.Vec3> = []
+fn decode_vec3(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<bgpu.Vec3> {
+    let out: Vec<bgpu.Vec3> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
     let norm = if acc_idx < accs.len() { accs[acc_idx].normalized } else { false }
@@ -285,7 +285,7 @@ fn decode_vec3(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64,
         }
         let o1 = off_or(views, accs, bin.len(), acc_idx, i, 1u64, o0v)
         let o2 = off_or(views, accs, bin.len(), acc_idx, i, 2u64, o0v)
-        out.push(gpu.v3(
+        out.push(bgpu.v3(
             san_f32(read_comp_f64(bin, o0v, ctype, norm)),
             san_f32(read_comp_f64(bin, o1, ctype, norm)),
             san_f32(read_comp_f64(bin, o2, ctype, norm))
@@ -295,7 +295,7 @@ fn decode_vec3(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64,
     out
 }
 
-fn decode_vec2(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<simd<f32, 2>> {
+fn decode_vec2(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<simd<f32, 2>> {
     let out: Vec<simd<f32, 2>> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
@@ -308,7 +308,7 @@ fn decode_vec2(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64,
             break
         }
         let o1 = off_or(views, accs, bin.len(), acc_idx, i, 1u64, o0v)
-        out.push(gpu.v2(
+        out.push(bgpu.v2(
             san_f32(read_comp_f64(bin, o0v, ctype, norm)),
             san_f32(read_comp_f64(bin, o1, ctype, norm))
         ))
@@ -317,7 +317,7 @@ fn decode_vec2(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64,
     out
 }
 
-fn decode_vec4f(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<simd<f32, 4>> {
+fn decode_vec4f(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<simd<f32, 4>> {
     let out: Vec<simd<f32, 4>> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
@@ -332,7 +332,7 @@ fn decode_vec4f(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64
         let o1 = off_or(views, accs, bin.len(), acc_idx, i, 1u64, o0v)
         let o2 = off_or(views, accs, bin.len(), acc_idx, i, 2u64, o0v)
         let o3 = off_or(views, accs, bin.len(), acc_idx, i, 3u64, o0v)
-        out.push(gpu.v4(
+        out.push(bgpu.v4(
             san_f32(read_comp_f64(bin, o0v, ctype, norm)),
             san_f32(read_comp_f64(bin, o1, ctype, norm)),
             san_f32(read_comp_f64(bin, o2, ctype, norm)),
@@ -343,7 +343,7 @@ fn decode_vec4f(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64
     out
 }
 
-fn decode_vec4u(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<[u32; 4]> {
+fn decode_vec4u(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<[u32; 4]> {
     let out: Vec<[u32; 4]> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
@@ -368,7 +368,7 @@ fn decode_vec4u(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64
     out
 }
 
-fn decode_indices(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<u32> {
+fn decode_indices(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<u32> {
     let out: Vec<u32> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
@@ -389,8 +389,8 @@ fn decode_indices(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u
     out
 }
 
-fn decode_mat4s(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<shader_ir.Diagnostic>) -> Vec<scene3d.Mat4> {
-    let out: Vec<scene3d.Mat4> = []
+fn decode_mat4s(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64, mut diags: Vec<bgpu.ir.Diagnostic>) -> Vec<bgpu.scene3d.Mat4> {
+    let out: Vec<bgpu.scene3d.Mat4> = []
     let count = acc_count(accs, acc_idx, mut diags)
     let ctype = if acc_idx < accs.len() { accs[acc_idx].ctype } else { 0u64 }
     if ctype != 5126u64 {
@@ -404,16 +404,16 @@ fn decode_mat4s(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64
             push_err(mut diags, "glb: accessor data out of bounds")
             break
         }
-        let cols: [simd<f32, 4>; 4] = [gpu.v4s(0.0), gpu.v4s(0.0), gpu.v4s(0.0), gpu.v4s(0.0)]
+        let cols: [simd<f32, 4>; 4] = [bgpu.v4s(0.0), bgpu.v4s(0.0), bgpu.v4s(0.0), bgpu.v4s(0.0)]
         for c in 0..4u64 {
             let base = off_or(views, accs, bin.len(), acc_idx, i, c * 4u64, o0v)
             let l0 = san_f32(read_comp_f64(bin, base, 5126u64, false))
             let l1 = san_f32(read_comp_f64(bin, off_or(views, accs, bin.len(), acc_idx, i, c * 4u64 + 1u64, base), 5126u64, false))
             let l2 = san_f32(read_comp_f64(bin, off_or(views, accs, bin.len(), acc_idx, i, c * 4u64 + 2u64, base), 5126u64, false))
             let l3 = san_f32(read_comp_f64(bin, off_or(views, accs, bin.len(), acc_idx, i, c * 4u64 + 3u64, base), 5126u64, false))
-            cols[c] = gpu.v4(l0, l1, l2, l3)
+            cols[c] = bgpu.v4(l0, l1, l2, l3)
         }
-        out.push(scene3d.Mat4 { c: cols })
+        out.push(bgpu.scene3d.Mat4 { c: cols })
         i += 1u64
     }
     out
@@ -421,8 +421,8 @@ fn decode_mat4s(bin: [u8], views: Vec<BufView>, accs: Vec<AccInfo>, acc_idx: u64
 
 // ── Padding helpers ──────────────────────────────────────────────────────────
 
-fn pad_v3(v: Vec<gpu.Vec3>, n: u64, fill: gpu.Vec3) -> Vec<gpu.Vec3> {
-    let out: Vec<gpu.Vec3> = []
+fn pad_v3(v: Vec<bgpu.Vec3>, n: u64, fill: bgpu.Vec3) -> Vec<bgpu.Vec3> {
+    let out: Vec<bgpu.Vec3> = []
     for i in 0..n {
         out.push(if i < v.len() { v[i] } else { fill })
     }
@@ -459,8 +459,8 @@ fn pad_v4u(v: Vec<[u32; 4]>, n: u64, fill: [u32; 4]) -> Vec<[u32; 4]> {
 /// 0). Returns meshes (primitives split into individual `Mesh` values),
 /// materials, embedded images, and diagnostics. Never traps; on malformed
 /// JSON the mesh/material/image results are empty with an error diagnostic.
-pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMaterial>, Vec<GlbImage>, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMaterial>, Vec<GlbImage>, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let meshes_out: Vec<Mesh> = []
     let mats_out: Vec<PbrMaterial> = []
     let images_out: Vec<GlbImage> = []
@@ -565,9 +565,9 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                 mat.roughness = san_f32_or(cur_f64(pbr, "roughnessFactor", 1.0), 1.0)
                 let bc = field_f64s(pbr, "baseColorFactor")
                 if bc.len() >= 4u64 {
-                    mat.base_color = gpu.v4(san_f32(bc[0]), san_f32(bc[1]), san_f32(bc[2]), san_f32(bc[3]))
+                    mat.base_color = bgpu.v4(san_f32(bc[0]), san_f32(bc[1]), san_f32(bc[2]), san_f32(bc[3]))
                 } else if bc.len() >= 3u64 {
-                    mat.base_color = gpu.v4(san_f32(bc[0]), san_f32(bc[1]), san_f32(bc[2]), 1.0)
+                    mat.base_color = bgpu.v4(san_f32(bc[0]), san_f32(bc[1]), san_f32(bc[2]), 1.0)
                 }
                 mat.base_color_tex = tex_index(pbr, "baseColorTexture")
                 mat.metallic_roughness_tex = tex_index(pbr, "metallicRoughnessTexture")
@@ -575,7 +575,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
             mat.normal_tex = tex_index(elv, "normalTexture")
             let ef = field_f64s(elv, "emissiveFactor")
             if ef.len() >= 3u64 {
-                mat.emissive = gpu.v4(san_f32(ef[0]), san_f32(ef[1]), san_f32(ef[2]), 1.0)
+                mat.emissive = bgpu.v4(san_f32(ef[0]), san_f32(ef[1]), san_f32(ef[2]), 1.0)
             }
             mat.emissive_tex = tex_index(elv, "emissiveTexture")
             mat.alpha_cutoff = san_f32_or(cur_f64(elv, "alphaCutoff", 0.0), 0.0)
@@ -653,7 +653,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
             let .Some(elv) = el else { break }
             let joint_nodes = field_i64s(elv, "joints")
             let ibm_opt = cur_opt_u64(elv, "inverseBindMatrices")
-            let ibms: Vec<scene3d.Mat4> = if ibm_opt is .Some(ibm_idx) {
+            let ibms: Vec<bgpu.scene3d.Mat4> = if ibm_opt is .Some(ibm_idx) {
                 decode_mat4s(bindata.view_of(), views, accs, ibm_idx, mut diags)
             } else {
                 []
@@ -666,7 +666,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                 } else {
                     "".clone()
                 }
-                let ibm = if k < ibms.len() { ibms[k] } else { scene3d.Mat4.identity() }
+                let ibm = if k < ibms.len() { ibms[k] } else { bgpu.scene3d.Mat4.identity() }
                 joints.push(Joint { name: jname, bone_index: k.to_u32(), inverse_bind: ibm })
             }
             skins_out.push(joints)
@@ -713,25 +713,25 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                     let nor_opt = cur_opt_u64(attrs, "NORMAL")
                     let has_normal = if nor_opt is .Some(ni) { ni < accs.len() && accs[ni].count > 0u64 } else { false }
                     let normals = if nor_opt is .Some(ni) {
-                        pad_v3(decode_vec3(bindata.view_of(), views, accs, ni, mut diags), vcount, gpu.v3s(0.0))
+                        pad_v3(decode_vec3(bindata.view_of(), views, accs, ni, mut diags), vcount, bgpu.v3s(0.0))
                     } else {
                         []
                     }
 
                     let tan_opt = cur_opt_u64(attrs, "TANGENT")
                     let has_tangent = if tan_opt is .Some(ti) { ti < accs.len() && accs[ti].count > 0u64 } else { false }
-                    let tangents: Vec<gpu.Vec3> = []
+                    let tangents: Vec<bgpu.Vec3> = []
                     let tan_signs: Vec<f32> = []
                     if tan_opt is .Some(ti) {
                         if ti < accs.len() && accs[ti].ty == "VEC4" {
-                            let t4 = pad_v4f(decode_vec4f(bindata.view_of(), views, accs, ti, mut diags), vcount, gpu.v4s(0.0))
+                            let t4 = pad_v4f(decode_vec4f(bindata.view_of(), views, accs, ti, mut diags), vcount, bgpu.v4s(0.0))
                             for vi in 0..vcount {
                                 let tv = t4[vi]
-                                tangents.push(gpu.v3(gpu.x(tv), gpu.y(tv), gpu.z(tv)))
-                                tan_signs.push(if gpu.w(tv) < 0.0 { -1.0 } else { 1.0 })
+                                tangents.push(bgpu.v3(bgpu.x(tv), bgpu.y(tv), bgpu.z(tv)))
+                                tan_signs.push(if bgpu.w(tv) < 0.0 { -1.0 } else { 1.0 })
                             }
                         } else {
-                            let t3 = pad_v3(decode_vec3(bindata.view_of(), views, accs, ti, mut diags), vcount, gpu.v3s(0.0))
+                            let t3 = pad_v3(decode_vec3(bindata.view_of(), views, accs, ti, mut diags), vcount, bgpu.v3s(0.0))
                             for vi in 0..vcount {
                                 tangents.push(t3[vi])
                                 tan_signs.push(1.0)
@@ -741,9 +741,9 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
 
                     let uv_opt = cur_opt_u64(attrs, "TEXCOORD_0")
                     let uvs = if uv_opt is .Some(ui) {
-                        pad_v2(decode_vec2(bindata.view_of(), views, accs, ui, mut diags), vcount, gpu.v2(0.0, 0.0))
+                        pad_v2(decode_vec2(bindata.view_of(), views, accs, ui, mut diags), vcount, bgpu.v2(0.0, 0.0))
                     } else {
-                        pad_v2([], vcount, gpu.v2(0.0, 0.0))
+                        pad_v2([], vcount, bgpu.v2(0.0, 0.0))
                     }
 
                     let joints_opt = cur_opt_u64(attrs, "JOINTS_0")
@@ -762,7 +762,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                         []
                     }
                     let has_weights = weights_opt is .Some(_) && weights_dec.len() > 0u64
-                    let weights_padded = pad_v4f(weights_dec, vcount, gpu.v4(0.0, 0.0, 0.0, 0.0))
+                    let weights_padded = pad_v4f(weights_dec, vcount, bgpu.v4(0.0, 0.0, 0.0, 0.0))
 
                     let idx_opt = cur_opt_u64(prim, "indices")
                     let indices: Vec<u32> = if idx_opt is .Some(ii) {
@@ -787,7 +787,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                     }
 
                     // Bounds from positions (shared by both mesh kinds).
-                    let bounds = scene3d.Aabb.empty()
+                    let bounds = bgpu.scene3d.Aabb.empty()
                     for vi in 0..vcount {
                         bounds = bounds.expand(positions[vi])
                     }
@@ -810,8 +810,8 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                         let skinned_verts: Vec<VertexSkinned> = []
                         let over8 = false
                         for vi in 0..vcount {
-                            let nor0 = if has_normal { normals[vi] } else { gpu.v3s(0.0) }
-                            let tan0 = if has_tangent { tangents[vi] } else { gpu.v3s(0.0) }
+                            let nor0 = if has_normal { normals[vi] } else { bgpu.v3s(0.0) }
+                            let tan0 = if has_tangent { tangents[vi] } else { bgpu.v3s(0.0) }
                             let wsign = if has_tangent { tan_signs[vi] } else { 1.0 }
                             let jj = joints_padded[vi]
                             let (b0, b1, b2, b3) = (jj[0], jj[1], jj[2], jj[3])
@@ -823,11 +823,11 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                             if cb1 > 7u32 { cb1 = 7u32; over8 = true }
                             if cb2 > 7u32 { cb2 = 7u32; over8 = true }
                             if cb3 > 7u32 { cb3 = 7u32; over8 = true }
-                            let wraw = if has_weights { weights_padded[vi] } else { gpu.v4(1.0, 0.0, 0.0, 0.0) }
-                            let w0 = if gpu.x(wraw) > 0.0 { gpu.x(wraw) } else { 0.0 }
-                            let w1 = if gpu.y(wraw) > 0.0 { gpu.y(wraw) } else { 0.0 }
-                            let w2 = if gpu.z(wraw) > 0.0 { gpu.z(wraw) } else { 0.0 }
-                            let w3 = if gpu.w(wraw) > 0.0 { gpu.w(wraw) } else { 0.0 }
+                            let wraw = if has_weights { weights_padded[vi] } else { bgpu.v4(1.0, 0.0, 0.0, 0.0) }
+                            let w0 = if bgpu.x(wraw) > 0.0 { bgpu.x(wraw) } else { 0.0 }
+                            let w1 = if bgpu.y(wraw) > 0.0 { bgpu.y(wraw) } else { 0.0 }
+                            let w2 = if bgpu.z(wraw) > 0.0 { bgpu.z(wraw) } else { 0.0 }
+                            let w3 = if bgpu.w(wraw) > 0.0 { bgpu.w(wraw) } else { 0.0 }
                             let wsum = w0 + w1 + w2 + w3
                             let nw0: f32 = if wsum > 1.0e-6 { w0 / wsum } else { 1.0 }
                             let nw1: f32 = if wsum > 1.0e-6 { w1 / wsum } else { 0.0 }
@@ -839,7 +839,7 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                                 tangent: tan0
                                 uv: uvs[vi]
                                 joints_packed: pack_joints4(cb0, cb1, cb2, cb3)
-                                weights_packed: pack_weights_half4(gpu.v4(nw0, nw1, nw2, nw3))
+                                weights_packed: pack_weights_half4(bgpu.v4(nw0, nw1, nw2, nw3))
                                 pad: std.f32.to_bits(wsign)
                             })
                         }
@@ -887,8 +887,8 @@ pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<Mesh>, Vec<PbrMateri
                     } else {
                         let sverts: Vec<VertexStatic> = []
                         for vi in 0..vcount {
-                            let nor0 = if has_normal { normals[vi] } else { gpu.v3s(0.0) }
-                            let tan0 = if has_tangent { tangents[vi] } else { gpu.v3s(0.0) }
+                            let nor0 = if has_normal { normals[vi] } else { bgpu.v3s(0.0) }
+                            let tan0 = if has_tangent { tangents[vi] } else { bgpu.v3s(0.0) }
                             let wsign = if has_tangent { tan_signs[vi] } else { 1.0 }
                             sverts.push(VertexStatic {
                                 pos: positions[vi]
@@ -941,8 +941,8 @@ fn copy_range(bytes: [u8], start: u64, len_: u64) -> Vec<u8> {
 /// Parse a glTF 2.0 binary (`.glb`) buffer: header (magic/version/length),
 /// then JSON and BIN chunks (unknown chunk types are skipped). Malformed
 /// containers produce diagnostics, never traps.
-pub fn load_glb(bytes: [u8]) -> (Vec<Mesh>, Vec<PbrMaterial>, Vec<GlbImage>, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn load_glb(bytes: [u8]) -> (Vec<Mesh>, Vec<PbrMaterial>, Vec<GlbImage>, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let meshes_out: Vec<Mesh> = []
     let mats_out: Vec<PbrMaterial> = []
     let images_out: Vec<GlbImage> = []

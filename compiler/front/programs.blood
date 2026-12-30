@@ -1,7 +1,7 @@
 /// Which files make a shader: of a heap of them, each file with a stage in it (`/// @vertex`, `/// @fragment`, `/// @compute`)
 /// is a program, and it needs those files whose names it speaks of, and those that they speak of. A file with a stage is
 /// nobody's piece.
-namespace shader_front
+namespace bgpu.front
 
 /// One shader of a heap: `files[0]` is the place of its own file in the heap, the others are those of its pieces.
 pub struct Program { pub files: Vec<u64> }

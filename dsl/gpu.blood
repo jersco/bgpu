@@ -3,14 +3,14 @@
 /// Every item here is an inert stub for `blood check` / `blood test` and a CPU-executable
 /// counterpart of the GPU operation that `pkg/shader` lowers it to. Shader source is written as
 /// ordinary `.blood`; entry points use the Door naming convention (`vs` / `fs` / `cs`) plus the
-/// `/// @vertex`, `/// @fragment` and `/// @compute @gpu.workgroup_size(x, y, z)` doc pragmas.
-namespace gpu
+/// `/// @vertex`, `/// @fragment` and `/// @compute @bgpu.workgroup_size(x, y, z)` doc pragmas.
+namespace bgpu
 
 // ── Attribute stubs ──────────────────────────────────────────────────────────
 // Blood does not typecheck attribute arguments, but the owner of a field's attribute has to be a trait (Blood 0.0.26), so each
 // of these is one that nothing implements: they are only there so that
-// `@gpu.location(0)`, `@gpu.builtin(position)`, `@gpu.interpolate(flat)`, `@gpu.packed(unorm8)`,
-// `@gpu.storage(read_write)`, `@gpu.workgroup` and `@gpu.discard` parse and typecheck.
+// `@bgpu.location(0)`, `@bgpu.builtin(position)`, `@bgpu.interpolate(flat)`, `@bgpu.packed(unorm8)`,
+// `@bgpu.storage(read_write)`, `@bgpu.workgroup` and `@bgpu.discard` parse and typecheck.
 // `pkg/shader` validates the arguments strictly and lowers each attribute.
 
 pub trait location { fn gpu_attribute(v: Self) }
@@ -339,7 +339,7 @@ pub fn yx(v: simd<f32, 4>) -> simd<f32, 2> { v2(y(v), x(v)) }
 /// NB: `x2`/`y2` are **swizzles on `simd<f32, 4>`** returning `simd<f32, 2>` — they are
 /// *not* scalar lane extractors on `simd<f32, 2>` (those are `x`/`y`/`z`/`w` on a 4-vector
 /// and `std.simd.f32x2.lane(v, 0u64)` / `lane(v, 1u64)` on a 2-vector). The shader front-end
-/// must lower `gpu.x2(v)` to the `.xy` swizzle and `gpu.y2(v)` to `.zw`, exactly as here.
+/// must lower `bgpu.x2(v)` to the `.xy` swizzle and `bgpu.y2(v)` to `.zw`, exactly as here.
 pub fn x2(v: simd<f32, 4>) -> simd<f32, 2> { xy(v) }
 /// Alias of `zw` (the `.zw` swizzle): the second 2-vector packed in a 4-vector.
 /// See `x2` for the swizzle-vs-scalar-lane distinction.
@@ -381,7 +381,7 @@ pub fn floor2(v: simd<f32, 2>) -> simd<f32, 2> {
 ///
 /// Blood's `std.f32.fract` is truncation-based (`x - trunc(x)`, Rust-style), so a shader that
 /// writes `std.f32.fract(-0.25)` gets `-0.25` on the CPU where WGSL gives `0.75`. Always use
-/// `gpu.fract` / `gpu.fract2` in shader code.
+/// `bgpu.fract` / `bgpu.fract2` in shader code.
 pub fn fract(x: f32) -> f32 {
     x - std.f32.floor(x)
 }

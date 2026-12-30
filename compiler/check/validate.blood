@@ -1,14 +1,14 @@
 /// Full module validation: call graph + recursion, uniformity, stage legality,
 /// Vein Door ABI, varying linkage, resource bindings, atomics, and storage arrays.
-namespace shader_check
+namespace bgpu.check
 
-pub fn validate_module(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
-    validate_module_with(m, shader_ir.HostAbi.vein_door())
+pub fn validate_module(m: bgpu.ir.Module) -> (bgpu.ir.CallGraph, Vec<bgpu.ir.Diagnostic>) {
+    validate_module_with(m, bgpu.ir.HostAbi.vein_door())
 }
 
-pub fn validate_module_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
+pub fn validate_module_with(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (bgpu.ir.CallGraph, Vec<bgpu.ir.Diagnostic>) {
     let (cg, cg_diags) = build_call_graph(m)
-    let diags = Vec.new<shader_ir.Diagnostic>()
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
     for d in move cg_diags { diags.push(d) }
     if abi.uniform_flow {
         let uni = check_uniformity(m, cg)
@@ -28,7 +28,7 @@ pub fn validate_module_with(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (sha
 
 // ── Type helpers ─────────────────────────────────────────────────────────────
 
-priv fn val_type_is_integer(m: shader_ir.Module, tid: shader_ir.TypeId, depth: u32) -> bool {
+priv fn val_type_is_integer(m: bgpu.ir.Module, tid: bgpu.ir.TypeId, depth: u32) -> bool {
     if depth > 16u32 || tid.index >= m.types.len() { return false }
     match m.types[tid.index].kind {
         .Scalar(.I32) | .Scalar(.U32) => true,
@@ -39,7 +39,7 @@ priv fn val_type_is_integer(m: shader_ir.Module, tid: shader_ir.TypeId, depth: u
     }
 }
 
-priv fn val_type_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+priv fn val_type_is_texture(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> bool {
     if tid.index >= m.types.len() { return false }
     match m.types[tid.index].kind {
         .Texture { .. } => true,
@@ -47,12 +47,12 @@ priv fn val_type_is_texture(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool 
     }
 }
 
-priv fn val_type_eq(m: shader_ir.Module, a: shader_ir.TypeId, b: shader_ir.TypeId) -> bool {
+priv fn val_type_eq(m: bgpu.ir.Module, a: bgpu.ir.TypeId, b: bgpu.ir.TypeId) -> bool {
     if a.index >= m.types.len() || b.index >= m.types.len() { return false }
     m.types[a.index].kind == m.types[b.index].kind
 }
 
-priv fn val_stage_bit(stage: shader_ir.Stage) -> u8 {
+priv fn val_stage_bit(stage: bgpu.ir.Stage) -> u8 {
     match stage {
         .Vertex => 1u8,
         .Fragment => 2u8,
@@ -60,7 +60,7 @@ priv fn val_stage_bit(stage: shader_ir.Stage) -> u8 {
     }
 }
 
-priv fn val_slot_builtin(m: shader_ir.Module, slot: shader_ir.IoSlot) -> Option<shader_ir.Builtin> {
+priv fn val_slot_builtin(m: bgpu.ir.Module, slot: bgpu.ir.IoSlot) -> Option<bgpu.ir.Builtin> {
     match slot.builtin {
         .Some(b) => return .Some(b),
         .None => {}
@@ -81,16 +81,16 @@ priv fn val_slot_builtin(m: shader_ir.Module, slot: shader_ir.IoSlot) -> Option<
 }
 
 priv fn val_check_slot_builtin(
-    m: shader_ir.Module,
-    e: shader_ir.EntryPoint,
-    slot: shader_ir.IoSlot,
+    m: bgpu.ir.Module,
+    e: bgpu.ir.EntryPoint,
+    slot: bgpu.ir.IoSlot,
     is_output: bool,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     match val_slot_builtin(m, slot) {
         .Some(.FragCoord) => {
             if !(e.stage == .Fragment && !is_output) {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "frag_coord (@builtin(frag_coord), FragCoord) is only allowed as a fragment input",
                     e.span,
                 ))
@@ -99,7 +99,7 @@ priv fn val_check_slot_builtin(
         .Some(.Position) => {
             let ok = (e.stage == .Vertex && is_output) || (e.stage == .Fragment && !is_output)
             if !ok {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "position (@builtin(position), Position) is only valid as a vertex output or a fragment input",
                     e.span,
                 ))
@@ -111,7 +111,7 @@ priv fn val_check_slot_builtin(
 
 // ── Entry point checks (vertex position, compute workgroup size) ─────────────
 
-priv fn val_entry_has_position_output(m: shader_ir.Module, e: shader_ir.EntryPoint) -> bool {
+priv fn val_entry_has_position_output(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint) -> bool {
     for slot in e.io.outputs {
         if slot.builtin is .Some(.Position) { return true }
         match slot.source {
@@ -138,12 +138,12 @@ priv fn val_entry_has_position_output(m: shader_ir.Module, e: shader_ir.EntryPoi
     false
 }
 
-priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_entries(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     for e in m.entries {
         match e.stage {
             .Vertex => {
                 if !val_entry_has_position_output(m, e) {
-                    diags.push(shader_ir.diag_err(
+                    diags.push(bgpu.ir.diag_err(
                         "vertex entry `${e.name}` must output @builtin(position)",
                         e.span,
                     ))
@@ -151,8 +151,8 @@ priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
             }
             .Compute => {
                 match e.workgroup {
-                    .None => diags.push(shader_ir.diag_err(
-                        "compute entry `${e.name}` must declare @gpu.workgroup_size(x, y, z)",
+                    .None => diags.push(bgpu.ir.diag_err(
+                        "compute entry `${e.name}` must declare @bgpu.workgroup_size(x, y, z)",
                         e.span,
                     )),
                     .Some(ws) => {
@@ -160,19 +160,19 @@ priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
                         let y = ws[1]
                         let z = ws[2]
                         if x == 0u32 || y == 0u32 || z == 0u32 {
-                            diags.push(shader_ir.diag_err(
-                                "compute entry `${e.name}` has a zero @gpu.workgroup_size dimension (${x}, ${y}, ${z})",
+                            diags.push(bgpu.ir.diag_err(
+                                "compute entry `${e.name}` has a zero @bgpu.workgroup_size dimension (${x}, ${y}, ${z})",
                                 e.span,
                             ))
                         } else {
                             let prod = x.to_u64() * y.to_u64() * z.to_u64()
                             if prod > 256u64 {
-                                diags.push(shader_ir.diag_err(
+                                diags.push(bgpu.ir.diag_err(
                                     "compute entry `${e.name}` workgroup size product $prod exceeds 256",
                                     e.span,
                                 ))
                             } else if prod > 128u64 {
-                                diags.push(shader_ir.diag_warn(
+                                diags.push(bgpu.ir.diag_warn(
                                     "compute entry `${e.name}` workgroup size product $prod exceeds 128 (GLES 3.1 portability)",
                                     e.span,
                                 ))
@@ -184,8 +184,8 @@ priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
             .Fragment => {}
         }
         if e.stage != .Compute && e.workgroup is .Some(_) {
-            diags.push(shader_ir.diag_err(
-                "@gpu.workgroup_size is only valid on compute entries",
+            diags.push(bgpu.ir.diag_err(
+                "@bgpu.workgroup_size is only valid on compute entries",
                 e.span,
             ))
         }
@@ -194,7 +194,7 @@ priv fn val_entries(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
 
 // ── Varying linkage and integer flat interpolation ───────────────────────────
 
-priv fn val_entry_vs_output_struct(m: shader_ir.Module, e: shader_ir.EntryPoint) -> Option<shader_ir.StructId> {
+priv fn val_entry_vs_output_struct(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint) -> Option<bgpu.ir.StructId> {
     if e.io.varyings is .Some(sid) { return .Some(sid) }
     if e.func.index < m.funcs.len() {
         match type_struct(m, m.funcs[e.func.index].result) {
@@ -205,7 +205,7 @@ priv fn val_entry_vs_output_struct(m: shader_ir.Module, e: shader_ir.EntryPoint)
     .None
 }
 
-priv fn val_entry_fs_input_struct(m: shader_ir.Module, e: shader_ir.EntryPoint) -> Option<shader_ir.StructId> {
+priv fn val_entry_fs_input_struct(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint) -> Option<bgpu.ir.StructId> {
     if e.io.varyings is .Some(sid) { return .Some(sid) }
     for slot in e.io.inputs {
         match slot.source {
@@ -252,16 +252,16 @@ priv fn val_entry_fs_input_struct(m: shader_ir.Module, e: shader_ir.EntryPoint) 
 }
 
 priv fn val_check_integer_varying_struct(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if sid.index >= m.structs.len() { return }
     let s = m.structs[sid.index]
     for f in s.fields {
         if f.location is .Some(loc) {
             if val_type_is_integer(m, f.ty, 0u32) && f.interp != .Some(.Flat) {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "integer varying `${f.name}` at @location($loc) in `${s.name}` must carry @interpolate(flat)",
                     f.span,
                 ))
@@ -271,10 +271,10 @@ priv fn val_check_integer_varying_struct(
 }
 
 priv fn val_compare_varyings(
-    m: shader_ir.Module,
-    vs_sid: shader_ir.StructId,
-    fs_sid: shader_ir.StructId,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    m: bgpu.ir.Module,
+    vs_sid: bgpu.ir.StructId,
+    fs_sid: bgpu.ir.StructId,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if vs_sid.index >= m.structs.len() || fs_sid.index >= m.structs.len() { return }
     let vs = m.structs[vs_sid.index]
@@ -287,7 +287,7 @@ priv fn val_compare_varyings(
                     if fl == loc {
                         found = true
                         if !val_type_eq(m, vf.ty, ff.ty) {
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "varying @location($loc) type mismatch: vertex `${vs.name}` field `${vf.name}` differs from fragment `${fs.name}` field `${ff.name}`",
                                 vf.span,
                             ))
@@ -296,7 +296,7 @@ priv fn val_compare_varyings(
                 }
             }
             if !found {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "fragment input struct `${fs.name}` is missing @location($loc) output by vertex output struct `${vs.name}`",
                     vf.span,
                 ))
@@ -312,7 +312,7 @@ priv fn val_compare_varyings(
                 }
             }
             if !found {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "fragment input struct `${fs.name}` reads @location($loc), which vertex output struct `${vs.name}` does not output",
                     ff.span,
                 ))
@@ -321,12 +321,12 @@ priv fn val_compare_varyings(
     }
 }
 
-priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_varyings(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let checked = Vec.filled<bool>(m.structs.len(), false)
     for si in 0..m.structs.len() {
         if m.structs[si].flags.varying && !checked[si] {
             checked[si] = true
-            val_check_integer_varying_struct(m, shader_ir.StructId { index: si.to_u32() }, mut diags)
+            val_check_integer_varying_struct(m, bgpu.ir.StructId { index: si.to_u32() }, mut diags)
         }
     }
     for e in m.entries {
@@ -342,7 +342,7 @@ priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) 
                     for slot in e.io.outputs {
                         if slot.location is .Some(loc) && slot.builtin is .None {
                             if val_type_is_integer(m, slot.ty, 0u32) && slot.interp != .Some(.Flat) {
-                                diags.push(shader_ir.diag_err(
+                                diags.push(bgpu.ir.diag_err(
                                     "integer varying `${slot.name}` at @location($loc) must carry @interpolate(flat)",
                                     e.span,
                                 ))
@@ -363,7 +363,7 @@ priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) 
                     for slot in e.io.inputs {
                         if slot.location is .Some(loc) && slot.builtin is .None {
                             if val_type_is_integer(m, slot.ty, 0u32) && slot.interp != .Some(.Flat) {
-                                diags.push(shader_ir.diag_err(
+                                diags.push(bgpu.ir.diag_err(
                                     "integer varying `${slot.name}` at @location($loc) must carry @interpolate(flat)",
                                     e.span,
                                 ))
@@ -384,7 +384,7 @@ priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) 
                 (.Some(a), .Some(b)) => val_compare_varyings(m, a, b, mut diags),
                 (.None, .Some(b)) => {
                     if b.index < m.structs.len() {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "fragment input struct `${m.structs[b.index].name}` has varyings, but vertex entry `${ve.name}` outputs no varying struct",
                             fe.span,
                         ))
@@ -399,9 +399,9 @@ priv fn val_varyings(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) 
 // ── Door record/shape ABI ────────────────────────────────────────────────────
 
 priv fn val_door_struct_own(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if sid.index >= m.structs.len() { return }
     let s = m.structs[sid.index]
@@ -411,7 +411,7 @@ priv fn val_door_struct_own(
     for f in s.fields {
         if f.builtin is .Some(_) { continue }
         if f.location is .None {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "field `${f.name}` of record/shape struct `${s.name}` has no @location",
                 f.span,
             ))
@@ -419,13 +419,13 @@ priv fn val_door_struct_own(
         }
         let loc = f.location ?? 0u32
         if has_prev && loc <= prev_loc {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "`${f.name}` has @location($loc) but stands after `${prev_name}` with @location($prev_loc) in `${s.name}`: locations must strictly increase",
                 f.span,
             ))
         }
         if loc > 15u32 {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "@location($loc) of `${f.name}` in `${s.name}` is outside 0..=15",
                 f.span,
             ))
@@ -437,10 +437,10 @@ priv fn val_door_struct_own(
 }
 
 priv fn val_door_cross(
-    m: shader_ir.Module,
-    rid: shader_ir.StructId,
-    sid: shader_ir.StructId,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    m: bgpu.ir.Module,
+    rid: bgpu.ir.StructId,
+    sid: bgpu.ir.StructId,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if rid.index >= m.structs.len() || sid.index >= m.structs.len() { return }
     let r = m.structs[rid.index]
@@ -450,7 +450,7 @@ priv fn val_door_cross(
             for sf in s.fields {
                 if sf.location is .Some(sloc) {
                     if rloc == sloc {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "location $rloc is used by both record `${r.name}` and shape `${s.name}`",
                             sf.span,
                         ))
@@ -461,15 +461,15 @@ priv fn val_door_cross(
     }
 }
 
-priv fn val_door(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_door(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let checked = Vec.filled<bool>(m.structs.len(), false)
-    let recs = Vec.new<shader_ir.StructId>()
-    let shps = Vec.new<shader_ir.StructId>()
+    let recs = Vec.new<bgpu.ir.StructId>()
+    let shps = Vec.new<bgpu.ir.StructId>()
     for si in 0..m.structs.len() {
         let any = m.structs[si].flags.record || m.structs[si].flags.shape
         if any {
             checked[si] = true
-            let id = shader_ir.StructId { index: si.to_u32() }
+            let id = bgpu.ir.StructId { index: si.to_u32() }
             if m.structs[si].flags.record { recs.push(id) }
             if m.structs[si].flags.shape { shps.push(id) }
             val_door_struct_own(m, id, mut diags)
@@ -507,13 +507,13 @@ priv fn val_door(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
 
 // ── Resources: textures and duplicate bindings ───────────────────────────────
 
-priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_resources(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi, mut diags: Vec<bgpu.ir.Diagnostic>) {
     // C11: every Uniform/Storage/Handle global needs an explicit @binding.
     for g in m.globals {
         match g.space {
             .Uniform | .Storage | .Handle => {
                 if g.binding is .None {
-                    diags.push(shader_ir.diag_err(
+                    diags.push(bgpu.ir.diag_err(
                         "global `${g.name}` has no @binding",
                         g.span,
                     ))
@@ -529,13 +529,13 @@ priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Ve
             match g.binding {
                 .Some(b) => {
                     if b.binding < abi.texture_binding_min || b.binding > abi.texture_binding_max {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "texture `${g.name}` has @binding(${b.binding}); textures must be bound at @binding(${abi.texture_binding_min}..=${abi.texture_binding_max})",
                             g.span,
                         ))
                     }
                 }
-                .None => diags.push(shader_ir.diag_err(
+                .None => diags.push(bgpu.ir.diag_err(
                     "texture `${g.name}` has no @binding; textures must be bound at @binding(${abi.texture_binding_min}..=${abi.texture_binding_max})",
                     g.span,
                 )),
@@ -543,9 +543,9 @@ priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Ve
         }
     }
     if tex_count > abi.max_textures.to_u64() {
-        diags.push(shader_ir.diag_err(
+        diags.push(bgpu.ir.diag_err(
             "at most ${abi.max_textures} textures are allowed (found $tex_count)",
-            shader_ir.Span {},
+            bgpu.ir.Span {},
         ))
     }
     let keys = Vec.new<u64>()
@@ -559,7 +559,7 @@ priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Ve
             }
             if found < keys.len() {
                 let prev = names[found]
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "duplicate @group(${b.group}) @binding(${b.binding}): `${g.name}` and `$prev` share a binding",
                     g.span,
                 ))
@@ -573,7 +573,7 @@ priv fn val_resources(m: shader_ir.Module, abi: shader_ir.HostAbi, mut diags: Ve
 
 // ── ABI struct layouts (C1–C4 diagnostics fire during validation) ───────────
 
-priv fn val_abi_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, space: shader_ir.Space) -> shader_ir.LayoutRule {
+priv fn val_abi_effective_rule(m: bgpu.ir.Module, sid: bgpu.ir.StructId, space: bgpu.ir.Space) -> bgpu.ir.LayoutRule {
     if sid.index >= m.structs.len() { return .Std140 }
     let declared = m.structs[sid.index].rule
     if declared != .Natural { return declared }
@@ -583,7 +583,7 @@ priv fn val_abi_effective_rule(m: shader_ir.Module, sid: shader_ir.StructId, spa
     }
 }
 
-priv fn val_abi_layouts(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_abi_layouts(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let checked = Vec.filled<bool>(m.structs.len(), false)
     for g in m.globals {
         match g.space {
@@ -607,14 +607,14 @@ priv fn val_abi_layouts(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic
 
 // ── Switch default case (WGSL requires one; validator enforces it) ──────────
 
-priv fn val_switch_block(m: shader_ir.Module, b: shader_ir.BlockId, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_switch_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut diags: Vec<bgpu.ir.Diagnostic>) {
     if b.index >= m.blocks.len() { return }
     for s in m.blocks[b.index].stmts {
         val_switch_stmt(m, s, mut diags)
     }
 }
 
-priv fn val_switch_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_switch_stmt(m: bgpu.ir.Module, sid: bgpu.ir.StmtId, mut diags: Vec<bgpu.ir.Diagnostic>) {
     if sid.index >= m.stmts.len() { return }
     let span = m.stmts[sid.index].span
     match m.stmts[sid.index].kind {
@@ -634,7 +634,7 @@ priv fn val_switch_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut diags: V
                 if c.is_default { has_default = true }
             }
             if !has_default {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "switch statement has no default case",
                     span,
                 ))
@@ -647,7 +647,7 @@ priv fn val_switch_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut diags: V
     }
 }
 
-priv fn val_switch_defaults(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_switch_defaults(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     for f in m.funcs {
         val_switch_block(m, f.body, mut diags)
     }
@@ -655,7 +655,7 @@ priv fn val_switch_defaults(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagno
 
 // ── Stage legality ───────────────────────────────────────────────────────────
 
-priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_stages(m: bgpu.ir.Module, cg: bgpu.ir.CallGraph, mut diags: Vec<bgpu.ir.Diagnostic>) {
     let n = m.funcs.len()
     let masks = Vec.filled<u8>(n, 0u8)
     for fi in 0..n {
@@ -692,7 +692,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
         if e.stage != .Fragment {
             for slot in e.io.inputs {
                 match slot.builtin {
-                    .Some(.FrontFacing) => diags.push(shader_ir.diag_err(
+                    .Some(.FrontFacing) => diags.push(bgpu.ir.diag_err(
                         "front_facing is only allowed in fragment shaders",
                         e.span,
                     )),
@@ -701,7 +701,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
             }
             for slot in e.io.outputs {
                 match slot.builtin {
-                    .Some(.FrontFacing) => diags.push(shader_ir.diag_err(
+                    .Some(.FrontFacing) => diags.push(bgpu.ir.diag_err(
                         "front_facing is only allowed in fragment shaders",
                         e.span,
                     )),
@@ -726,7 +726,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
         let out = ExprScan {}
         scan_block(m, m.funcs[fi].body, mut out)
         if out.discards.len() > 0u64 && (mk & 5u8) != 0u8 {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "discard is only allowed in fragment shaders",
                 out.discards[0],
             ))
@@ -736,7 +736,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
                 .Dpdx | .Dpdy | .Fwidth => {
                     if (mk & 5u8) != 0u8 {
                         let nm = flow_intrinsic_name(site.which)
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "`$nm` is only allowed in fragment shaders",
                             site.span,
                         ))
@@ -746,7 +746,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
                 | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr | .AtomicXor | .AtomicExchange | .AtomicCas => {
                     if (mk & 3u8) != 0u8 {
                         let nm = if is_atomic_intrinsic(site.which) { "atomic operation" } else { flow_intrinsic_name(site.which) }
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "`$nm` is only allowed in compute shaders",
                             site.span,
                         ))
@@ -759,7 +759,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
             match b {
                 .FrontFacing => {
                     if (mk & 5u8) != 0u8 {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "front_facing is only allowed in fragment shaders",
                             m.funcs[fi].span,
                         ))
@@ -767,7 +767,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
                 }
                 .FragCoord => {
                     if (mk & 5u8) != 0u8 {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "frag_coord (@builtin(frag_coord), FragCoord) is only allowed as a fragment input",
                             m.funcs[fi].span,
                         ))
@@ -775,7 +775,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
                 }
                 .Position => {
                     if (mk & 4u8) != 0u8 {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "position (@builtin(position), Position) is only valid as a vertex output or a fragment input",
                             m.funcs[fi].span,
                         ))
@@ -790,7 +790,7 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
                     .Workgroup => {
                         if (mk & 3u8) != 0u8 {
                             let nm = m.globals[g.index].name
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "workgroup memory `$nm` is only allowed in compute shaders",
                                 m.funcs[fi].span,
                             ))
@@ -805,15 +805,15 @@ priv fn val_stages(m: shader_ir.Module, cg: shader_ir.CallGraph, mut diags: Vec<
 
 // ── Atomics and runtime-sized arrays ─────────────────────────────────────────
 
-priv fn val_atomics(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_atomics(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     for ti in 0..m.types.len() {
         match m.types[ti].kind {
             .Atomic(lane) => {
                 match lane {
                     .U32 | .I32 => {}
-                    _ => diags.push(shader_ir.diag_err(
+                    _ => diags.push(bgpu.ir.diag_err(
                         "atomics must be 32-bit (u32 or i32)",
-                        shader_ir.Span {},
+                        bgpu.ir.Span {},
                     )),
                 }
             }
@@ -822,7 +822,7 @@ priv fn val_atomics(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
     }
 }
 
-priv fn val_runtime_arrays(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnostic>) {
+priv fn val_runtime_arrays(m: bgpu.ir.Module, mut diags: Vec<bgpu.ir.Diagnostic>) {
     for si in 0..m.structs.len() {
         let s = m.structs[si]
         let n = s.fields.len()
@@ -833,12 +833,12 @@ priv fn val_runtime_arrays(m: shader_ir.Module, mut diags: Vec<shader_ir.Diagnos
                 .Array { len, .. } => {
                     if len is .None {
                         if i + 1u64 != n {
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "runtime-sized array field `${f.name}` must be the last field of a storage struct",
                                 f.span,
                             ))
                         } else if s.rule != .Std430 {
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "runtime-sized array field `${f.name}` is only allowed as the last field of a std430 storage struct",
                                 f.span,
                             ))

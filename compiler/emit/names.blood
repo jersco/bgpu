@@ -1,6 +1,6 @@
 /// Shared naming, literal formatting, reachability and ordering helpers for every shader backend.
 /// Pure Blood, zero external dependencies (`caps: []`).
-namespace shader_emit
+namespace bgpu.emit
 
 // ── Backend Targets & Keyword Mangling ───────────────────────────────────────
 
@@ -242,10 +242,10 @@ priv fn s_push_byte(mut s: str, b: u8) {
     s.push_byte(b)
 }
 
-// ── Reachability (standalone from shader_ir.Module) ──────────────────────────
+// ── Reachability (standalone from bgpu.ir.Module) ──────────────────────────
 
 /// Mark a type (and any nested struct/array element types) reachable.
-pub fn mark_type(m: shader_ir.Module, ty: shader_ir.TypeId, mut needs: shader_ir.Needs) {
+pub fn mark_type(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, mut needs: bgpu.ir.Needs) {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Struct(sid) => {
@@ -261,7 +261,7 @@ pub fn mark_type(m: shader_ir.Module, ty: shader_ir.TypeId, mut needs: shader_ir
     }
 }
 
-pub fn mark_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut needs: shader_ir.Needs) {
+pub fn mark_expr(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut needs: bgpu.ir.Needs) {
     let ex = m.exprs[e.index.to_u64()]
     mark_type(m, ex.ty, mut needs)
     match ex.kind {
@@ -318,14 +318,14 @@ pub fn mark_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut needs: shader_ir.
     }
 }
 
-pub fn mark_block(m: shader_ir.Module, b: shader_ir.BlockId, mut needs: shader_ir.Needs) {
+pub fn mark_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut needs: bgpu.ir.Needs) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts {
         mark_stmt(m, s, mut needs)
     }
 }
 
-pub fn mark_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut needs: shader_ir.Needs) {
+pub fn mark_stmt(m: bgpu.ir.Module, s: bgpu.ir.StmtId, mut needs: bgpu.ir.Needs) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -371,7 +371,7 @@ pub fn mark_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut needs: shader_ir.
 /// LocalId resolution convention: the first `params.len()` local ids are the function's
 /// parameters (when `locals` does not mirror them); otherwise ids index `locals` directly
 /// (with params optionally appended). `local_ty` supports both layouts.
-pub fn local_ty(f: shader_ir.Function, id: shader_ir.LocalId) -> shader_ir.TypeId {
+pub fn local_ty(f: bgpu.ir.Function, id: bgpu.ir.LocalId) -> bgpu.ir.TypeId {
     let i = id.index.to_u64()
     let p = f.params.len()
     if locals_mirror_params(f) {
@@ -386,7 +386,7 @@ pub fn local_ty(f: shader_ir.Function, id: shader_ir.LocalId) -> shader_ir.TypeI
     f.params[0].ty
 }
 
-pub fn local_name_raw(f: shader_ir.Function, id: shader_ir.LocalId) -> str {
+pub fn local_name_raw(f: bgpu.ir.Function, id: bgpu.ir.LocalId) -> str {
     let i = id.index.to_u64()
     let p = f.params.len()
     if locals_mirror_params(f) {
@@ -403,7 +403,7 @@ pub fn local_name_raw(f: shader_ir.Function, id: shader_ir.LocalId) -> str {
 
 /// Whether `fn.locals` starts with copies of the parameters (some lowerings store params
 /// in the unified local table; others keep only non-parameter locals there).
-pub fn locals_mirror_params(f: shader_ir.Function) -> bool {
+pub fn locals_mirror_params(f: bgpu.ir.Function) -> bool {
     let p = f.params.len()
     if p == 0 || f.locals.len() < p { return false }
     for k in 0..p {
@@ -415,7 +415,7 @@ pub fn locals_mirror_params(f: shader_ir.Function) -> bool {
 }
 
 /// Whether `id` refers to a parameter of `f`, and its parameter index.
-pub fn param_index_of(f: shader_ir.Function, id: shader_ir.LocalId) -> Option<u32> {
+pub fn param_index_of(f: bgpu.ir.Function, id: bgpu.ir.LocalId) -> Option<u32> {
     let i = id.index.to_u64()
     let p = f.params.len()
     if locals_mirror_params(f) {
@@ -426,14 +426,14 @@ pub fn param_index_of(f: shader_ir.Function, id: shader_ir.LocalId) -> Option<u3
     .None
 }
 
-pub fn mark_local_ty(m: shader_ir.Module, local: shader_ir.LocalId, mut needs: shader_ir.Needs) {
+pub fn mark_local_ty(m: bgpu.ir.Module, local: bgpu.ir.LocalId, mut needs: bgpu.ir.Needs) {
     // Local types are marked by mark_func from the owning function's tables.
     let _ = m
     let _ = local
     let _ = needs
 }
 
-pub fn mark_func(m: shader_ir.Module, fid: shader_ir.FuncId, mut needs: shader_ir.Needs) {
+pub fn mark_func(m: bgpu.ir.Module, fid: bgpu.ir.FuncId, mut needs: bgpu.ir.Needs) {
     let fi = fid.index.to_u64()
     if needs.funcs[fi] { return }
     needs.funcs[fi] = true
@@ -445,8 +445,8 @@ pub fn mark_func(m: shader_ir.Module, fid: shader_ir.FuncId, mut needs: shader_i
 }
 
 /// Transitive reachable functions, globals, consts, and structs from `entry`.
-pub fn compute_reachable(m: shader_ir.Module, entry: shader_ir.FuncId) -> shader_ir.Needs {
-    let needs = shader_ir.Needs {
+pub fn compute_reachable(m: bgpu.ir.Module, entry: bgpu.ir.FuncId) -> bgpu.ir.Needs {
+    let needs = bgpu.ir.Needs {
         funcs: Vec.filled<bool>(m.funcs.len(), false),
         globals: Vec.filled<bool>(m.globals.len(), false),
         consts: Vec.filled<bool>(m.consts.len(), false),
@@ -459,33 +459,33 @@ pub fn compute_reachable(m: shader_ir.Module, entry: shader_ir.FuncId) -> shader
 /// Per-function transitive reachability: entry `i` is `compute_reachable(m, FuncId { i })`.
 /// `compute_func_globals(m)[i].globals` is exactly the set of globals helper `i` needs
 /// threaded to it (MSL) and `compute_func_globals(m)[i].funcs` its transitive callees.
-pub fn compute_func_globals(m: shader_ir.Module) -> Vec<shader_ir.Needs> {
-    let out: Vec<shader_ir.Needs> = []
+pub fn compute_func_globals(m: bgpu.ir.Module) -> Vec<bgpu.ir.Needs> {
+    let out: Vec<bgpu.ir.Needs> = []
     for i in 0..m.funcs.len() {
-        out.push(compute_reachable(m, shader_ir.FuncId { index: i.to_u32() }))
+        out.push(compute_reachable(m, bgpu.ir.FuncId { index: i.to_u32() }))
     }
     out
 }
 
 /// All function indices directly called from an expression (deduplicated, discovery order).
-pub fn direct_callees(m: shader_ir.Module, f: shader_ir.Function) -> Vec<u32> {
+pub fn direct_callees(m: bgpu.ir.Module, f: bgpu.ir.Function) -> Vec<u32> {
     let out: Vec<u32> = []
     collect_calls_block(m, f.body, mut out)
     out
 }
 
-fn push_callee(mut out: Vec<u32>, fid: shader_ir.FuncId) {
+fn push_callee(mut out: Vec<u32>, fid: bgpu.ir.FuncId) {
     let idx = fid.index
     for x in out { if x == idx { return } }
     out.push(idx)
 }
 
-pub fn collect_calls_block(m: shader_ir.Module, b: shader_ir.BlockId, mut out: Vec<u32>) {
+pub fn collect_calls_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut out: Vec<u32>) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts { collect_calls_stmt(m, s, mut out) }
 }
 
-pub fn collect_calls_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut out: Vec<u32>) {
+pub fn collect_calls_stmt(m: bgpu.ir.Module, s: bgpu.ir.StmtId, mut out: Vec<u32>) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local: _, init } => collect_calls_expr(m, init, mut out)
@@ -523,7 +523,7 @@ pub fn collect_calls_stmt(m: shader_ir.Module, s: shader_ir.StmtId, mut out: Vec
     }
 }
 
-pub fn collect_calls_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut out: Vec<u32>) {
+pub fn collect_calls_expr(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut out: Vec<u32>) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(_) | .Local(_) | .Global(_) | .Const(_) | .Zero => {}
@@ -558,7 +558,7 @@ pub fn collect_calls_expr(m: shader_ir.Module, e: shader_ir.ExprId, mut out: Vec
 }
 
 /// Reverse-topological order (callees before callers) of all reachable functions.
-pub fn func_order(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32> {
+pub fn func_order(m: bgpu.ir.Module, needs: bgpu.ir.Needs) -> Vec<u32> {
     let state = Vec.filled<u8>(m.funcs.len(), 0u8)
     let order: Vec<u32> = []
     for i in 0..m.funcs.len() {
@@ -567,7 +567,7 @@ pub fn func_order(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32> {
     order
 }
 
-fn visit_func(m: shader_ir.Module, fi: u32, mut state: Vec<u8>, mut order: Vec<u32>) {
+fn visit_func(m: bgpu.ir.Module, fi: u32, mut state: Vec<u8>, mut order: Vec<u32>) {
     let i = fi.to_u64()
     if state[i] != 0u8 { return }
     state[i] = 1u8
@@ -580,7 +580,7 @@ fn visit_func(m: shader_ir.Module, fi: u32, mut state: Vec<u8>, mut order: Vec<u
 }
 
 /// Indices of globals reachable through `needs`, in ascending module order.
-pub fn needed_global_ids(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32> {
+pub fn needed_global_ids(m: bgpu.ir.Module, needs: bgpu.ir.Needs) -> Vec<u32> {
     let out: Vec<u32> = []
     for i in 0..m.globals.len() {
         if needs.globals[i] { out.push(i.to_u32()) }
@@ -589,7 +589,7 @@ pub fn needed_global_ids(m: shader_ir.Module, needs: shader_ir.Needs) -> Vec<u32
 }
 
 /// Find the first entry point matching `stage`.
-pub fn find_entry(m: shader_ir.Module, stage: shader_ir.Stage) -> Option<u32> {
+pub fn find_entry(m: bgpu.ir.Module, stage: bgpu.ir.Stage) -> Option<u32> {
     for i in 0..m.entries.len() {
         if m.entries[i].stage == stage { return .Some(i.to_u32()) }
     }
@@ -597,7 +597,7 @@ pub fn find_entry(m: shader_ir.Module, stage: shader_ir.Stage) -> Option<u32> {
 }
 
 /// Whether expression `e` (an lvalue candidate) is a direct alias of a by-ref parameter.
-pub fn is_var_or_member(e: shader_ir.Expr) -> bool {
+pub fn is_var_or_member(e: bgpu.ir.Expr) -> bool {
     match e.kind {
         .Local(_) | .Index { .. } | .Field { .. } => true
         _ => false,

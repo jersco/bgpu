@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 /// 1D blend space over an arbitrary `Blend + Copy` pose payload: sorted
 /// ascending `points` (e.g. speed values) with one pose per point.

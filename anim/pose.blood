@@ -1,4 +1,4 @@
-namespace anim
+namespace bgpu.anim
 
 /// Complete per-character animation state in one `Copy` value: skeletal pose,
 /// surface FX payload and morph weights, blended together by the `Blend`

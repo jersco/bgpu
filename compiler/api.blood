@@ -3,7 +3,7 @@
 namespace bgpu
 
 pub struct CompiledShader {
-    pub module: shader_ir.Module
+    pub module: bgpu.ir.Module
     pub glsl_vertex: str = ""
     pub glsl_fragment: str = ""
     pub glsl_compute: str = ""
@@ -15,35 +15,35 @@ pub struct CompiledShader {
     pub hlsl_vertex: str = ""
     pub hlsl_fragment: str = ""
     pub hlsl_compute: str = ""
-    pub bindings: shader_ir.BindingTable = shader_ir.BindingTable { entries: [] }
-    pub diagnostics: Vec<shader_ir.Diagnostic> = []
+    pub bindings: bgpu.ir.BindingTable = bgpu.ir.BindingTable { entries: [] }
+    pub diagnostics: Vec<bgpu.ir.Diagnostic> = []
 }
 
-pub fn has_errors(diags: [shader_ir.Diagnostic]) -> bool {
+pub fn has_errors(diags: [bgpu.ir.Diagnostic]) -> bool {
     for d in diags {
         if d.severity == .Error { return true }
     }
     false
 }
 
-/// Compile pure-Blood shader source files using a generic or custom [[shader_ir.HostAbi]].
-/// Defaults to [[shader_ir.HostAbi.generic]] — zero host-specific slot remapping or naming.
+/// Compile pure-Blood shader source files using a generic or custom [[bgpu.ir.HostAbi]].
+/// Defaults to [[bgpu.ir.HostAbi.generic]] — zero host-specific slot remapping or naming.
 pub fn compile(
-    files: Vec<shader_front.SourceFile>,
-    abi: shader_ir.HostAbi = shader_ir.HostAbi.generic(),
+    files: Vec<bgpu.front.SourceFile>,
+    abi: bgpu.ir.HostAbi = bgpu.ir.HostAbi.generic(),
 ) -> CompiledShader {
-    let (m, front_diags) = shader_front.parse_and_lower(files)
-    let diags: Vec<shader_ir.Diagnostic> = []
+    let (m, front_diags) = bgpu.front.parse_and_lower(files)
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     for d in move front_diags { diags.push(move d) }
     if has_errors(diags.view_of()) {
         return CompiledShader { module: move m, diagnostics: move diags }
     }
-    let (_, val_diags) = shader_check.validate_module_with(m, abi)
+    let (_, val_diags) = bgpu.check.validate_module_with(m, abi)
     for d in move val_diags { diags.push(move d) }
     if has_errors(diags.view_of()) {
         return CompiledShader { module: move m, diagnostics: move diags }
     }
-    shader_ir.forward_bindings(mut m)
+    bgpu.ir.forward_bindings(mut m)
     let glsl_vs = ""
     let glsl_fs = ""
     let glsl_cs = ""
@@ -58,25 +58,25 @@ pub fn compile(
         }
     }
     if has_vs {
-        let (src, d) = shader_emit.emit_glsl_with(m, .Vertex, abi)
+        let (src, d) = bgpu.emit.emit_glsl_with(m, .Vertex, abi)
         glsl_vs = move src
         for item in move d { diags.push(move item) }
     }
     if has_fs {
-        let (src, d) = shader_emit.emit_glsl_with(m, .Fragment, abi)
+        let (src, d) = bgpu.emit.emit_glsl_with(m, .Fragment, abi)
         glsl_fs = move src
         for item in move d { diags.push(move item) }
     }
     if has_cs {
-        let (src, d) = shader_emit.emit_glsl_with(m, .Compute, abi)
+        let (src, d) = bgpu.emit.emit_glsl_with(m, .Compute, abi)
         glsl_cs = move src
         for item in move d { diags.push(move item) }
     }
-    let (msl_src, msl_d) = shader_emit.emit_msl_with(m, abi)
+    let (msl_src, msl_d) = bgpu.emit.emit_msl_with(m, abi)
     for item in move msl_d { diags.push(move item) }
-    let (wgsl_src, wgsl_d) = shader_emit.emit_wgsl(m)
+    let (wgsl_src, wgsl_d) = bgpu.emit.emit_wgsl(m)
     for item in move wgsl_d { diags.push(move item) }
-    let (bindings, rdiags) = shader_check.reflect(m, abi)
+    let (bindings, rdiags) = bgpu.check.reflect(m, abi)
     for item in move rdiags { diags.push(move item) }
     // SPIR-V: fail-closed per backend/stage — `emit_spirv` already empties the
     // words for a stage when it reports an error; diagnostics are appended.
@@ -84,17 +84,17 @@ pub fn compile(
     let spirv_fs: Vec<u32> = []
     let spirv_cs: Vec<u32> = []
     if has_vs {
-        let (words, d) = shader_emit.emit_spirv(m, .Vertex, abi)
+        let (words, d) = bgpu.emit.emit_spirv(m, .Vertex, abi)
         spirv_vs = if has_errors(d.view_of()) { Vec.new<u32>() } else { move words }
         for item in move d { diags.push(move item) }
     }
     if has_fs {
-        let (words, d) = shader_emit.emit_spirv(m, .Fragment, abi)
+        let (words, d) = bgpu.emit.emit_spirv(m, .Fragment, abi)
         spirv_fs = if has_errors(d.view_of()) { Vec.new<u32>() } else { move words }
         for item in move d { diags.push(move item) }
     }
     if has_cs {
-        let (words, d) = shader_emit.emit_spirv(m, .Compute, abi)
+        let (words, d) = bgpu.emit.emit_spirv(m, .Compute, abi)
         spirv_cs = if has_errors(d.view_of()) { Vec.new<u32>() } else { move words }
         for item in move d { diags.push(move item) }
     }
@@ -103,17 +103,17 @@ pub fn compile(
     let hlsl_fs = ""
     let hlsl_cs = ""
     if has_vs {
-        let (src, d) = shader_emit.emit_hlsl(m, .Vertex, abi)
+        let (src, d) = bgpu.emit.emit_hlsl(m, .Vertex, abi)
         hlsl_vs = if has_errors(d.view_of()) { "".clone() } else { move src }
         for item in move d { diags.push(move item) }
     }
     if has_fs {
-        let (src, d) = shader_emit.emit_hlsl(m, .Fragment, abi)
+        let (src, d) = bgpu.emit.emit_hlsl(m, .Fragment, abi)
         hlsl_fs = if has_errors(d.view_of()) { "".clone() } else { move src }
         for item in move d { diags.push(move item) }
     }
     if has_cs {
-        let (src, d) = shader_emit.emit_hlsl(m, .Compute, abi)
+        let (src, d) = bgpu.emit.emit_hlsl(m, .Compute, abi)
         hlsl_cs = if has_errors(d.view_of()) { "".clone() } else { move src }
         for item in move d { diags.push(move item) }
     }
@@ -136,32 +136,32 @@ pub fn compile(
 }
 
 /// Opt-in adapter for Vein's `View.door` wire contract (`record`/`shape` layout + GLSL ES 3.00 + MSL + FNV-1a ID).
-pub fn compile_vein_door(files: Vec<shader_front.SourceFile>) -> (shader_emit.DoorBundle, Vec<shader_ir.Diagnostic>) {
-    let abi = shader_ir.HostAbi.vein_door()
+pub fn compile_vein_door(files: Vec<bgpu.front.SourceFile>) -> (bgpu.emit.DoorBundle, Vec<bgpu.ir.Diagnostic>) {
+    let abi = bgpu.ir.HostAbi.vein_door()
     abi.uniform_flow = false
-    let (m, front_diags) = shader_front.parse_and_lower(files)
-    let diags: Vec<shader_ir.Diagnostic> = []
+    let (m, front_diags) = bgpu.front.parse_and_lower(files)
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     for d in move front_diags { diags.push(move d) }
     if has_errors(diags.view_of()) {
-        return (shader_emit.DoorBundle { id: 0u64, record: 0u32, shape: 0u32, code: "", wgsl: "" }, move diags)
+        return (bgpu.emit.DoorBundle { id: 0u64, record: 0u32, shape: 0u32, code: "", wgsl: "" }, move diags)
     }
-    let (_, val_diags) = shader_check.validate_module_with(m, abi)
+    let (_, val_diags) = bgpu.check.validate_module_with(m, abi)
     for d in move val_diags { diags.push(move d) }
     if has_errors(diags.view_of()) {
-        return (shader_emit.DoorBundle { id: 0u64, record: 0u32, shape: 0u32, code: "", wgsl: "" }, move diags)
+        return (bgpu.emit.DoorBundle { id: 0u64, record: 0u32, shape: 0u32, code: "", wgsl: "" }, move diags)
     }
-    shader_ir.forward_bindings(mut m)
-    let rec: Option<shader_ir.StructId> = .None
-    let shp: Option<shader_ir.StructId> = .None
+    bgpu.ir.forward_bindings(mut m)
+    let rec: Option<bgpu.ir.StructId> = .None
+    let shp: Option<bgpu.ir.StructId> = .None
     for e in m.entries {
         if e.stage == .Vertex {
             rec = e.io.record
             shp = e.io.shape
         }
     }
-    let (layout_hdr, rec_bytes, shp_bytes, ldiags) = shader_check.format_door_layout(m, rec, shp)
+    let (layout_hdr, rec_bytes, shp_bytes, ldiags) = bgpu.check.format_door_layout(m, rec, shp)
     for d in move ldiags { diags.push(move d) }
-    let (bundle, bdiags) = shader_emit.emit_door_bundle(m, layout_hdr, rec_bytes, shp_bytes)
+    let (bundle, bdiags) = bgpu.emit.emit_door_bundle(m, layout_hdr, rec_bytes, shp_bytes)
     for d in move bdiags { diags.push(move d) }
     (move bundle, move diags)
 }

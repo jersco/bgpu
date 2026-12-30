@@ -2,7 +2,7 @@
 /// Blood does, and a GPU has no parameters that cost nothing. GLSL copies a struct of 4 KB for every call. So a parameter
 /// that is given the same binding, or the same field of one, at every call there is becomes that binding, as if the helper
 /// had read the global itself.
-namespace shader_ir
+namespace bgpu.ir
 
 /// What a parameter is given: a global and the fields on the way into it.
 struct Path {

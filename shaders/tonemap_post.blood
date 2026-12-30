@@ -1,4 +1,4 @@
-/// Fullscreen tonemap post pass (`namespace bgpu_shaders.tonemap_post`,
+/// Fullscreen tonemap post pass (`namespace bgpu.shaders.tonemap_post`,
 /// PLAN.md §5.9).
 ///
 /// Frozen bindings (group 0 everywhere): HDR colour tex @0, sampler @1,
@@ -8,7 +8,7 @@
 /// documented here rather than the exact piecewise sRGB transfer). All
 /// texture fetches happen unconditionally at the top of `fs`. Comma style
 /// throughout (front-end parser).
-namespace bgpu_shaders.tonemap_post
+namespace bgpu.shaders.tonemap_post
 
 /// Post parameters uniform block, group 0 binding 2: exposure multiplier,
 /// bloom strength (weight of the level-2 mip tap), vignette strength, pad.
@@ -23,15 +23,15 @@ pub struct PostParams {
 /// Vertex-to-fragment varying: clip position builtin, uv @0.
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub uv: simd<f32, 2>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub uv: simd<f32, 2>,
 }
 
 /// Fragment output: tonemapped colour @0 plus the (never set) discard flag.
 @derive(Copy)
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 /// Narkowicz ACES approximation: `x(2.51x + 0.03) / (x(2.43x + 0.59) + 0.14)`
@@ -49,26 +49,26 @@ fn gamma(c: f32) -> f32 {
 }
 
 /// @vertex
-pub fn vs(@gpu.builtin(vertex_index) i: u32) -> Varying {
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
     let px = if i == 1u32 { 3.0 } else { -1.0 }
     let py = if i == 2u32 { 3.0 } else { -1.0 }
-    Varying { position: gpu.v4(px, py, 0.0, 1.0), uv: gpu.v2(px * 0.5 + 0.5, py * 0.5 + 0.5) }
+    Varying { position: bgpu.v4(px, py, 0.0, 1.0), uv: bgpu.v2(px * 0.5 + 0.5, py * 0.5 + 0.5) }
 }
 
 /// @fragment
-pub fn fs(@gpu.group(0) @gpu.binding(0) hdr: gpu.Tex2D, @gpu.group(0) @gpu.binding(1) samp: gpu.Sampler, @gpu.group(0) @gpu.binding(2) params: PostParams, v: Varying) -> FragOut {
+pub fn fs(@bgpu.group(0) @bgpu.binding(0) hdr: bgpu.Tex2D, @bgpu.group(0) @bgpu.binding(1) samp: bgpu.Sampler, @bgpu.group(0) @bgpu.binding(2) params: PostParams, v: Varying) -> FragOut {
     // Sample EVERYTHING unconditionally first (uniform control flow).
-    let hdr_tex = gpu.sample(hdr, samp, v.uv)
-    let blur = gpu.sample_level(hdr, samp, v.uv, 2.0)
+    let hdr_tex = bgpu.sample(hdr, samp, v.uv)
+    let blur = bgpu.sample_level(hdr, samp, v.uv, 2.0)
     let bloom_amt = std.f32.max(params.bloom, 0.0) * 0.25
-    let base = hdr_tex + blur * gpu.v4s(bloom_amt)
+    let base = hdr_tex + blur * bgpu.v4s(bloom_amt)
     let ex = std.f32.max(params.exposure, 0.0)
-    let scaled = base * gpu.v4s(ex)
-    let toned = gpu.v4(aces(gpu.x(scaled)), aces(gpu.y(scaled)), aces(gpu.z(scaled)), 1.0)
-    let c = v.uv - gpu.v2s(0.5)
-    let d2 = gpu.dot2(c, c)
+    let scaled = base * bgpu.v4s(ex)
+    let toned = bgpu.v4(aces(bgpu.x(scaled)), aces(bgpu.y(scaled)), aces(bgpu.z(scaled)), 1.0)
+    let c = v.uv - bgpu.v2s(0.5)
+    let d2 = bgpu.dot2(c, c)
     let vig = std.f32.min(std.f32.max(1.0 - std.f32.max(params.vignette, 0.0) * d2 * 1.6, 0.0), 1.0)
-    let vigged = toned * gpu.v4s(vig)
-    let col = gpu.v4(gamma(gpu.x(vigged)), gamma(gpu.y(vigged)), gamma(gpu.z(vigged)), 1.0)
+    let vigged = toned * bgpu.v4s(vig)
+    let col = bgpu.v4(gamma(bgpu.x(vigged)), gamma(bgpu.y(vigged)), gamma(bgpu.z(vigged)), 1.0)
     FragOut { colour: col, cut: false }
 }

@@ -28,13 +28,13 @@ priv fn e2e_run_metal(name: str, msl: str) -> bool needs { std.sys.Fs, std.sys.P
 }
 
 test "e2e generic HostAbi: animated ArmorSurface shader compiles with zero Vein coupling and passes xcrun metal" {
-    // 1. Drive ArmorSurface on CPU via `anim.Machine`
-    let m_anim = anim.Machine.new<u32, anim.SurfaceFx>(0u32)
-    let tr = anim.Transition { duration_s: 0.4, ease: .Smooth, interrupt: .BlendFromCurrent }
-    m_anim.request(1u32, tr, anim.SurfaceFx.clean())
+    // 1. Drive ArmorSurface on CPU via `bgpu.anim.Machine`
+    let m_anim = bgpu.anim.Machine.new<u32, bgpu.anim.SurfaceFx>(0u32)
+    let tr = bgpu.anim.Transition { duration_s: 0.4, ease: .Smooth, interrupt: .BlendFromCurrent }
+    m_anim.request(1u32, tr, bgpu.anim.SurfaceFx.clean())
     let fired: [Option<u32>; 8] = [.None; 8]
     let _ = m_anim.advance(0.2, 1.0, false, [], mut fired)
-    let fx = m_anim.sample(anim.SurfaceFx.clean(), anim.SurfaceFx.bloodied())
+    let fx = m_anim.sample(bgpu.anim.SurfaceFx.clean(), bgpu.anim.SurfaceFx.bloodied())
     let arr = fx.to_f32_array()
     assert arr[3] > 0.1 && arr[3] < 0.9
 
@@ -45,21 +45,21 @@ namespace armor_demo
 
 @derive(Copy)
 pub struct Vertex {
-    @gpu.location(0) pub pos: gpu.Vec3,
-    @gpu.location(1) pub normal: gpu.Vec3,
-    @gpu.location(2) pub uv: simd<f32, 2>,
+    @bgpu.location(0) pub pos: bgpu.Vec3,
+    @bgpu.location(1) pub normal: bgpu.Vec3,
+    @bgpu.location(2) pub uv: simd<f32, 2>,
 }
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub normal: gpu.Vec3,
-    @gpu.location(1) pub uv: simd<f32, 2>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub normal: bgpu.Vec3,
+    @bgpu.location(1) pub uv: simd<f32, 2>,
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 @repr(C, nopad)
@@ -72,30 +72,30 @@ pub struct SurfaceFx {
 
 /// @vertex
 pub fn vs(v: Vertex) -> Varying {
-    let p = gpu.v4(v.pos.x, v.pos.y, v.pos.z, 1.0)
+    let p = bgpu.v4(v.pos.x, v.pos.y, v.pos.z, 1.0)
     Varying { position: p, normal: v.normal, uv: v.uv }
 }
 
 /// @fragment
 pub fn fs(
-    @gpu.group(0) @gpu.binding(0) surface: SurfaceFx,
-    @gpu.group(0) @gpu.binding(1) albedo_tex: gpu.Tex2D,
-    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
+    @bgpu.group(0) @bgpu.binding(0) surface: SurfaceFx,
+    @bgpu.group(0) @bgpu.binding(1) albedo_tex: bgpu.Tex2D,
+    @bgpu.group(0) @bgpu.binding(2) samp: bgpu.Sampler,
     v: Varying,
 ) -> FragOut {
-    let base = gpu.sample_level(albedo_tex, samp, v.uv, 0.0)
-    let dissolve = gpu.w(surface.fx)
+    let base = bgpu.sample_level(albedo_tex, samp, v.uv, 0.0)
+    let dissolve = bgpu.w(surface.fx)
     if dissolve > 0.95 {
-        return FragOut { colour: gpu.v4s(0.0), cut: true }
+        return FragOut { colour: bgpu.v4s(0.0), cut: true }
     }
     let n = v.normal.normalize()
-    let lit = std.f32.clamp(n.dot(gpu.v3(0.4, 0.8, 0.4)), 0.1, 1.0)
-    let col = base * surface.tint * lit + surface.rim * gpu.w(surface.rim)
+    let lit = std.f32.clamp(n.dot(bgpu.v3(0.4, 0.8, 0.4)), 0.1, 1.0)
+    let col = base * surface.tint * lit + surface.rim * bgpu.w(surface.rim)
     FragOut { colour: col, cut: false }
 }
 """
-    let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "armor.shader.blood", text: src }]
-    let res = compile(files, shader_ir.HostAbi.generic())
+    let files: Vec<bgpu.front.SourceFile> = [bgpu.front.SourceFile { name: "armor.shader.blood", text: src }]
+    let res = compile(files, bgpu.ir.HostAbi.generic())
     assert !has_errors(res.diagnostics.view_of())
 
     // Generic ABI checks: direct slots, no Vein `picture0` or forced GL Z-remap
@@ -111,8 +111,8 @@ pub fn fs(
     // under the pure-Blood structural verifier, absent for the missing stage.
     assert res.spirv_vertex.len() > 5u64
     assert res.spirv_fragment.len() > 5u64
-    assert shader_emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
-    assert shader_emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
+    assert bgpu.emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
+    assert bgpu.emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
     assert res.spirv_compute.len() == 0u64
     assert res.hlsl_vertex.contains("vs_main")
     assert res.hlsl_fragment.contains("fs_main")
@@ -150,18 +150,18 @@ namespace bender_demo
 
 @derive(Copy)
 pub struct Rec {
-    @gpu.location(0) pub at: simd<f32, 4>,
+    @bgpu.location(0) pub at: simd<f32, 4>,
 }
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub shade: f32,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 pub struct Bender {
@@ -170,24 +170,24 @@ pub struct Bender {
 }
 
 pub fn bend_bone(mut b: Bender, idx: u32, val: f32) {
-    b.turn[idx] = gpu.v4(val, 0.0, 0.0, 1.0)
+    b.turn[idx] = bgpu.v4(val, 0.0, 0.0, 1.0)
 }
 
 /// @vertex
-pub fn vs(r: Rec, @gpu.builtin(vertex_index) i: u32) -> Varying {
-    let b = Bender { turn: [gpu.v4s(0.0); 20], root: gpu.v4s(0.0) }
+pub fn vs(r: Rec, @bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let b = Bender { turn: [bgpu.v4s(0.0); 20], root: bgpu.v4s(0.0) }
     bend_bone(mut b, i % 20u32, 0.75)
-    let w = gpu.x(b.turn[0u32])
+    let w = bgpu.x(b.turn[0u32])
     Varying { position: r.at, shade: w }
 }
 
 /// @fragment
 pub fn fs(v: Varying) -> FragOut {
-    FragOut { colour: gpu.v4(v.shade, v.shade, v.shade, 1.0), cut: false }
+    FragOut { colour: bgpu.v4(v.shade, v.shade, v.shade, 1.0), cut: false }
 }
 """
-    let files: Vec<shader_front.SourceFile> = [shader_front.SourceFile { name: "bender.shader.blood", text: src }]
-    let res = compile(files, shader_ir.HostAbi.generic())
+    let files: Vec<bgpu.front.SourceFile> = [bgpu.front.SourceFile { name: "bender.shader.blood", text: src }]
+    let res = compile(files, bgpu.ir.HostAbi.generic())
     assert !has_errors(res.diagnostics.view_of())
     assert res.msl.contains("struct ShArr_v4f_20")
 
@@ -195,8 +195,8 @@ pub fn fs(v: Varying) -> FragOut {
     // the module has no globals at all, so reflection is exactly empty.
     assert res.spirv_vertex.len() > 5u64
     assert res.spirv_fragment.len() > 5u64
-    assert shader_emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
-    assert shader_emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
+    assert bgpu.emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
+    assert bgpu.emit.spirv_verify(res.spirv_fragment.clone()).len() == 0u64
     assert res.spirv_compute.len() == 0u64
     assert res.hlsl_vertex.contains("vs_main")
     assert res.hlsl_fragment.contains("fs_main")
@@ -211,35 +211,35 @@ test "e2e regression 2 & 3: GLSL arrayed TextureSampleLevel and AtomicI32.sub em
 namespace arr_tex_demo
 
 @derive(Copy)
-pub struct Rec { @gpu.location(0) pub at: simd<f32, 4> }
+pub struct Rec { @bgpu.location(0) pub at: simd<f32, 4> }
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>,
-    @gpu.location(0) pub uv: simd<f32, 2>,
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub uv: simd<f32, 2>,
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>,
-    @gpu.discard pub cut: bool,
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
 }
 
 /// @vertex
 pub fn vs(r: Rec) -> Varying {
-    Varying { position: r.at, uv: gpu.xy(r.at) }
+    Varying { position: r.at, uv: bgpu.xy(r.at) }
 }
 
 /// @fragment
 pub fn fs(
-    @gpu.group(0) @gpu.binding(4) tiles: gpu.Tex2DArray,
-    @gpu.group(0) @gpu.binding(2) samp: gpu.Sampler,
+    @bgpu.group(0) @bgpu.binding(4) tiles: bgpu.Tex2DArray,
+    @bgpu.group(0) @bgpu.binding(2) samp: bgpu.Sampler,
     v: Varying,
 ) -> FragOut {
-    let c = gpu.sample_level_layer(tiles, samp, v.uv, 2i32, 0.0)
+    let c = bgpu.sample_level_layer(tiles, samp, v.uv, 2i32, 0.0)
     FragOut { colour: c, cut: false }
 }
 """
-    let (bundle, diags) = compile_vein_door([shader_front.SourceFile { name: "arr_tex.shader.blood", text: tex_src }])
+    let (bundle, diags) = compile_vein_door([bgpu.front.SourceFile { name: "arr_tex.shader.blood", text: tex_src }])
     assert !has_errors(diags.view_of())
     assert bundle.id != 0u64
     assert bundle.code.contains("record 16")
@@ -258,16 +258,16 @@ pub fn fs(
     let cs_src = """
 namespace atomic_i32_demo
 
-/// @compute @gpu.workgroup_size(64, 1, 1)
+/// @compute @bgpu.workgroup_size(64, 1, 1)
 pub fn cs(
-    @gpu.group(0) @gpu.binding(0) @gpu.storage(read_write) mut counters: [gpu.AtomicI32],
-    @gpu.builtin(global_invocation_id) gid: [u32; 3],
+    @bgpu.group(0) @bgpu.binding(0) @bgpu.storage(read_write) mut counters: [bgpu.AtomicI32],
+    @bgpu.builtin(global_invocation_id) gid: [u32; 3],
 ) {
     let idx = gid[0]
     let _ = counters[idx].sub(1i32)
 }
 """
-    let cs_res = compile([shader_front.SourceFile { name: "atomic_i32.shader.blood", text: cs_src }], shader_ir.HostAbi.generic())
+    let cs_res = compile([bgpu.front.SourceFile { name: "atomic_i32.shader.blood", text: cs_src }], bgpu.ir.HostAbi.generic())
     assert !has_errors(cs_res.diagnostics.view_of())
     assert cs_res.glsl_compute.contains("atomicAdd(")
     assert cs_res.glsl_compute.contains("(-(1))")
@@ -276,7 +276,7 @@ pub fn cs(
     // SPIR-V + HLSL backends emit the atomic compute stage cleanly, and the
     // single storage binding reflects exactly (generic identity slot).
     assert cs_res.spirv_compute.len() > 5u64
-    assert shader_emit.spirv_verify(cs_res.spirv_compute.clone()).len() == 0u64
+    assert bgpu.emit.spirv_verify(cs_res.spirv_compute.clone()).len() == 0u64
     assert cs_res.spirv_vertex.len() == 0u64
     assert cs_res.spirv_fragment.len() == 0u64
     assert cs_res.hlsl_compute.contains("cs_main")

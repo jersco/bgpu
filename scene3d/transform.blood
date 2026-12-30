@@ -1,5 +1,5 @@
 /// Depth-range modes, TRS transforms, and matrix decomposition helpers.
-namespace scene3d
+namespace bgpu.scene3d
 
 /// How a projection matrix maps view-space depth to NDC `z`
 /// (view point `(x, y, -near)` / `(x, y, -far)` for a right-handed camera
@@ -18,15 +18,15 @@ pub enum DepthMode {
 /// then `rot`, then `pos` (i.e. `local_matrix == T * R * S`).
 @derive(Copy)
 pub struct Transform3D {
-    pub pos: gpu.Vec3
+    pub pos: bgpu.Vec3
     pub rot: Quat
-    pub scale: gpu.Vec3
+    pub scale: bgpu.Vec3
 }
 
 /// Quaternion from a pure-rotation matrix given by its columns (the images
 /// of `+X`, `+Y`, `+Z`). Standard trace-branch extraction, renormalized;
 /// a degenerate matrix yields the identity.
-fn quat_from_rotation_cols(r0: gpu.Vec3, r1: gpu.Vec3, r2: gpu.Vec3) -> Quat {
+fn quat_from_rotation_cols(r0: bgpu.Vec3, r1: bgpu.Vec3, r2: bgpu.Vec3) -> Quat {
     let m00 = r0.x
     let m10 = r0.y
     let m20 = r0.z
@@ -55,17 +55,17 @@ fn quat_from_rotation_cols(r0: gpu.Vec3, r1: gpu.Vec3, r2: gpu.Vec3) -> Quat {
 
 /// One normalized basis column for `decompose` (zero-length columns fall
 /// back to the corresponding world axis so the result stays finite).
-fn decompose_col(col: gpu.Vec3, signed_len: f32, fallback: gpu.Vec3) -> gpu.Vec3 {
+fn decompose_col(col: bgpu.Vec3, signed_len: f32, fallback: bgpu.Vec3) -> bgpu.Vec3 {
     if std.f32.abs(signed_len) < 1.0e-12 { fallback } else { col.scale(1.0 / signed_len) }
 }
 
 pub fn Transform3D.identity() -> Transform3D {
-    Transform3D { pos: gpu.v3s(0.0), rot: Quat.identity(), scale: gpu.v3s(1.0) }
+    Transform3D { pos: bgpu.v3s(0.0), rot: Quat.identity(), scale: bgpu.v3s(1.0) }
 }
 
 /// Identity rotation/scale at `pos`.
-pub fn Transform3D.from_pos(pos: gpu.Vec3) -> Transform3D {
-    Transform3D { pos, rot: Quat.identity(), scale: gpu.v3s(1.0) }
+pub fn Transform3D.from_pos(pos: bgpu.Vec3) -> Transform3D {
+    Transform3D { pos, rot: Quat.identity(), scale: bgpu.v3s(1.0) }
 }
 
 /// `outer ∘ inner`: applies `inner` first, then `outer`. Exact when the
@@ -89,31 +89,31 @@ pub fn Transform3D.local_matrix(t: Transform3D) -> Mat4 {
 /// negative, so a single mirror is preserved); a zero-length column reports
 /// scale 0 with a world-axis fallback column.
 pub fn Transform3D.decompose(m: Mat4) -> Transform3D {
-    let pos = gpu.v3(gpu.x(m.c[3]), gpu.y(m.c[3]), gpu.z(m.c[3]))
-    let col0 = gpu.v3(gpu.x(m.c[0]), gpu.y(m.c[0]), gpu.z(m.c[0]))
-    let col1 = gpu.v3(gpu.x(m.c[1]), gpu.y(m.c[1]), gpu.z(m.c[1]))
-    let col2 = gpu.v3(gpu.x(m.c[2]), gpu.y(m.c[2]), gpu.z(m.c[2]))
+    let pos = bgpu.v3(bgpu.x(m.c[3]), bgpu.y(m.c[3]), bgpu.z(m.c[3]))
+    let col0 = bgpu.v3(bgpu.x(m.c[0]), bgpu.y(m.c[0]), bgpu.z(m.c[0]))
+    let col1 = bgpu.v3(bgpu.x(m.c[1]), bgpu.y(m.c[1]), bgpu.z(m.c[1]))
+    let col2 = bgpu.v3(bgpu.x(m.c[2]), bgpu.y(m.c[2]), bgpu.z(m.c[2]))
     let det3 = col0.dot(col1.cross(col2))
     let sx = if det3 < 0.0 { -col0.length() } else { col0.length() }
     let sy = col1.length()
     let sz = col2.length()
-    let r0 = decompose_col(col0, sx, gpu.v3(1.0, 0.0, 0.0))
-    let r1 = decompose_col(col1, sy, gpu.v3(0.0, 1.0, 0.0))
-    let r2 = decompose_col(col2, sz, gpu.v3(0.0, 0.0, 1.0))
+    let r0 = decompose_col(col0, sx, bgpu.v3(1.0, 0.0, 0.0))
+    let r1 = decompose_col(col1, sy, bgpu.v3(0.0, 1.0, 0.0))
+    let r2 = decompose_col(col2, sz, bgpu.v3(0.0, 0.0, 1.0))
     Transform3D {
         pos
         rot: quat_from_rotation_cols(r0, r1, r2)
-        scale: gpu.v3(sx, sy, sz)
+        scale: bgpu.v3(sx, sy, sz)
     }
 }
 
 /// `pos + rot * (scale ⊙ p)`.
-pub fn Transform3D.transform_point(t: Transform3D, p: gpu.Vec3) -> gpu.Vec3 {
+pub fn Transform3D.transform_point(t: Transform3D, p: bgpu.Vec3) -> bgpu.Vec3 {
     t.pos.add(t.rot.rotate_vec3(p.mul(t.scale)))
 }
 
 /// `rot * (scale ⊙ d)` (no translation).
-pub fn Transform3D.transform_dir(t: Transform3D, d: gpu.Vec3) -> gpu.Vec3 {
+pub fn Transform3D.transform_dir(t: Transform3D, d: bgpu.Vec3) -> bgpu.Vec3 {
     t.rot.rotate_vec3(d.mul(t.scale))
 }
 
@@ -125,7 +125,7 @@ pub fn Transform3D.transform_dir(t: Transform3D, d: gpu.Vec3) -> gpu.Vec3 {
 /// with rotated non-uniform scale the true inverse contains shear, which
 /// no TRS value can represent, so this is the standard shear-free inverse.
 pub fn Transform3D.inverse(t: Transform3D) -> Transform3D {
-    let inv_scale = gpu.v3(
+    let inv_scale = bgpu.v3(
         if t.scale.x != 0.0 { 1.0 / t.scale.x } else { 0.0 },
         if t.scale.y != 0.0 { 1.0 / t.scale.y } else { 0.0 },
         if t.scale.z != 0.0 { 1.0 / t.scale.z } else { 0.0 }

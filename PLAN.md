@@ -62,7 +62,7 @@ import `scene3d` (quaternion helpers are private `simd<f32,4>` lane math inside 
 
 Note: `Batch { name: "shaders", ... }` files are simultaneously (a) host-compilable Blood modules
 (CPU truth for `blood test`) and (b) shader source text fed to `bgpu.compile` in tests
-(same dual-life pattern as the existing `gpu.*` stubs). Their entry functions use `/// @vertex` /
+(same dual-life pattern as the existing `bgpu.*` stubs). Their entry functions use `/// @vertex` /
 `/// @fragment` / `/// @compute` doc pragmas exactly like existing front-end test sources.
 
 ---
@@ -99,7 +99,7 @@ Verified: `glsl_remap_z` is read in exactly one place (`emit/glsl.blood:1719`) a
 | Agent | Owns (may edit/create) | Must NOT touch | Deliverables |
 |---|---|---|---|
 | **W1-A IR + package** | `compiler/ir/ir.blood`, `package.blood` | everything else | §5.1 IR additions (additive; `glsl_remap_z` kept-deprecated per §3); final `package.blood` per §1 |
-| **W1-B DSL** | `dsl/gpu.blood`, `dsl/gpu_dsl_tests.blood` | everything else | `gpu.Mat3/Mat4`, `gpu.DepthSampler`, `gpu.TexCube`, `sample_depth_compare(_level)`, `inversesqrt`, `all/any`, `x2/y2` drift fix (§5.2) |
+| **W1-B DSL** | `dsl/gpu.blood`, `dsl/gpu_dsl_tests.blood` | everything else | `bgpu.Mat3/Mat4`, `bgpu.DepthSampler`, `bgpu.TexCube`, `sample_depth_compare(_level)`, `inversesqrt`, `all/any`, `x2/y2` drift fix (§5.2) |
 | **W1-C Anim** | `anim/blend.blood`, `anim/ease.blood`, `anim/layers.blood`, `anim/machine.blood`, `anim/anim_tests.blood`; **new** `anim/blendspace.blood`, `anim/inertial.blood`, `anim/pose.blood` | everything else | P0 quat fixes + `PackedAnim.mode`, Spring fix, cached durations, `Params`/guards/`exit_phase`, `BlendSpace1D/2D`, `Inertializer`, `AnimPose` (§5.3) |
 | **W1-D Scene3D** | **new** `scene3d/mat4.blood`, `scene3d/quat.blood`, `scene3d/transform.blood`, `scene3d/camera.blood`, `scene3d/bounds.blood`, `scene3d/ray.blood`, `scene3d/scene.blood`, `scene3d/scene3d_tests.blood` | everything else | `Mat4`, `Quat`, `Transform3D`, `Camera3D`, `OrbitCam`, `Aabb`, `Frustum`, `Ray`, `Scene` (§5.3) |
 | **W1-E Graph** | **new** `graph/graph.blood`, `graph/allocate.blood`, `graph/driver.blood`, `graph/verify.blood`, `graph/graph_tests.blood` | everything else | Data-driven `RenderGraph`, Kahn topo + dead-pass culling, hazard checks, transient aliasing, transitions, `Driver` trait + `DriverSim` + `verify_sim` (§5.4) |
@@ -111,7 +111,7 @@ in-progress files) — that is what makes Wave 1 parallel-safe. Namespace: `scen
 
 | Agent | Owns (may edit/create) | Must NOT touch | Deliverables |
 |---|---|---|---|
-| **W2-A Front** | `compiler/front/lexer.blood`, `parser.blood`, `ast.blood`, `lower.blood`, `source.blood`, `front.blood`, `front_tests.blood` | everything else | §5.5 front fixes; fills `Module.sources`; lowers every new `gpu.*` symbol per the §5.5 table; rejects `..base`, handles-in-uniforms, substring-pragma false positives |
+| **W2-A Front** | `compiler/front/lexer.blood`, `parser.blood`, `ast.blood`, `lower.blood`, `source.blood`, `front.blood`, `front_tests.blood` | everything else | §5.5 front fixes; fills `Module.sources`; lowers every new `bgpu.*` symbol per the §5.5 table; rejects `..base`, handles-in-uniforms, substring-pragma false positives |
 | **W2-B Check** | `compiler/check/layout.blood`, `uniform.blood`, `callgraph.blood`, `validate.blood`, `check_tests.blood`; **new** `check/reflect.blood` | everything else | C1–C4 layout single-truth, C5–C7 uniformity (§5.6); `reflect(m, abi) -> BindingTable` |
 | **W2-C GLSL/WGSL** | `compiler/emit/glsl.blood`, `wgsl.blood`, `names.blood`, `emit.blood`, `emit_tests.blood`, `host/vein_bundle.blood`; plus the §3 `glsl_remap_z` removal in `compiler/ir/ir.blood` (sole Wave-2 ir owner) | everything else | `DepthRange` epilogue, `glsl_es_version` header, WGSL switch-default diag, Door `\n` header fix, `FragCoord`/compare-sample codegen |
 | **W2-D MSL** | `compiler/emit/msl.blood`; **new** `compiler/emit/msl_tests.blood` | everything else | Wire `reconcile_msl` fail-closed into `emit_msl_with`; `_sh_ff`; array-crossing; Vein slot 1-vs-3 collision fix (§5.6) |
@@ -127,7 +127,7 @@ frozen slot table in §5.6 (both agents implement from the plan, neither imports
 
 | Agent | Owns (may edit/create) | Must NOT touch | Deliverables |
 |---|---|---|---|
-| **W3-A Shaders** | **new** `shaders/common.blood`, `shaders/pbr_lit.blood`, `shaders/skinned_pbr.blood`, `shaders/shadow_depth.blood`, `shaders/tonemap_post.blood`, `shaders/skybox.blood`, `shaders/shaders_tests.blood` | everything else | 5 real 3D shaders wired to `anim.SurfaceFx`/`BonePose` layouts; CPU-tested via `gpu.*` stubs (§5.9) |
+| **W3-A Shaders** | **new** `shaders/common.blood`, `shaders/pbr_lit.blood`, `shaders/skinned_pbr.blood`, `shaders/shadow_depth.blood`, `shaders/tonemap_post.blood`, `shaders/skybox.blood`, `shaders/shaders_tests.blood` | everything else | 5 real 3D shaders wired to `bgpu.anim.SurfaceFx`/`BonePose` layouts; CPU-tested via `bgpu.*` stubs (§5.9) |
 | **W3-B API + E2E** | `compiler/api.blood`, `compiler/e2e_tests.blood`, **new** `compiler/external_tests.blood` | everything else | `CompiledShader.{spirv_*,hlsl_*,bindings}`; external-validator E2E (Metal/GLSL/SPIR-V/WGSL/HLSL-if-available) incl. compiling all Wave-3 shaders through `bgpu.compile` |
 
 W3-A may start once the Wave 2 gate is green (it needs W2-A front lowering + W1-B DSL + W1-C anim
@@ -142,7 +142,7 @@ and assert non-empty text (fail loudly, never silently skip).
 ## 5. Frozen public API at every cross-batch boundary
 
 Conventions (match existing code): free functions named `Type.method(first: Type, …)`; `mut` only where
-the value is mutated; strings are `str`; diagnostics are `shader_ir.Diagnostic` except in `graph`
+the value is mutated; strings are `str`; diagnostics are `bgpu.ir.Diagnostic` except in `graph`
 (own `GDiag`) as noted.
 
 ### 5.1 IR (`namespace shader_ir`, file `compiler/ir/ir.blood`) — W1-A, additive in Wave 1
@@ -192,7 +192,7 @@ pub struct BindingTable { pub entries: Vec<BindingEntry> = [] }
 ### 5.2 DSL (`namespace gpu`, file `dsl/gpu.blood`) — W1-B
 
 ```blood
-// Mat3: column-major, columns are gpu.Vec3. Mat4: column-major, columns simd<f32,4>.
+// Mat3: column-major, columns are bgpu.Vec3. Mat4: column-major, columns simd<f32,4>.
 pub struct Mat3 { pub c0: Vec3, pub c1: Vec3, pub c2: Vec3 }
 pub fn Mat3.new(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3
 pub fn Mat3.cols(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32) -> Mat3 // col-major
@@ -235,7 +235,7 @@ pub fn any2(v: simd<f32, 2>) -> bool
 ```
 
 Also in W1-B scope (existing-file fixes, same file): `x2`/`y2` must match the front-end swizzle
-semantics exactly (`.xy`/`.zw` — document and test both); keep the existing `gpu.fract` doc warning.
+semantics exactly (`.xy`/`.zw` — document and test both); keep the existing `bgpu.fract` doc warning.
 `std.f32.fract` misuse diagnostics and whole-vector `.to_f32()` width preservation are **front-end**
 work (W2-A, §5.5), not DSL stubs.
 
@@ -320,7 +320,7 @@ pub fn root_delta_pose(a: BonePose, b: BonePose) -> BonePose
 //   identity quats; root = b.root - a.root component-wise (pure root-motion extraction)
 ```
 
-**scene3d (`namespace scene3d`, all new files; vectors are `gpu.Vec3`, 4-vectors `simd<f32,4>`):**
+**scene3d (`namespace scene3d`, all new files; vectors are `bgpu.Vec3`, 4-vectors `simd<f32,4>`):**
 
 ```blood
 // mat4.blood — column-major Mat4, column-vector convention M*v, translation in c3.xyz
@@ -329,28 +329,28 @@ pub fn Mat4.new(c0, c1, c2, c3: simd<f32, 4>) -> Mat4
 pub fn Mat4.identity() -> Mat4
 pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4                 // apply b first, then a
 pub fn Mat4.mul_vec4(m: Mat4, v: simd<f32, 4>) -> simd<f32, 4>
-pub fn Mat4.mul_vec3(m: Mat4, v: gpu.Vec3) -> gpu.Vec3    // w=1, no divide
-pub fn Mat4.mul_dir(m: Mat4, v: gpu.Vec3) -> gpu.Vec3     // w=0
-pub fn Mat4.mul_point(m: Mat4, v: gpu.Vec3) -> gpu.Vec3   // w=1 with divide
+pub fn Mat4.mul_vec3(m: Mat4, v: bgpu.Vec3) -> bgpu.Vec3    // w=1, no divide
+pub fn Mat4.mul_dir(m: Mat4, v: bgpu.Vec3) -> bgpu.Vec3     // w=0
+pub fn Mat4.mul_point(m: Mat4, v: bgpu.Vec3) -> bgpu.Vec3   // w=1 with divide
 pub fn Mat4.transpose(m: Mat4) -> Mat4
 pub fn Mat4.determinant(m: Mat4) -> f32
 pub fn Mat4.inverse(m: Mat4) -> Option<Mat4>              // None when |det| < 1e-12
 pub fn Mat4.from_quat(q: Quat) -> Mat4
-pub fn Mat4.to_gpu(m: Mat4) -> gpu.Mat4
-pub fn Mat4.from_gpu(m: gpu.Mat4) -> Mat4
+pub fn Mat4.to_gpu(m: Mat4) -> bgpu.Mat4
+pub fn Mat4.from_gpu(m: bgpu.Mat4) -> Mat4
 pub fn Mat4.perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32, mode: DepthMode) -> Mat4
 pub fn Mat4.perspective_reverse_z(fov_y_rad, aspect, near, far) -> Mat4  // == .ReverseZ form
 pub fn Mat4.perspective_zero_to_one(fov_y_rad, aspect, near, far) -> Mat4
 pub fn Mat4.ortho(left, right, bottom, top, near, far: f32, mode: DepthMode) -> Mat4
-pub fn Mat4.look_at(eye: gpu.Vec3, target: gpu.Vec3, up: gpu.Vec3) -> Mat4
-pub fn Mat4.translation(v: gpu.Vec3) -> Mat4
-pub fn Mat4.scaling(v: gpu.Vec3) -> Mat4
+pub fn Mat4.look_at(eye: bgpu.Vec3, target: bgpu.Vec3, up: bgpu.Vec3) -> Mat4
+pub fn Mat4.translation(v: bgpu.Vec3) -> Mat4
+pub fn Mat4.scaling(v: bgpu.Vec3) -> Mat4
 
 // quat.blood — (x,y,z,w), Hamilton convention
 pub struct Quat { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
 pub fn Quat.identity() -> Quat
-pub fn Quat.from_axis_angle(axis: gpu.Vec3, rad: f32) -> Quat
-pub fn Quat.from_euler_xyz(rad: gpu.Vec3) -> Quat          // intrinsic X then Y then Z application order documented in file
+pub fn Quat.from_axis_angle(axis: bgpu.Vec3, rad: f32) -> Quat
+pub fn Quat.from_euler_xyz(rad: bgpu.Vec3) -> Quat          // intrinsic X then Y then Z application order documented in file
 pub fn Quat.mul(a: Quat, b: Quat) -> Quat                  // Hamilton a⊗b: applies b, then a
 pub fn Quat.conj(q: Quat) -> Quat
 pub fn Quat.inverse_unit(q: Quat) -> Quat                  // conjugate (unit quats only; renormalize first)
@@ -358,65 +358,65 @@ pub fn Quat.normalize(q: Quat) -> Quat                     // degenerate -> iden
 pub fn Quat.dot(a: Quat, b: Quat) -> f32
 pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat        // shortest path (hemisphere flip), t clamped
 pub fn Quat.nlerp(a: Quat, b: Quat, t: f32) -> Quat        // flip + lerp + renormalize, t clamped
-pub fn Quat.rotate_vec3(q: Quat, v: gpu.Vec3) -> gpu.Vec3
+pub fn Quat.rotate_vec3(q: Quat, v: bgpu.Vec3) -> bgpu.Vec3
 pub fn Quat.to_mat4(q: Quat) -> Mat4
-pub fn Quat.to_axis_angle(q: Quat) -> (gpu.Vec3, f32)
-pub fn Quat.from_bone_vec4(v: simd<f32, 4>) -> Quat        // interop with anim.BonePose lanes
+pub fn Quat.to_axis_angle(q: Quat) -> (bgpu.Vec3, f32)
+pub fn Quat.from_bone_vec4(v: simd<f32, 4>) -> Quat        // interop with bgpu.anim.BonePose lanes
 pub fn Quat.to_bone_vec4(q: Quat) -> simd<f32, 4>
 
 // transform.blood
 pub enum DepthMode { ReverseZ, ZeroToOne, NegOneToOne }
-pub struct Transform3D { pub pos: gpu.Vec3, pub rot: Quat, pub scale: gpu.Vec3 }
+pub struct Transform3D { pub pos: bgpu.Vec3, pub rot: Quat, pub scale: bgpu.Vec3 }
 pub fn Transform3D.identity() -> Transform3D
-pub fn Transform3D.from_pos(pos: gpu.Vec3) -> Transform3D
+pub fn Transform3D.from_pos(pos: bgpu.Vec3) -> Transform3D
 pub fn Transform3D.compose(outer: Transform3D, inner: Transform3D) -> Transform3D // apply inner, then outer
 pub fn Transform3D.local_matrix(t: Transform3D) -> Mat4    // T * R * S
 pub fn Transform3D.decompose(m: Mat4) -> Transform3D
-pub fn Transform3D.transform_point(t: Transform3D, p: gpu.Vec3) -> gpu.Vec3
-pub fn Transform3D.transform_dir(t: Transform3D, d: gpu.Vec3) -> gpu.Vec3
+pub fn Transform3D.transform_point(t: Transform3D, p: bgpu.Vec3) -> bgpu.Vec3
+pub fn Transform3D.transform_dir(t: Transform3D, d: bgpu.Vec3) -> bgpu.Vec3
 pub fn Transform3D.inverse(t: Transform3D) -> Transform3D
 
 // bounds.blood
-pub struct Aabb { pub min: gpu.Vec3, pub max: gpu.Vec3 }
+pub struct Aabb { pub min: bgpu.Vec3, pub max: bgpu.Vec3 }
 pub fn Aabb.empty() -> Aabb                                // min=+inf sentinel; is_empty := min.x > max.x
 pub fn Aabb.is_empty(a: Aabb) -> bool
 pub fn Aabb.union(a: Aabb, b: Aabb) -> Aabb                // empty acts as identity
-pub fn Aabb.expand(a: Aabb, p: gpu.Vec3) -> Aabb
-pub fn Aabb.center(a: Aabb) -> gpu.Vec3
-pub fn Aabb.size(a: Aabb) -> gpu.Vec3
+pub fn Aabb.expand(a: Aabb, p: bgpu.Vec3) -> Aabb
+pub fn Aabb.center(a: Aabb) -> bgpu.Vec3
+pub fn Aabb.size(a: Aabb) -> bgpu.Vec3
 pub fn Aabb.intersects(a: Aabb, b: Aabb) -> bool
-pub fn Aabb.contains_point(a: Aabb, p: gpu.Vec3) -> bool
+pub fn Aabb.contains_point(a: Aabb, p: bgpu.Vec3) -> bool
 pub fn Aabb.transform(a: Aabb, m: Mat4) -> Aabb            // 8 corners, empty stays empty
-pub struct Sphere { pub center: gpu.Vec3, pub radius: f32 }
-pub struct Plane { pub n: gpu.Vec3, pub d: f32 }           // inside: n·p + d >= 0
-pub fn Plane.signed_dist(pl: Plane, p: gpu.Vec3) -> f32
+pub struct Sphere { pub center: bgpu.Vec3, pub radius: f32 }
+pub struct Plane { pub n: bgpu.Vec3, pub d: f32 }           // inside: n·p + d >= 0
+pub fn Plane.signed_dist(pl: Plane, p: bgpu.Vec3) -> f32
 pub struct Frustum { pub planes: [Plane; 6] }              // order: L, R, B, T, Near, Far
 pub fn Frustum.from_view_proj(m: Mat4) -> Frustum           // Gribb–Hartmann, planes normalized
 pub fn Frustum.intersects_aabb(f: Frustum, a: Aabb) -> bool // conservative; empty Aabb -> false
 pub fn Frustum.intersects_sphere(f: Frustum, s: Sphere) -> bool
 
 // ray.blood
-pub struct Ray { pub origin: gpu.Vec3, pub dir: gpu.Vec3 } // dir normalized by Ray.new (zero stays zero)
-pub fn Ray.new(origin: gpu.Vec3, dir: gpu.Vec3) -> Ray
-pub fn Ray.at(r: Ray, t: f32) -> gpu.Vec3
+pub struct Ray { pub origin: bgpu.Vec3, pub dir: bgpu.Vec3 } // dir normalized by Ray.new (zero stays zero)
+pub fn Ray.new(origin: bgpu.Vec3, dir: bgpu.Vec3) -> Ray
+pub fn Ray.at(r: Ray, t: f32) -> bgpu.Vec3
 pub fn Ray.intersect_aabb(r: Ray, b: Aabb) -> Option<f32>  // smallest t >= 0 (0 when inside)
 pub fn Ray.intersect_sphere(r: Ray, s: Sphere) -> Option<f32>
 pub fn Ray.intersect_plane(r: Ray, pl: Plane) -> Option<f32>
-pub fn Ray.closest_point(r: Ray, p: gpu.Vec3) -> gpu.Vec3
+pub fn Ray.closest_point(r: Ray, p: bgpu.Vec3) -> bgpu.Vec3
 
 // camera.blood
-pub struct Camera3D { pub pos: gpu.Vec3, pub yaw: f32, pub pitch: f32, pub fov_y_rad: f32,
+pub struct Camera3D { pub pos: bgpu.Vec3, pub yaw: f32, pub pitch: f32, pub fov_y_rad: f32,
                       pub aspect: f32, pub near: f32, pub far: f32 }
-pub fn Camera3D.forward(c: Camera3D) -> gpu.Vec3           // -Z rotated by yaw/pitch
+pub fn Camera3D.forward(c: Camera3D) -> bgpu.Vec3           // -Z rotated by yaw/pitch
 pub fn Camera3D.view_matrix(c: Camera3D) -> Mat4
 pub fn Camera3D.proj_matrix(c: Camera3D, mode: DepthMode) -> Mat4
 pub fn Camera3D.view_proj(c: Camera3D, mode: DepthMode) -> Mat4
 pub fn Camera3D.frustum(c: Camera3D, mode: DepthMode) -> Frustum
 pub fn Camera3D.ray_from_ndc(c: Camera3D, ndc: simd<f32, 2>) -> Ray
 pub fn Camera3D.screen_ray(c: Camera3D, px: simd<f32, 2>, viewport: simd<f32, 2>) -> Ray
-pub struct OrbitCam { pub target: gpu.Vec3, pub yaw: f32, pub pitch: f32, pub dist: f32,
+pub struct OrbitCam { pub target: bgpu.Vec3, pub yaw: f32, pub pitch: f32, pub dist: f32,
                       pub fov_y_rad: f32, pub aspect: f32, pub near: f32, pub far: f32 }
-pub fn OrbitCam.pos(o: OrbitCam) -> gpu.Vec3
+pub fn OrbitCam.pos(o: OrbitCam) -> bgpu.Vec3
 pub fn OrbitCam.camera(o: OrbitCam) -> Camera3D
 pub fn OrbitCam.apply_drag(mut o: OrbitCam, dx_px: f32, dy_px: f32)   // 0.005 rad/px, pitch clamped ±1.45
 pub fn OrbitCam.apply_wheel(mut o: OrbitCam, delta: f32)              // dist *= 1.1^-delta, clamped [0.1, 1000]
@@ -433,7 +433,7 @@ pub fn Scene.raycast(s: Scene, r: Ray) -> Option<(u32, f32)>        // nearest (
 ```
 
 Depth-mode semantics (frozen): `ZeroToOne` → clip z ∈ [0,w] (Vulkan/Metal/WGSL);
-`NegOneToOne` → z ∈ [−w,w] (legacy GL; matches `shader_ir.DepthRange.NegOneToOne`);
+`NegOneToOne` → z ∈ [−w,w] (legacy GL; matches `bgpu.ir.DepthRange.NegOneToOne`);
 `ReverseZ` → zero-to-one with near/far swapped in the standard reversed form (depth 1 at near).
 W1-D and W2-C must produce *identical* mappings for the two shared modes; scene3d tests pin the
 near/far NDC values.
@@ -528,16 +528,16 @@ Existing entry points unchanged: `parse_and_lower(files) -> (Module, Vec<Diagnos
 | Input | Behavior |
 |---|---|
 | `Module.sources` | filled from `SourceFile.name` in order (also when a file fails to lex) |
-| doc pragmas | **exact token** match on the comment's whitespace-split tokens (`@vertex`, `@fragment`, `@compute`, `@gpu.workgroup_size(…)`); substring `@fragmentation` must not trigger fragment detection |
+| doc pragmas | **exact token** match on the comment's whitespace-split tokens (`@vertex`, `@fragment`, `@compute`, `@bgpu.workgroup_size(…)`); substring `@fragmentation` must not trigger fragment detection |
 | `..base` struct update | **loud error** diag at the span (never silent partial lowering) |
-| qualified calls `gpu.sample(…)`, `gpu.Mat4.mul(…)` | namespace-qualified symbol lookup; unqualified receiver calls (`v.normalize()`) dispatch by **receiver type** then name |
+| qualified calls `bgpu.sample(…)`, `bgpu.Mat4.mul(…)` | namespace-qualified symbol lookup; unqualified receiver calls (`v.normalize()`) dispatch by **receiver type** then name |
 | `@repr(…)` structs in uniforms | honored: `@repr(C, nopad)` / packed field kinds flow to `StructDef.rule`/`FieldDef.packed`; a texture/sampler/handle field inside a uniform/storage struct is a **loud error** |
-| `std.f32.fract(x)` in shader source | **error** diag pointing at `gpu.fract` (CPU/GPU semantics differ: trunc- vs floor-based) |
+| `std.f32.fract(x)` in shader source | **error** diag pointing at `bgpu.fract` (CPU/GPU semantics differ: trunc- vs floor-based) |
 | whole-vector `.to_f32()` (i32/u32 → f32 vector lanes) | preserves lane count/width on both CPU stub and lowering (no scalar collapse) |
-| `@gpu.builtin(frag_coord)` | lowers to `Builtin.FragCoord` → `gl_FragCoord` / MSL `position` in fragment input / `spv.FragCoord` / HLSL frag `SV_POSITION` |
-| `gpu.sample_depth_compare(t, s, uv, ref)` / `…_level` | `Intrinsic.TextureSampleCompare`(/`…Level`); `gpu.DepthSampler` param → sampler-comparison type; `gpu.TexCube` → cube texture type; `gpu.sample_cube(_level)` → `TextureSample`(/`Level`) on cube |
-| `gpu.Mat3`/`gpu.Mat4` values & ops | recognized types (`mat3x3`/`mat4x4`); `mul_vec3/mul_vec4/mul/transpose/cols/new/identity` → `Intrinsic` Dot/Add/Mul chains or direct matrix ops per backend capability (front lowers to IR ops the emitters already handle: construct + mul via `Binary.Mul` on Mat kind where supported, else explicit column ops — W2-A picks one lowering and documents it in the test) |
-| `gpu.inversesqrt(x)`, `gpu.all(v)`, `gpu.any(v)` | `Intrinsic.InverseSqrt`, `Intrinsic.All`, `Intrinsic.Any` |
+| `@bgpu.builtin(frag_coord)` | lowers to `Builtin.FragCoord` → `gl_FragCoord` / MSL `position` in fragment input / `spv.FragCoord` / HLSL frag `SV_POSITION` |
+| `bgpu.sample_depth_compare(t, s, uv, ref)` / `…_level` | `Intrinsic.TextureSampleCompare`(/`…Level`); `bgpu.DepthSampler` param → sampler-comparison type; `bgpu.TexCube` → cube texture type; `bgpu.sample_cube(_level)` → `TextureSample`(/`Level`) on cube |
+| `bgpu.Mat3`/`bgpu.Mat4` values & ops | recognized types (`mat3x3`/`mat4x4`); `mul_vec3/mul_vec4/mul/transpose/cols/new/identity` → `Intrinsic` Dot/Add/Mul chains or direct matrix ops per backend capability (front lowers to IR ops the emitters already handle: construct + mul via `Binary.Mul` on Mat kind where supported, else explicit column ops — W2-A picks one lowering and documents it in the test) |
+| `bgpu.inversesqrt(x)`, `bgpu.all(v)`, `bgpu.any(v)` | `Intrinsic.InverseSqrt`, `Intrinsic.All`, `Intrinsic.Any` |
 | multiple `@vertex` entries in one file | if front already supports multi-entry modules, keep; W3-A relies on this **only** for `shadow_depth.blood` (§5.9 fallback noted there) |
 
 ### 5.6 Check + layout + reflect (`namespace shader_check`) — W2-B; MSL wiring — W2-D
@@ -587,7 +587,7 @@ run to a fixpoint (bounded by local count, iterate `while changed`) so loop-carr
   previously mapped onto `buffer(2)` — same slot as binding 0). The collision fix above
   (b=2 → `buffer(5)`) is the single intended change; record before/after in `msl_tests.blood`.
 - (C13, W2-B) `reflect()` also validates: two globals mapping to the same effective slot (per space)
-  ⇒ error diag. Signature: `pub fn reflect(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (shader_ir.BindingTable, Vec<shader_ir.Diagnostic>)`
+  ⇒ error diag. Signature: `pub fn reflect(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (bgpu.ir.BindingTable, Vec<bgpu.ir.Diagnostic>)`
   in new file `compiler/check/reflect.blood`. Entries sorted by (space order Uniform, Storage, Handle…
   keep declaration order grouped: sort by group, then binding, then name). `glsl_name` applies stage
   suffix / `picture<n>_<stage>` naming exactly as `emit/names.blood` does today (W2-C reuses one helper).
@@ -599,9 +599,9 @@ run to a fixpoint (bounded by local count, iterate `while changed`) so loop-carr
 ```blood
 // spirv.blood — binary SPIR-V 1.3, pure Blood, fail-closed on unsupported IR
 pub struct SpirvBundle { pub vertex: Vec<u32> = [], pub fragment: Vec<u32> = [], pub compute: Vec<u32> = [] }
-pub fn emit_spirv(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (Vec<u32>, Vec<shader_ir.Diagnostic>)
-pub fn emit_spirv_all(m: shader_ir.Module, abi: shader_ir.HostAbi) -> (SpirvBundle, Vec<shader_ir.Diagnostic>)
-pub fn spirv_verify(words: [u32]) -> Vec<shader_ir.Diagnostic>
+pub fn emit_spirv(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) -> (Vec<u32>, Vec<bgpu.ir.Diagnostic>)
+pub fn emit_spirv_all(m: bgpu.ir.Module, abi: bgpu.ir.HostAbi) -> (SpirvBundle, Vec<bgpu.ir.Diagnostic>)
+pub fn spirv_verify(words: [u32]) -> Vec<bgpu.ir.Diagnostic>
 //   checks: len>=5, magic 0x07230203, version 1.3 (0x00010300), bound>0, OpCapability Shader present,
 //   OpMemoryModel Logical/GLSL450, exactly the expected OpEntryPoint stage present,
 //   every result id < bound and defined before use (single forward pass), branch targets are labels,
@@ -622,7 +622,7 @@ derivatives via `OpDPdx` etc.; atomics with `Device`/`Workgroup` scope; two barr
 
 ```blood
 // hlsl.blood — SM 6.0 text for D3D12 (Windows), same IR subset, fail-closed
-pub fn emit_hlsl(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>)
+pub fn emit_hlsl(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) -> (str, Vec<bgpu.ir.Diagnostic>)
 //   entry names vs_main/fs_main/cs_main; cbuffer register(b<n>), Texture2D register(t<n>),
 //   SamplerState register(s<n>); SV_POSITION/SV_VertexID/SV_InstanceID/SV_IsFrontFace (front_facing),
 //   frag SV_POSITION (FragCoord), [numthreads(x,y,z)] compute; SampleCmp for compare sampling;
@@ -641,12 +641,12 @@ Vertex layouts are **frozen byte-exact** (little-endian; `pack_*` + tests pin of
 
 ```blood
 // VertexStatic — 48 bytes: pos f32x3 @0, normal f32x3 @12, tangent f32x3 @24, uv f32x2 @36, pad f32 @44
-pub struct VertexStatic { pub pos: gpu.Vec3, pub normal: gpu.Vec3, pub tangent: gpu.Vec3,
+pub struct VertexStatic { pub pos: bgpu.Vec3, pub normal: bgpu.Vec3, pub tangent: bgpu.Vec3,
                           pub uv: simd<f32, 2>, pub pad: f32 }
 // VertexSkinned — 60 bytes: pos @0, normal @12, tangent @24, uv f32x2 @36,
 //   joints_packed u32 @44 (bone0 in bits0..8 … bone3 bits24..32), weights_packed u64 @48 (4xf16),
 //   pad u32 @56
-pub struct VertexSkinned { pub pos: gpu.Vec3, pub normal: gpu.Vec3, pub tangent: gpu.Vec3,
+pub struct VertexSkinned { pub pos: bgpu.Vec3, pub normal: bgpu.Vec3, pub tangent: bgpu.Vec3,
                            pub uv: simd<f32, 2>, pub joints_packed: u32, pub weights_packed: u64, pub pad: u32 }
 pub fn pack_joints4(b0: u32, b1: u32, b2: u32, b3: u32) -> u32
 pub fn pack_weights_half4(w: simd<f32, 4>) -> u64
@@ -655,17 +655,17 @@ pub fn VertexStatic.encode_le(v: VertexStatic) -> [u8; 48]
 pub fn VertexSkinned.encode_le(v: VertexSkinned) -> [u8; 60]
 
 pub struct StaticMesh { pub name: str = "", pub verts: Vec<VertexStatic> = [], pub indices: Vec<u32> = [],
-                        pub aabb: scene3d.Aabb = scene3d.Aabb.empty() }
-pub struct Joint { pub name: str, pub bone_index: u32, pub inverse_bind: scene3d.Mat4 }
+                        pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty() }
+pub struct Joint { pub name: str, pub bone_index: u32, pub inverse_bind: bgpu.scene3d.Mat4 }
 pub struct SkinnedMesh { pub name: str = "", pub verts: Vec<VertexSkinned> = [], pub indices: Vec<u32> = [],
-                         pub aabb: scene3d.Aabb = scene3d.Aabb.empty(), pub joints: Vec<Joint> = [] }
+                         pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty(), pub joints: Vec<Joint> = [] }
 pub enum Mesh { Static(StaticMesh), Skinned(SkinnedMesh) }
-pub fn Mesh.aabb(m: Mesh) -> scene3d.Aabb
+pub fn Mesh.aabb(m: Mesh) -> bgpu.scene3d.Aabb
 pub fn Mesh.index_count(m: Mesh) -> u32
 pub fn Mesh.is_skinned(m: Mesh) -> bool
 pub struct PackedMesh { pub vertex_bytes: Vec<u8> = [], pub index_bytes: Vec<u8> = [],
                         pub stride: u32 = 0u32, pub index_count: u32 = 0u32,
-                        pub aabb: scene3d.Aabb = scene3d.Aabb.empty(), pub skinned: bool = false }
+                        pub aabb: bgpu.scene3d.Aabb = bgpu.scene3d.Aabb.empty(), pub skinned: bool = false }
 pub fn pack_static(m: StaticMesh) -> PackedMesh      // stride 48
 pub fn pack_skinned(m: SkinnedMesh) -> PackedMesh    // stride 60; joints clamped to 8 bones with saturating pack
 pub struct PbrMaterial { pub base_color: simd<f32, 4>, pub metallic: f32 = 0.0, pub roughness: f32 = 1.0,
@@ -679,7 +679,7 @@ pub struct GlbImage { pub mime: str, pub data: Vec<u8> }
 Builders (`builders.blood`, each returns `StaticMesh` with `aabb` computed; degenerate sizes clamp,
 never trap):
 ```blood
-pub fn box_mesh(half_extents: gpu.Vec3) -> StaticMesh                       // 24 verts, flat facets
+pub fn box_mesh(half_extents: bgpu.Vec3) -> StaticMesh                       // 24 verts, flat facets
 pub fn plane_mesh(width: f32, height: f32, seg_x: u32, seg_y: u32) -> StaticMesh  // XZ, +Y normal
 pub fn grid_mesh(width: f32, height: f32, seg_x: u32, seg_y: u32) -> StaticMesh   // alias of plane_mesh
 pub fn sphere_mesh(radius: f32, stacks: u32, slices: u32) -> StaticMesh
@@ -688,7 +688,7 @@ pub fn torus_mesh(radius: f32, tube: f32, ring_seg: u32, tube_seg: u32) -> Stati
 pub fn icosphere_mesh(radius: f32, subdiv: u32) -> StaticMesh
 pub fn lathe_mesh(profile: Vec<simd<f32, 2>>, segments: u32) -> StaticMesh  // profile = (r, y) bottom→top
 pub fn heightfield_mesh(heights: Vec<f32>, nx: u32, nz: u32, cell: f32) -> StaticMesh
-pub fn compute_aabb_static(m: StaticMesh) -> scene3d.Aabb
+pub fn compute_aabb_static(m: StaticMesh) -> bgpu.scene3d.Aabb
 pub fn compute_smooth_normals(mut m: StaticMesh)                             // weld by exact position, area-weighted
 pub fn compute_creased_normals(mut m: StaticMesh, angle_deg: f32)            // split where face-normal angle > threshold
 pub fn compute_tangents(mut m: StaticMesh)                                   // Lengyel et al.; w = sign of det
@@ -698,18 +698,18 @@ pub fn weld_static(m: StaticMesh) -> StaticMesh                              // 
 GLB loader (`glb.blood`, pure Blood, `std.json` under `caps: []` — W2-G verifies the live `std.json`
 API from the toolchain stdlib before writing against it; do not invent signatures):
 ```blood
-pub fn load_glb(bytes: [u8]) -> (Vec<mesh.Mesh>, Vec<mesh.PbrMaterial>, Vec<mesh.GlbImage>, Vec<shader_ir.Diagnostic>)
-pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<mesh.Mesh>, Vec<mesh.PbrMaterial>, Vec<mesh.GlbImage>, Vec<shader_ir.Diagnostic>)
+pub fn load_glb(bytes: [u8]) -> (Vec<bgpu.mesh.Mesh>, Vec<bgpu.mesh.PbrMaterial>, Vec<bgpu.mesh.GlbImage>, Vec<bgpu.ir.Diagnostic>)
+pub fn load_glb_json_bin(json_text: str, bin: [u8]) -> (Vec<bgpu.mesh.Mesh>, Vec<bgpu.mesh.PbrMaterial>, Vec<bgpu.mesh.GlbImage>, Vec<bgpu.ir.Diagnostic>)
 ```
 Parses glTF 2.0 binary container (magic `glTF`, JSON + BIN chunks); accessors `POSITION/NORMAL/TANGENT?/
 TEXCOORD_0/JOINTS_0/WEIGHTS_0`; indices `u32` (also accept `u16`); missing NORMAL ⇒ computed smooth,
 missing TANGENT ⇒ Lengyel; core PBR materials (`pbrMetallicRoughness`, normal/emissive, alphaCutoff,
-doubleSided); skins → `Joint` list with `inverse_bind` (column-major glTF → `scene3d.Mat4`);
+doubleSided); skins → `Joint` list with `inverse_bind` (column-major glTF → `bgpu.scene3d.Mat4`);
 embedded images only (`bufferView`); external-URI images ⇒ error diag. Meshes with JOINTS_0 ⇒
 `SkinnedMesh` (joints beyond the first 8 packed saturate + warning diag), else `StaticMesh`.
 Malformed input ⇒ diagnostics, never a trap/panic path.
 
-### 5.9 API + shaders (`bgpu`, `bgpu_shaders.*`) — W3-B / W3-A
+### 5.9 API + shaders (`bgpu`, `bgpu.shaders.*`) — W3-B / W3-A
 
 ```blood
 // compiler/api.blood — CompiledShader gains (existing fields unchanged):
@@ -721,27 +721,27 @@ pub struct CompiledShader {
     pub hlsl_vertex: str = ""
     pub hlsl_fragment: str = ""
     pub hlsl_compute: str = ""
-    pub bindings: shader_ir.BindingTable = shader_ir.BindingTable { entries: [] }
+    pub bindings: bgpu.ir.BindingTable = bgpu.ir.BindingTable { entries: [] }
 }
 // compile(files, abi): after WGSL, per present stage emit_spirv + emit_hlsl (diags appended, fail-closed
-// per backend: a SPIR-V/HLSL error empties only that backend's fields), bindings = shader_check.reflect(m, abi).
+// per backend: a SPIR-V/HLSL error empties only that backend's fields), bindings = bgpu.check.reflect(m, abi).
 // compile_vein_door(files) signature and DoorBundle unchanged.
 ```
 
-Shaders (each file = host module + shader source; CPU tests call entries with `gpu.*` stubs;
+Shaders (each file = host module + shader source; CPU tests call entries with `bgpu.*` stubs;
 bindings frozen as below — group 0 everywhere):
 
-- `shaders/common.blood` (`bgpu_shaders.common`): shared structs + helpers, no entries.
+- `shaders/common.blood` (`bgpu.shaders.common`): shared structs + helpers, no entries.
   ```blood
-  pub struct SurfaceFxUniform { pub tint: simd<f32,4>, pub fx: simd<f32,4>, pub rim: simd<f32,4> } // == anim.SurfaceFx (48B, 12 f32)
-  pub fn surface_fx_uniform(fx: anim.SurfaceFx) -> SurfaceFxUniform          // CPU-side bridge (host fn, not lowered entry)
-  pub struct FrameUbo { pub view_proj: gpu.Mat4, pub light_view_proj: gpu.Mat4, pub cam_pos: gpu.Vec3, pub pad0: f32,
-                        pub sun_dir: gpu.Vec3, pub shadow_texel: f32, pub fog_density: f32, pub time: f32,
+  pub struct SurfaceFxUniform { pub tint: simd<f32,4>, pub fx: simd<f32,4>, pub rim: simd<f32,4> } // == bgpu.anim.SurfaceFx (48B, 12 f32)
+  pub fn surface_fx_uniform(fx: bgpu.anim.SurfaceFx) -> SurfaceFxUniform          // CPU-side bridge (host fn, not lowered entry)
+  pub struct FrameUbo { pub view_proj: bgpu.Mat4, pub light_view_proj: bgpu.Mat4, pub cam_pos: bgpu.Vec3, pub pad0: f32,
+                        pub sun_dir: bgpu.Vec3, pub shadow_texel: f32, pub fog_density: f32, pub time: f32,
                         pub sun_color: simd<f32,4>, pub fog_color: simd<f32,4> }
-  pub struct BonePalette { pub bones: [gpu.Mat4; 8] }                        // == anim.BonePose bone matrices upload form
+  pub struct BonePalette { pub bones: [bgpu.Mat4; 8] }                        // == bgpu.anim.BonePose bone matrices upload form
   pub fn fog_factor(dist: f32, density: f32) -> f32
   pub fn apply_fog(color: simd<f32,4>, fog: simd<f32,4>, factor: f32) -> simd<f32,4>
-  pub fn skin_vertex(pos: gpu.Vec3, nrm: gpu.Vec3, tan: gpu.Vec3, joints: u32, weights: simd<f32,4>, pal: BonePalette) -> (gpu.Vec3, gpu.Vec3, gpu.Vec3)
+  pub fn skin_vertex(pos: bgpu.Vec3, nrm: bgpu.Vec3, tan: bgpu.Vec3, joints: u32, weights: simd<f32,4>, pal: BonePalette) -> (bgpu.Vec3, bgpu.Vec3, bgpu.Vec3)
   pub fn unpack_joints(packed: u32) -> [u32; 4]
   ```
   Helpers must lower through the front-end (plain arithmetic/bit ops only). `surface_fx_uniform` is
@@ -750,7 +750,7 @@ bindings frozen as below — group 0 everywhere):
   into `common` as a `/// @host` documented fn and adjust with W2-A's documented behavior, wave order
   prevents needing it: W2-A already landed).
 - `shaders/pbr_lit.blood`: `Vertex { position@0:Vec3, normal@1:Vec3, tangent@2:Vec3, uv@3:simd2 }`
-  (matches `mesh.VertexStatic` attribute order, pad dropped),
+  (matches `bgpu.mesh.VertexStatic` attribute order, pad dropped),
   `Varying { position builtin, world_pos@0, normal@1, tangent@2, uv@3 }`,
   `vs(v: Vertex, frame: FrameUbo @g0b0) -> Varying`,
   `fs(frame @g0b0, albedo: Tex2D @g0b1, samp: Sampler @g0b2, metallic_rough: Tex2D @g0b3,
@@ -762,13 +762,13 @@ bindings frozen as below — group 0 everywhere):
   `vs(v: SkinVertex, frame @g0b0, palette: BonePalette @g0b1) -> Varying` (skins via `common.skin_vertex`),
   `fs(frame @g0b0, albedo @g0b1, samp @g0b2, metallic_rough @g0b3, shadow @g0b4, shadow_samp @g0b5,
       fx @g0b6, v) -> FragOut` (identical shading core to pbr_lit).
-- `shaders/shadow_depth.blood`: `vs(v: PosVertex{position@0:Vec3}, light: LightUbo{light_view_proj: gpu.Mat4} @g0b0) -> Varying{position builtin}`
+- `shaders/shadow_depth.blood`: `vs(v: PosVertex{position@0:Vec3}, light: LightUbo{light_view_proj: bgpu.Mat4} @g0b0) -> Varying{position builtin}`
   and `fs(v) -> FragOut{colour@0}` writing depth only (returns any colour; depth is the side effect).
   Skinned variant: a second `/// @vertex pub fn vs_skinned(...)` entry in the same file **iff** W2-A
   multi-entry lowering is confirmed (front tests pin it); otherwise W3-A documents that skinned
   shadow uses `skinned_pbr` with a depth-only host pipeline state — no new file may be created.
 - `shaders/tonemap_post.blood`: fullscreen triangle from `vertex_index`
-  (`vs(@gpu.builtin(vertex_index) i: u32) -> Varying{position builtin, uv@0}`),
+  (`vs(@bgpu.builtin(vertex_index) i: u32) -> Varying{position builtin, uv@0}`),
   `fs(hdr: Tex2D @g0b0, samp @g0b1, params: PostParams{exposure: f32, bloom: f32, vignette: f32, pad: f32} @g0b2, v) -> FragOut`
   ACES approximation + exposure + vignette, sRGB-ish gamma documented in-file.
 - `shaders/skybox.blood`: `vs(v: Vertex)` (cube-corner positions, `view_proj` without translation

@@ -1,4 +1,4 @@
-namespace render_graph
+namespace bgpu.graph
 
 // Data-driven render graph: targets and passes are declared once, then
 // compile() culls dead passes, topologically sorts the live ones,

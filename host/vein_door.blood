@@ -4,7 +4,7 @@
 /// (uniform binding 0, std140-compatible), and `door_place`, `door_on_screen` and `door_cover`
 /// are line-for-line CPU equivalents of the WGSL functions so `.blood` shaders can be tested
 /// under `blood test`.
-namespace gpu
+namespace bgpu
 
 /// Bytes in a `Door` uniform block (28 × 4).
 pub const DOOR_BYTES: u64 = 112u64
@@ -62,7 +62,7 @@ fn door_lane(v: simd<f32, 4>, i: u64) -> f32 {
     std.simd.f32x4.lane(v, i)
 }
 
-/// Where the point `p` of the screen goes, for `@gpu.builtin(position)` (`door.wgsl:33-36`).
+/// Where the point `p` of the screen goes, for `@bgpu.builtin(position)` (`door.wgsl:33-36`).
 /// `z` is `0` (nearest); a door with depth overrides it in `[0, 1]`.
 pub fn door_place(door: Door, p: simd<f32, 2>) -> simd<f32, 4> {
     let px = lane2(p, 0u64)

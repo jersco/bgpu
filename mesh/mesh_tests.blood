@@ -2,7 +2,7 @@
 /// procedural builders, normal/tangent/weld operations, and the pure-Blood
 /// glTF/GLB loader (synthetic binaries built in memory). Run with
 /// `blood test -k "mesh."`.
-namespace mesh
+namespace bgpu.mesh
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -10,15 +10,15 @@ fn t_near(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
 }
 
-fn t_v3_near(a: gpu.Vec3, b: gpu.Vec3, eps: f32) -> bool {
+fn t_v3_near(a: bgpu.Vec3, b: bgpu.Vec3, eps: f32) -> bool {
     a.near(b, eps)
 }
 
-fn t_unit(v: gpu.Vec3) -> bool {
+fn t_unit(v: bgpu.Vec3) -> bool {
     t_near(v.length(), 1.0, 1.0e-4)
 }
 
-fn t_finite3(v: gpu.Vec3) -> bool {
+fn t_finite3(v: bgpu.Vec3) -> bool {
     std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
 }
 
@@ -34,13 +34,13 @@ fn t_all_unit_normals(m: StaticMesh) -> bool {
     ok
 }
 
-fn t_tri_normal(m: StaticMesh, t: u64) -> gpu.Vec3 {
+fn t_tri_normal(m: StaticMesh, t: u64) -> bgpu.Vec3 {
     let a = m.verts[m.indices[t * 3u64].to_u64()].pos
     let b = m.verts[m.indices[t * 3u64 + 1u64].to_u64()].pos
     let c = m.verts[m.indices[t * 3u64 + 2u64].to_u64()].pos
     let cr = b.sub(a).cross(c.sub(a))
     let l = cr.length()
-    if l > 0.0 { cr.scale(1.0 / l) } else { gpu.v3s(0.0) }
+    if l > 0.0 { cr.scale(1.0 / l) } else { bgpu.v3s(0.0) }
 }
 
 /// Signed volume via the divergence theorem (positive == CCW outward).
@@ -60,18 +60,18 @@ fn t_signed_volume(m: StaticMesh) -> f32 {
 fn t_zero_frames(mut m: StaticMesh) {
     for i in 0..m.verts.len() {
         let v = m.verts[i]
-        m.verts[i] = VertexStatic { pos: v.pos, normal: gpu.v3s(0.0), tangent: gpu.v3s(0.0), uv: v.uv, pad: 0.0 }
+        m.verts[i] = VertexStatic { pos: v.pos, normal: bgpu.v3s(0.0), tangent: bgpu.v3s(0.0), uv: v.uv, pad: 0.0 }
     }
 }
 
-fn t_has_error(diags: Vec<shader_ir.Diagnostic>) -> bool {
+fn t_has_error(diags: Vec<bgpu.ir.Diagnostic>) -> bool {
     for i in 0..diags.len() {
         if diags[i].severity == .Error { return true }
     }
     false
 }
 
-fn t_has_warning(diags: Vec<shader_ir.Diagnostic>) -> bool {
+fn t_has_warning(diags: Vec<bgpu.ir.Diagnostic>) -> bool {
     for i in 0..diags.len() {
         if diags[i].severity == .Warning { return true }
     }
@@ -117,18 +117,18 @@ fn t_make_glb(json: str, bin: Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn t_static_v(pos: gpu.Vec3, nor: gpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
-    VertexStatic { pos, normal: nor, tangent: gpu.v3s(0.0), uv, pad: 0.0 }
+fn t_static_v(pos: bgpu.Vec3, nor: bgpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
+    VertexStatic { pos, normal: nor, tangent: bgpu.v3s(0.0), uv, pad: 0.0 }
 }
 
 // ── Byte-exact layouts ───────────────────────────────────────────────────────
 
 test "vertex static encode_le is byte exact 48" {
     let v = VertexStatic {
-        pos: gpu.v3(1.0, 2.0, 3.0)
-        normal: gpu.v3(0.0, 1.0, 0.0)
-        tangent: gpu.v3(1.0, 0.0, 0.0)
-        uv: gpu.v2(0.5, 0.25)
+        pos: bgpu.v3(1.0, 2.0, 3.0)
+        normal: bgpu.v3(0.0, 1.0, 0.0)
+        tangent: bgpu.v3(1.0, 0.0, 0.0)
+        uv: bgpu.v2(0.5, 0.25)
         pad: -1.0
     }
     let e = v.encode_le()
@@ -153,12 +153,12 @@ test "vertex static encode_le is byte exact 48" {
 
 test "vertex skinned encode_le is byte exact 60" {
     let v = VertexSkinned {
-        pos: gpu.v3(1.0, 0.0, 0.0)
-        normal: gpu.v3(0.0, 1.0, 0.0)
-        tangent: gpu.v3(0.0, 0.0, 1.0)
-        uv: gpu.v2(1.0, 1.0)
+        pos: bgpu.v3(1.0, 0.0, 0.0)
+        normal: bgpu.v3(0.0, 1.0, 0.0)
+        tangent: bgpu.v3(0.0, 0.0, 1.0)
+        uv: bgpu.v2(1.0, 1.0)
         joints_packed: pack_joints4(1u32, 2u32, 3u32, 4u32)
-        weights_packed: pack_weights_half4(gpu.v4(1.0, 0.0, 0.0, 0.0))
+        weights_packed: pack_weights_half4(bgpu.v4(1.0, 0.0, 0.0, 0.0))
         pad: 0xDEADBEEFu32
     }
     let e = v.encode_le()
@@ -180,55 +180,55 @@ test "pack joints4 saturates" {
 }
 
 test "half pack lane order and exact values" {
-    let p = pack_weights_half4(gpu.v4(1.0, 0.5, 0.25, 0.0))
+    let p = pack_weights_half4(bgpu.v4(1.0, 0.5, 0.25, 0.0))
     assert p == 0x0000340038003C00u64
     let back = unpack_weights_half4(p)
-    assert gpu.x(back) == 1.0 && gpu.y(back) == 0.5 && gpu.z(back) == 0.25 && gpu.w(back) == 0.0
-    let q = pack_weights_half4(gpu.v4(-2.0, 65504.0, -0.0, 0.0999755859375))
+    assert bgpu.x(back) == 1.0 && bgpu.y(back) == 0.5 && bgpu.z(back) == 0.25 && bgpu.w(back) == 0.0
+    let q = pack_weights_half4(bgpu.v4(-2.0, 65504.0, -0.0, 0.0999755859375))
     let bq = unpack_weights_half4(q)
-    assert gpu.x(bq) == -2.0
-    assert gpu.y(bq) == 65504.0
-    assert gpu.z(bq) == 0.0
-    assert t_near(gpu.w(bq), 0.0999755859375, 0.0)
+    assert bgpu.x(bq) == -2.0
+    assert bgpu.y(bq) == 65504.0
+    assert bgpu.z(bq) == 0.0
+    assert t_near(bgpu.w(bq), 0.0999755859375, 0.0)
 }
 
 test "half round trip nearest and extremes" {
-    let r1 = unpack_weights_half4(pack_weights_half4(gpu.v4s(0.1)))
-    assert t_near(gpu.x(r1), 0.0999755859375, 1.0e-7)
-    let r2 = unpack_weights_half4(pack_weights_half4(gpu.v4s(1.0e-5)))
-    assert t_near(gpu.x(r2), 1.0e-5, 1.0e-7)
+    let r1 = unpack_weights_half4(pack_weights_half4(bgpu.v4s(0.1)))
+    assert t_near(bgpu.x(r1), 0.0999755859375, 1.0e-7)
+    let r2 = unpack_weights_half4(pack_weights_half4(bgpu.v4s(1.0e-5)))
+    assert t_near(bgpu.x(r2), 1.0e-5, 1.0e-7)
     // Below half the smallest binary16 subnormal: rounds to zero.
-    let r3 = unpack_weights_half4(pack_weights_half4(gpu.v4s(1.0e-8)))
-    assert gpu.x(r3) == 0.0
+    let r3 = unpack_weights_half4(pack_weights_half4(bgpu.v4s(1.0e-8)))
+    assert bgpu.x(r3) == 0.0
     // Overflow to infinity, NaN stays NaN.
-    let r4 = unpack_weights_half4(pack_weights_half4(gpu.v4(70000.0, std.f32.NAN, -70000.0, 0.0)))
-    assert std.f32.is_infinite(gpu.x(r4))
-    assert std.f32.is_nan(gpu.y(r4))
-    assert std.f32.is_infinite(gpu.z(r4))
+    let r4 = unpack_weights_half4(pack_weights_half4(bgpu.v4(70000.0, std.f32.NAN, -70000.0, 0.0)))
+    assert std.f32.is_infinite(bgpu.x(r4))
+    assert std.f32.is_nan(bgpu.y(r4))
+    assert std.f32.is_infinite(bgpu.z(r4))
     // Negative zero keeps its sign bit through the round trip.
-    let r5 = unpack_weights_half4(pack_weights_half4(gpu.v4s(-0.0)))
-    assert std.f32.to_bits(gpu.x(r5)) == 0x80000000u32
+    let r5 = unpack_weights_half4(pack_weights_half4(bgpu.v4s(-0.0)))
+    assert std.f32.to_bits(bgpu.x(r5)) == 0x80000000u32
 }
 
 test "pack static and skinned strides" {
-    let b = box_mesh(gpu.v3s(1.0))
+    let b = box_mesh(bgpu.v3s(1.0))
     let pb = pack_static(b)
     assert pb.stride == 48u32
     assert pb.vertex_bytes.len() == b.verts.len() * 48u64
     assert pb.index_bytes.len() == b.indices.len() * 4u64
     assert pb.index_count == 36u32
     assert !pb.skinned
-    assert t_v3_near(pb.aabb.min, gpu.v3s(-1.0), 0.0)
+    assert t_v3_near(pb.aabb.min, bgpu.v3s(-1.0), 0.0)
     let sv = VertexSkinned {
-        pos: gpu.v3s(0.0)
-        normal: gpu.v3(0.0, 1.0, 0.0)
-        tangent: gpu.v3s(0.0)
-        uv: gpu.v2(0.0, 0.0)
+        pos: bgpu.v3s(0.0)
+        normal: bgpu.v3(0.0, 1.0, 0.0)
+        tangent: bgpu.v3s(0.0)
+        uv: bgpu.v2(0.0, 0.0)
         joints_packed: pack_joints4(9u32, 0u32, 0u32, 0u32)
-        weights_packed: pack_weights_half4(gpu.v4(1.0, 0.0, 0.0, 0.0))
+        weights_packed: pack_weights_half4(bgpu.v4(1.0, 0.0, 0.0, 0.0))
         pad: 0u32
     }
-    let sm = SkinnedMesh { name: "s", verts: [sv], indices: [0u32], aabb: scene3d.Aabb.empty(), joints: [] }
+    let sm = SkinnedMesh { name: "s", verts: [sv], indices: [0u32], aabb: bgpu.scene3d.Aabb.empty(), joints: [] }
     let ps = pack_skinned(sm)
     assert ps.stride == 60u32
     assert ps.vertex_bytes.len() == 60u64
@@ -240,11 +240,11 @@ test "pack static and skinned strides" {
 // ── Builders ─────────────────────────────────────────────────────────────────
 
 test "box mesh counts bounds winding" {
-    let m = box_mesh(gpu.v3(1.0, 2.0, 3.0))
+    let m = box_mesh(bgpu.v3(1.0, 2.0, 3.0))
     assert m.verts.len() == 24u64
     assert m.indices.len() == 36u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, -2.0, -3.0), 0.0)
-    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 2.0, 3.0), 0.0)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-1.0, -2.0, -3.0), 0.0)
+    assert t_v3_near(m.aabb.max, bgpu.v3(1.0, 2.0, 3.0), 0.0)
     assert t_all_unit_normals(m)
     assert t_near(t_signed_volume(m), 48.0, 1.0e-3)
     // Flat facets: all four verts of face 0 share its normal.
@@ -255,10 +255,10 @@ test "plane and grid mesh" {
     let m = plane_mesh(2.0, 3.0, 2u32, 1u32)
     assert m.verts.len() == 6u64
     assert m.indices.len() == 12u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.5), 1.0e-6)
-    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 0.0, 1.5), 1.0e-6)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-1.0, 0.0, -1.5), 1.0e-6)
+    assert t_v3_near(m.aabb.max, bgpu.v3(1.0, 0.0, 1.5), 1.0e-6)
     for t in 0..(m.indices.len() / 3u64) {
-        assert t_v3_near(t_tri_normal(m, t), gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+        assert t_v3_near(t_tri_normal(m, t), bgpu.v3(0.0, 1.0, 0.0), 1.0e-6)
     }
     let g = grid_mesh(2.0, 2.0, 1u32, 1u32)
     assert g.verts.len() == 4u64 && g.indices.len() == 6u64
@@ -268,8 +268,8 @@ test "sphere mesh counts bounds normals volume" {
     let m = sphere_mesh(2.0, 4u32, 8u32)
     assert m.verts.len() == 45u64
     assert m.indices.len() == 192u64
-    assert t_v3_near(m.aabb.min, gpu.v3s(-2.0), 1.0e-6)
-    assert t_v3_near(m.aabb.max, gpu.v3s(2.0), 1.0e-6)
+    assert t_v3_near(m.aabb.min, bgpu.v3s(-2.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, bgpu.v3s(2.0), 1.0e-6)
     assert t_all_unit_normals(m)
     let vol = t_signed_volume(m)
     assert vol > 15.0 && vol < 34.0
@@ -279,8 +279,8 @@ test "cylinder mesh with and without caps" {
     let m = cylinder_mesh(1.0, 2.0, 8u32, true, true)
     assert m.verts.len() == 36u64
     assert m.indices.len() == 96u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, -1.0, -1.0), 1.0e-6)
-    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-1.0, -1.0, -1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, bgpu.v3(1.0, 1.0, 1.0), 1.0e-6)
     assert t_all_unit_normals(m)
     assert t_signed_volume(m) > 4.0
     let open = cylinder_mesh(1.0, 2.0, 8u32, false, false)
@@ -291,8 +291,8 @@ test "torus mesh counts bounds volume" {
     let m = torus_mesh(2.0, 0.5, 8u32, 8u32)
     assert m.verts.len() == 81u64
     assert m.indices.len() == 384u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-2.5, -0.5, -2.5), 1.0e-6)
-    assert t_v3_near(m.aabb.max, gpu.v3(2.5, 0.5, 2.5), 1.0e-6)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-2.5, -0.5, -2.5), 1.0e-6)
+    assert t_v3_near(m.aabb.max, bgpu.v3(2.5, 0.5, 2.5), 1.0e-6)
     assert t_all_unit_normals(m)
     let vol = t_signed_volume(m)
     assert vol > 5.0 && vol < 12.0
@@ -313,12 +313,12 @@ test "icosphere mesh counts across subdivisions" {
 }
 
 test "lathe mesh profile normals and counts" {
-    let prof: Vec<simd<f32, 2>> = [gpu.v2(0.0, 0.0), gpu.v2(1.0, 0.0), gpu.v2(1.0, 1.0), gpu.v2(0.0, 1.0)]
+    let prof: Vec<simd<f32, 2>> = [bgpu.v2(0.0, 0.0), bgpu.v2(1.0, 0.0), bgpu.v2(1.0, 1.0), bgpu.v2(0.0, 1.0)]
     let m = lathe_mesh(prof, 8u32)
     assert m.verts.len() == 36u64
     assert m.indices.len() == 144u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.0), 1.0e-6)
-    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-1.0, 0.0, -1.0), 1.0e-6)
+    assert t_v3_near(m.aabb.max, bgpu.v3(1.0, 1.0, 1.0), 1.0e-6)
     assert t_all_unit_normals(m)
     // Bottom row faces down (profile turns outward), top row faces up.
     assert t_near(m.verts[0].normal.y, -1.0, 1.0e-6)
@@ -330,18 +330,18 @@ test "heightfield mesh" {
     let hs: Vec<f32> = [0.0, 1.0, 1.0, 0.0]
     let m = heightfield_mesh(hs, 2u32, 2u32, 2.0)
     assert m.verts.len() == 4u64 && m.indices.len() == 6u64
-    assert t_v3_near(m.aabb.min, gpu.v3(-1.0, 0.0, -1.0), 0.0)
-    assert t_v3_near(m.aabb.max, gpu.v3(1.0, 1.0, 1.0), 0.0)
+    assert t_v3_near(m.aabb.min, bgpu.v3(-1.0, 0.0, -1.0), 0.0)
+    assert t_v3_near(m.aabb.max, bgpu.v3(1.0, 1.0, 1.0), 0.0)
     assert t_all_unit_normals(m)
     // Sloped corners tilt away from straight-up.
     assert m.verts[1].normal.y < 0.999
-    assert t_v3_near(m.verts[0].normal, gpu.v3(0.0, 1.0, 0.0), 1.0e-6)
+    assert t_v3_near(m.verts[0].normal, bgpu.v3(0.0, 1.0, 0.0), 1.0e-6)
 }
 
 test "degenerate builders never trap" {
-    let b = box_mesh(gpu.v3s(0.0))
+    let b = box_mesh(bgpu.v3s(0.0))
     assert b.verts.len() == 24u64 && t_aabb_finite(b) && !b.aabb.is_empty()
-    let bn = box_mesh(gpu.v3(std.f32.NAN, 1.0, 1.0))
+    let bn = box_mesh(bgpu.v3(std.f32.NAN, 1.0, 1.0))
     assert t_aabb_finite(bn)
     let p = plane_mesh(0.0, 0.0, 0u32, 0u32)
     assert p.verts.len() == 4u64 && t_aabb_finite(p)
@@ -356,7 +356,7 @@ test "degenerate builders never trap" {
     let empty_prof: Vec<simd<f32, 2>> = []
     let l0 = lathe_mesh(empty_prof, 0u32)
     assert l0.verts.len() == 0u64 && l0.aabb.is_empty()
-    let one_prof: Vec<simd<f32, 2>> = [gpu.v2(1.0, 1.0)]
+    let one_prof: Vec<simd<f32, 2>> = [bgpu.v2(1.0, 1.0)]
     let l1 = lathe_mesh(one_prof, 0u32)
     assert l1.verts.len() == 4u64 && l1.indices.len() == 0u64
     let h0 = heightfield_mesh([], 0u32, 0u32, 0.0)
@@ -371,22 +371,22 @@ test "degenerate builders never trap" {
 test "smooth normals weld by position" {
     // Bent quad sharing verts 0 and 2 at a 90-degree crease.
     let vs: Vec<VertexStatic> = [
-        t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 0.0)),
-        t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(1.0, 0.0)),
-        t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
-        t_static_v(gpu.v3(0.0, 1.0, 1.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+        t_static_v(bgpu.v3(0.0, 0.0, 0.0), bgpu.v3s(0.0), bgpu.v2(0.0, 0.0)),
+        t_static_v(bgpu.v3(1.0, 0.0, 0.0), bgpu.v3s(0.0), bgpu.v2(1.0, 0.0)),
+        t_static_v(bgpu.v3(0.0, 1.0, 0.0), bgpu.v3s(0.0), bgpu.v2(0.0, 1.0)),
+        t_static_v(bgpu.v3(0.0, 1.0, 1.0), bgpu.v3s(0.0), bgpu.v2(0.0, 1.0)),
     ]
     var_mesh_check(vs)
 }
 
 fn var_mesh_check(vs: Vec<VertexStatic>) {
-    let m = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: bgpu.scene3d.Aabb.empty() }
     let m2 = m
     compute_smooth_normals(mut m2)
     let d = std.f32.sqrt(0.5)
-    assert t_v3_near(m2.verts[0].normal, gpu.v3(d, 0.0, d), 1.0e-5)
-    assert t_v3_near(m2.verts[1].normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-5)
-    assert t_v3_near(m2.verts[3].normal, gpu.v3(1.0, 0.0, 0.0), 1.0e-5)
+    assert t_v3_near(m2.verts[0].normal, bgpu.v3(d, 0.0, d), 1.0e-5)
+    assert t_v3_near(m2.verts[1].normal, bgpu.v3(0.0, 0.0, 1.0), 1.0e-5)
+    assert t_v3_near(m2.verts[3].normal, bgpu.v3(1.0, 0.0, 0.0), 1.0e-5)
 }
 
 test "smooth normals on zeroed sphere are radial" {
@@ -411,12 +411,12 @@ test "smooth normals on zeroed sphere are radial" {
 
 test "creased normals split and merge by angle" {
     let vs: Vec<VertexStatic> = [
-        t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 0.0)),
-        t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3s(0.0), gpu.v2(1.0, 0.0)),
-        t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
-        t_static_v(gpu.v3(0.0, 1.0, 1.0), gpu.v3s(0.0), gpu.v2(0.0, 1.0)),
+        t_static_v(bgpu.v3(0.0, 0.0, 0.0), bgpu.v3s(0.0), bgpu.v2(0.0, 0.0)),
+        t_static_v(bgpu.v3(1.0, 0.0, 0.0), bgpu.v3s(0.0), bgpu.v2(1.0, 0.0)),
+        t_static_v(bgpu.v3(0.0, 1.0, 0.0), bgpu.v3s(0.0), bgpu.v2(0.0, 1.0)),
+        t_static_v(bgpu.v3(0.0, 1.0, 1.0), bgpu.v3s(0.0), bgpu.v2(0.0, 1.0)),
     ]
-    let base = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let base = StaticMesh { name: "bent", verts: vs.clone(), indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32], aabb: bgpu.scene3d.Aabb.empty() }
     let sharp = base.clone()
     compute_creased_normals(mut sharp, 30.0)
     assert sharp.verts.len() == 6u64
@@ -427,7 +427,7 @@ test "creased normals split and merge by angle" {
     compute_creased_normals(mut smooth, 120.0)
     assert smooth.verts.len() == 4u64
     // Box at 30 degrees keeps flat facets; planes stay merged at 10 degrees.
-    let b = box_mesh(gpu.v3s(1.0))
+    let b = box_mesh(bgpu.v3s(1.0))
     compute_creased_normals(mut b, 30.0)
     assert b.verts.len() == 24u64
     let p = plane_mesh(2.0, 2.0, 2u32, 2u32)
@@ -446,9 +446,9 @@ test "tangents are unit orthogonal with handedness sign" {
     }
     // Plane UVs run +X (u) and +Z (v): left-handed frame in RH Y-up, so w=-1
     // and the tangent points along +X.
-    assert t_v3_near(p.verts[0].tangent, gpu.v3(1.0, 0.0, 0.0), 1.0e-5)
+    assert t_v3_near(p.verts[0].tangent, bgpu.v3(1.0, 0.0, 0.0), 1.0e-5)
     assert p.verts[0].pad == -1.0
-    let b = box_mesh(gpu.v3s(1.0))
+    let b = box_mesh(bgpu.v3s(1.0))
     for i in 0..b.verts.len() {
         let v = b.verts[i]
         assert t_unit(v.tangent)
@@ -458,12 +458,12 @@ test "tangents are unit orthogonal with handedness sign" {
     let m = StaticMesh {
         name: "d"
         verts: [
-            t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
-            t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
-            t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0)),
+            t_static_v(bgpu.v3(0.0, 0.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.0, 0.0)),
+            t_static_v(bgpu.v3(1.0, 0.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.0, 0.0)),
+            t_static_v(bgpu.v3(0.0, 1.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.0, 0.0)),
         ]
         indices: [0u32, 1u32, 2u32]
-        aabb: scene3d.Aabb.empty()
+        aabb: bgpu.scene3d.Aabb.empty()
     }
     compute_tangents(mut m)
     for i in 0..3u64 {
@@ -473,34 +473,34 @@ test "tangents are unit orthogonal with handedness sign" {
 }
 
 test "weld static merges exact duplicates only" {
-    let a = t_static_v(gpu.v3(0.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 0.0))
-    let b = t_static_v(gpu.v3(1.0, 0.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(1.0, 0.0))
-    let c = t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.0, 1.0))
-    let m = StaticMesh { name: "w", verts: [a, b, c, a, b, c], indices: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32], aabb: scene3d.Aabb.empty() }
+    let a = t_static_v(bgpu.v3(0.0, 0.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.0, 0.0))
+    let b = t_static_v(bgpu.v3(1.0, 0.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(1.0, 0.0))
+    let c = t_static_v(bgpu.v3(0.0, 1.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.0, 1.0))
+    let m = StaticMesh { name: "w", verts: [a, b, c, a, b, c], indices: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32], aabb: bgpu.scene3d.Aabb.empty() }
     let w = weld_static(m)
     assert w.verts.len() == 3u64
     assert w.indices.len() == 6u64
     assert w.indices[3] == 0u32 && w.indices[4] == 1u32 && w.indices[5] == 2u32
-    assert t_v3_near(w.aabb.max, gpu.v3(1.0, 1.0, 0.0), 0.0)
+    assert t_v3_near(w.aabb.max, bgpu.v3(1.0, 1.0, 0.0), 0.0)
     // Same position but different UV must not merge.
-    let c2 = t_static_v(gpu.v3(0.0, 1.0, 0.0), gpu.v3(0.0, 0.0, 1.0), gpu.v2(0.5, 1.0))
-    let m2 = StaticMesh { name: "w2", verts: [a, b, c, c2], indices: [0u32, 1u32, 2u32, 0u32, 1u32, 3u32], aabb: scene3d.Aabb.empty() }
+    let c2 = t_static_v(bgpu.v3(0.0, 1.0, 0.0), bgpu.v3(0.0, 0.0, 1.0), bgpu.v2(0.5, 1.0))
+    let m2 = StaticMesh { name: "w2", verts: [a, b, c, c2], indices: [0u32, 1u32, 2u32, 0u32, 1u32, 3u32], aabb: bgpu.scene3d.Aabb.empty() }
     let w2 = weld_static(m2)
     assert w2.verts.len() == 4u64
 }
 
 test "mesh enum accessors" {
-    let s = box_mesh(gpu.v3s(1.0))
+    let s = box_mesh(bgpu.v3s(1.0))
     let ms: Mesh = .Static(s)
     assert !ms.is_skinned()
     assert ms.index_count() == 36u32
-    assert t_v3_near(ms.aabb().max, gpu.v3s(1.0), 0.0)
-    let sk = SkinnedMesh { name: "k", verts: [], indices: [0u32, 1u32, 2u32], aabb: scene3d.Aabb.empty(), joints: [] }
+    assert t_v3_near(ms.aabb().max, bgpu.v3s(1.0), 0.0)
+    let sk = SkinnedMesh { name: "k", verts: [], indices: [0u32, 1u32, 2u32], aabb: bgpu.scene3d.Aabb.empty(), joints: [] }
     let mk: Mesh = .Skinned(sk)
     assert mk.is_skinned()
     assert mk.index_count() == 3u32
     let mat = PbrMaterial.default()
-    assert gpu.x(mat.base_color) == 1.0 && mat.metallic == 0.0 && mat.roughness == 1.0
+    assert bgpu.x(mat.base_color) == 1.0 && mat.metallic == 0.0 && mat.roughness == 1.0
     assert mat.base_color_tex == -1 && mat.alpha_cutoff == 0.0 && !mat.double_sided
 }
 
@@ -517,7 +517,7 @@ test "glb static triangle container round trip" {
     assert meshes.len() == 1u64 && mats.len() == 0u64 && images.len() == 0u64
     assert !meshes[0].is_skinned()
     assert meshes[0].index_count() == 3u32
-    assert t_v3_near(meshes[0].aabb().max, gpu.v3(1.0, 1.0, 0.0), 0.0)
+    assert t_v3_near(meshes[0].aabb().max, bgpu.v3(1.0, 1.0, 0.0), 0.0)
     let ms = match meshes[0] {
         .Static(s) => s,
         .Skinned(_) => s_dummy(),
@@ -525,14 +525,14 @@ test "glb static triangle container round trip" {
     assert ms.name == "tri"
     assert ms.verts.len() == 3u64
     // Missing NORMAL: computed smooth (+Z for this CCW triangle).
-    assert t_v3_near(ms.verts[0].normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+    assert t_v3_near(ms.verts[0].normal, bgpu.v3(0.0, 0.0, 1.0), 1.0e-6)
     // Missing TANGENT: Lengyel frame, orthogonal to the normal.
     assert t_near(ms.verts[0].normal.dot(ms.verts[0].tangent), 0.0, 1.0e-5)
-    assert t_v3_near(ms.verts[1].pos, gpu.v3(1.0, 0.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[1].pos, bgpu.v3(1.0, 0.0, 0.0), 0.0)
 }
 
 fn s_dummy() -> StaticMesh {
-    StaticMesh { name: "dummy", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    StaticMesh { name: "dummy", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
 }
 
 test "glb material image indices and provided attributes" {
@@ -554,13 +554,13 @@ test "glb material image indices and provided attributes" {
     assert diags.len() == 0u64
     assert meshes.len() == 1u64 && mats.len() == 1u64 && images.len() == 1u64
     let mat = mats[0]
-    assert t_near(gpu.x(mat.base_color), 1.0, 0.0)
-    assert t_near(gpu.y(mat.base_color), 0.5, 1.0e-7)
-    assert t_near(gpu.z(mat.base_color), 0.25, 1.0e-7)
+    assert t_near(bgpu.x(mat.base_color), 1.0, 0.0)
+    assert t_near(bgpu.y(mat.base_color), 0.5, 1.0e-7)
+    assert t_near(bgpu.z(mat.base_color), 0.25, 1.0e-7)
     assert t_near(mat.metallic, 0.25, 1.0e-7)
     assert t_near(mat.roughness, 0.75, 1.0e-7)
     assert mat.base_color_tex == 0 && mat.normal_tex == 0 && mat.metallic_roughness_tex == -1
-    assert t_near(gpu.y(mat.emissive), 0.1, 1.0e-7)
+    assert t_near(bgpu.y(mat.emissive), 0.1, 1.0e-7)
     assert t_near(mat.alpha_cutoff, 0.5, 1.0e-7)
     assert mat.double_sided
     assert images[0].mime == "image/png"
@@ -570,7 +570,7 @@ test "glb material image indices and provided attributes" {
         .Skinned(_) => s_dummy(),
     }
     assert ms.indices.len() == 3u64 && ms.indices[2] == 2u32
-    assert t_v3_near(ms.verts[2].pos, gpu.v3(0.0, 1.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[2].pos, bgpu.v3(0.0, 1.0, 0.0), 0.0)
     assert t_near(std.simd.f32x2.lane(ms.verts[1].uv, 0u64), 1.0, 0.0)
     assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 1u64), 1.0, 0.0)
 }
@@ -594,9 +594,9 @@ test "glb interleaved stride and normalized uv" {
         .Static(s) => s,
         .Skinned(_) => s_dummy(),
     }
-    assert t_v3_near(ms.verts[1].pos, gpu.v3(2.0, 0.0, 0.0), 0.0)
-    assert t_v3_near(ms.verts[2].pos, gpu.v3(0.0, 3.0, 0.0), 0.0)
-    assert t_v3_near(ms.verts[0].normal, gpu.v3(0.0, 0.0, 1.0), 0.0)
+    assert t_v3_near(ms.verts[1].pos, bgpu.v3(2.0, 0.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[2].pos, bgpu.v3(0.0, 3.0, 0.0), 0.0)
+    assert t_v3_near(ms.verts[0].normal, bgpu.v3(0.0, 0.0, 1.0), 0.0)
     assert t_near(std.simd.f32x2.lane(ms.verts[0].uv, 0u64), 1.0, 0.0)
     assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 0u64), 128.0 / 255.0, 1.0e-6)
     assert t_near(std.simd.f32x2.lane(ms.verts[2].uv, 1u64), 64.0 / 255.0, 1.0e-6)
@@ -633,19 +633,19 @@ test "glb skinned mesh with joints weights and inverse binds" {
     assert sk.joints.len() == 2u64
     assert sk.joints[0].name == "root" && sk.joints[0].bone_index == 0u32
     assert sk.joints[1].name == "child" && sk.joints[1].bone_index == 1u32
-    let moved = sk.joints[1].inverse_bind.mul_vec3(gpu.v3s(0.0))
-    assert t_v3_near(moved, gpu.v3(10.0, 20.0, 30.0), 1.0e-6)
+    let moved = sk.joints[1].inverse_bind.mul_vec3(bgpu.v3s(0.0))
+    assert t_v3_near(moved, bgpu.v3(10.0, 20.0, 30.0), 1.0e-6)
     let v0 = sk.verts[0]
     assert v0.joints_packed == pack_joints4(0u32, 1u32, 0u32, 0u32)
     let w0 = unpack_weights_half4(v0.weights_packed)
-    assert t_near(gpu.x(w0), 0.75, 1.0e-3)
-    assert t_near(gpu.y(w0), 0.25, 1.0e-3)
+    assert t_near(bgpu.x(w0), 0.75, 1.0e-3)
+    assert t_near(bgpu.y(w0), 0.25, 1.0e-3)
     // Missing NORMAL was computed smooth on the skinned path too.
-    assert t_v3_near(v0.normal, gpu.v3(0.0, 0.0, 1.0), 1.0e-6)
+    assert t_v3_near(v0.normal, bgpu.v3(0.0, 0.0, 1.0), 1.0e-6)
 }
 
 fn sk_dummy() -> SkinnedMesh {
-    SkinnedMesh { name: "dummy", verts: [], indices: [], aabb: scene3d.Aabb.empty(), joints: [] }
+    SkinnedMesh { name: "dummy", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty(), joints: [] }
 }
 
 test "glb malformed containers and json never trap" {

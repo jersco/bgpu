@@ -20,7 +20,7 @@ Today's rendering stack splits across three languages:
      │  Shared Types & State Machine │      Shader Modules           │
      │  • Record / Uniform structs   │      (*.shader.blood)         │
      │  • StateMachine<S, P>         │      • vs / fs / cs           │
-     │  • Blend / Ease / Pose math   │      • gpu.dsl prelude        │
+     │  • Blend / Ease / Pose math   │      • bgpu.dsl prelude        │
      └──────────────┬────────────────┴──────────────┬────────────────┘
                     │                               │
                     │ (compiled by `blood`)         │ (compiled by `pkg/shader`, pure Blood, caps: [])
@@ -39,7 +39,7 @@ Today's rendering stack splits across three languages:
 ```
 
 ### Headline Decisions
-1. **Model A (100% valid `.blood` shaders) is proven feasible.** Live `blood 0.0.25` probes confirmed that field and parameter attributes (`@gpu.location(0)`, `@gpu.builtin(...)`, `@gpu.interpolate(flat)`, `@gpu.packed(unorm8)`, `@gpu.storage(read_write)`, `@gpu.workgroup`, `@gpu.discard`) parse and pass `blood check` with a ~120-line `gpu.dsl` prelude package, and `simd<f32, 2>`/`simd<f32, 4>` already have native `+ - * /` and unary `-`. Shaders run as CPU unit tests under `blood test`.
+1. **Model A (100% valid `.blood` shaders) is proven feasible.** Live `blood 0.0.25` probes confirmed that field and parameter attributes (`@bgpu.location(0)`, `@bgpu.builtin(...)`, `@bgpu.interpolate(flat)`, `@bgpu.packed(unorm8)`, `@bgpu.storage(read_write)`, `@bgpu.workgroup`, `@bgpu.discard`) parse and pass `blood check` with a ~120-line `bgpu.dsl` prelude package, and `simd<f32, 2>`/`simd<f32, 4>` already have native `+ - * /` and unary `-`. Shaders run as CPU unit tests under `blood test`.
 2. **Keep `ui.Shader.code` byte-compatible in Phase 1.** All existing Vein painters (`door.js`, `metal_door.inc`, `door_gl.cpp`) work unchanged on day one; `bnaga` and all string-rewriting post-passes in `vein/cli/shaders.blood` are deleted cleanly.
 3. **Design the IR for Phase 2 compute + storage buffers from day one, skip SPIR-V until Vulkan doors exist.** Metal (MSL), Android GLES 3.1 (GLSL ES 3.10), and WebGPU (WGSL) cover every compute target without a binary SPIR-V emitter (~2.7–4.3k LOC saved until Android Vulkan doors are built).
 4. **Shadow-map depth passes are the #1 live-game upgrade** — they work on all three current painters (including WebGL2) with zero compute shaders.
@@ -101,13 +101,13 @@ shape_field <loc> <kind>x<count> <byte_offset>   // vertex buffer   (divisor 0 /
 
 ### 3.1 Verified Blood 0.0.25 Language Rules
 Every rule below was empirically verified against `blood 0.0.25`:
-- **Field & parameter attributes work verbatim** once stub symbols resolve in `namespace gpu` (`@gpu.location(0)`, `@gpu.builtin(position)`, `@gpu.interpolate(flat)`, `@gpu.packed(unorm8)`, `@gpu.group(0)`, `@gpu.binding(3)`, `@gpu.storage(read_write)`, `@gpu.workgroup`, `@gpu.discard`). Bare flag arguments (`flat`, `unorm8`, `position`, `read_write`, …) need no bindings. Because Blood does not typecheck attribute arguments, our shader compiler validates them strictly.
+- **Field & parameter attributes work verbatim** once stub symbols resolve in `namespace gpu` (`@bgpu.location(0)`, `@bgpu.builtin(position)`, `@bgpu.interpolate(flat)`, `@bgpu.packed(unorm8)`, `@bgpu.group(0)`, `@bgpu.binding(3)`, `@bgpu.storage(read_write)`, `@bgpu.workgroup`, `@bgpu.discard`). Bare flag arguments (`flat`, `unorm8`, `position`, `read_write`, …) need no bindings. Because Blood does not typecheck attribute arguments, our shader compiler validates them strictly.
 - **Function-header attributes are closed** (`@vertex` on a `fn` is a parse error). Entry points use the existing Door naming convention (`vs` / `fs` / `cs`) plus doc pragmas:
   - `/// @vertex`
   - `/// @fragment`
-  - `/// @compute @gpu.workgroup_size(64, 1, 1)`
-- **Return-type attributes aren't parsed:** fragment shaders return `FragOut { @gpu.location(0) pub colour: simd<f32, 4>, @gpu.discard pub cut: bool }` (`cut: true` lowers to `discard;`, and CPU tests can assert `out.cut`).
-- **Native SIMD vector arithmetic:** `simd<f32, 2>` and `simd<f32, 4>` already support `+ - * /` and unary `-` natively in Blood. `gpu.Vec3` uses method chaining (`.add`, `.sub`, `.mul`, `.scale`, `.dot`, `.cross`, `.normalize`, `.mix`, `.clamp`), or hot 3-vector math can use zero-padded `simd<f32, 4>`.
+  - `/// @compute @bgpu.workgroup_size(64, 1, 1)`
+- **Return-type attributes aren't parsed:** fragment shaders return `FragOut { @bgpu.location(0) pub colour: simd<f32, 4>, @bgpu.discard pub cut: bool }` (`cut: true` lowers to `discard;`, and CPU tests can assert `out.cut`).
+- **Native SIMD vector arithmetic:** `simd<f32, 2>` and `simd<f32, 4>` already support `+ - * /` and unary `-` natively in Blood. `bgpu.Vec3` uses method chaining (`.add`, `.sub`, `.mul`, `.scale`, `.dot`, `.cross`, `.normalize`, `.mix`, `.clamp`), or hot 3-vector math can use zero-padded `simd<f32, 4>`.
 - **No top-level mutable globals (`var<private>`):** per-invocation mutable state becomes an explicit `mut` struct parameter (e.g. `mut b: Bender` with `turn: [simd<f32, 4>; 20]`). This eliminates hidden global state on CPU *and* maps 1:1 to MSL `thread T&` threading!
 - **Explicit casts & wrapping integers:** `.to_f32()`, `.to_u32()`, `.to_i32()`, `.to_u64()` (no `as`); integer hash helpers carry `@overflow(wrap)` so CPU `blood test` matches GPU 32-bit wrapping arithmetic without trapping.
 - **No `#include`:** shared shader code (`life.light`, `life.lamps`, `life.bones`, `realm.scene.records`) is imported via normal Blood namespaces and workspace packages.
@@ -115,7 +115,7 @@ Every rule below was empirically verified against `blood 0.0.25`:
 ### 3.2 Prelude Package (`pkg/gpu_dsl`, `namespace gpu`, ~150 LOC, `caps: []`)
 
 ```blood
-namespace gpu
+namespace bgpu
 
 // Attribute stubs (inert to `blood check`, validated and consumed by `pkg/shader`)
 pub fn location(i: u64) -> u64 { i }
@@ -156,36 +156,36 @@ namespace realm.scene.minimap
 
 @derive(Copy)
 pub struct Varying {
-    @gpu.builtin(position) pub position: simd<f32, 4>
-    @gpu.location(0) pub colour: simd<f32, 4>
-    @gpu.location(1) pub at: simd<f32, 2>
-    @gpu.location(2) @gpu.interpolate(flat) pub known: f32
+    @bgpu.builtin(position) pub position: simd<f32, 4>
+    @bgpu.location(0) pub colour: simd<f32, 4>
+    @bgpu.location(1) pub at: simd<f32, 2>
+    @bgpu.location(2) @bgpu.interpolate(flat) pub known: f32
 }
 
 pub struct FragOut {
-    @gpu.location(0) pub colour: simd<f32, 4>
-    @gpu.discard pub cut: bool
+    @bgpu.location(0) pub colour: simd<f32, 4>
+    @bgpu.discard pub cut: bool
 }
 
 /// @vertex
-pub fn vs(door: gpu.Door, c: realm.scene.Cell, @gpu.builtin(vertex_index) i: u32) -> Varying {
+pub fn vs(door: bgpu.Door, c: realm.scene.Cell, @bgpu.builtin(vertex_index) i: u32) -> Varying {
     let u = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { 0.0 }
     let v = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { 0.0 }
-    let at = door.origin + gpu.v2(96.0 + (c.x.to_f32() + u - c.y.to_f32() - v) * 1.5,
+    let at = door.origin + bgpu.v2(96.0 + (c.x.to_f32() + u - c.y.to_f32() - v) * 1.5,
                                   (c.x.to_f32() + u + c.y.to_f32() + v) * 0.75) * door.zoom
-    Varying { position: gpu.door_place(door, at), colour: c.colour, at, known: c.known.to_f32() / 255.0 }
+    Varying { position: bgpu.door_place(door, at), colour: c.colour, at, known: c.known.to_f32() / 255.0 }
 }
 
 /// @fragment
-pub fn fs(door: gpu.Door, v: Varying) -> FragOut {
-    let k = gpu.door_cover(door, v.at)
+pub fn fs(door: bgpu.Door, v: Varying) -> FragOut {
+    let k = bgpu.door_cover(door, v.at)
     FragOut { colour: v.colour * k, cut: false }
 }
 
 test "minimap vertex & fragment run on CPU" {
-    let v = vs(gpu.Door.test_default(), Cell.sample(), 0u32)
-    let out = fs(gpu.Door.test_default(), v)
-    assert !out.cut && gpu.w(out.colour) > 0.0
+    let v = vs(bgpu.Door.test_default(), Cell.sample(), 0u32)
+    let out = fs(bgpu.Door.test_default(), v)
+    assert !out.cut && bgpu.w(out.colour) > 0.0
 }
 ```
 
@@ -200,7 +200,7 @@ Pure Blood library with zero I/O (`caps: []`; tests use `test_caps: [.Fs, .Proce
 3. **Semantic Analyzer & Lowering (`sema.blood`, `lower.blood`)**:
    - Multi-pass resolution (supports arbitrary forward references for `const`, `struct`, `fn`).
    - Enforces the **GPU-legal Blood subset**: rejects heap types (`Vec`, `Map`, `str`), closures, traits/`dyn`, recursion, non-const fixed array lengths, runtime-sized arrays outside the last field of a storage struct, and non-32-bit atomics.
-   - Maps Blood types (`simd<f32, 2>` → `Vec(F32, 2)`, `simd<f32, 4>` → `Vec(F32, 4)`, `gpu.Vec3` → `Vec(F32, 3)`, `FragOut.cut` → `Discard`, `match` → `Switch`, `for i in a..b` → structured `For`, `mut` params → `Param.by_ref = true`).
+   - Maps Blood types (`simd<f32, 2>` → `Vec(F32, 2)`, `simd<f32, 4>` → `Vec(F32, 4)`, `bgpu.Vec3` → `Vec(F32, 3)`, `FragOut.cut` → `Discard`, `match` → `Switch`, `for i in a..b` → structured `For`, `mut` params → `Param.by_ref = true`).
 4. **Typed Structured Shader IR (`ir.blood`)**:
    - `Module { types, structs, consts, globals, funcs, entries, exprs, stmts, blocks }`
    - Exhaustive `Intrinsic` enum (~55 ops: math, derivatives, texture ops, bit/pack ops, Phase 2 barriers & atomics) so adding an op forces all backends to implement it at compile time.
@@ -243,7 +243,7 @@ Because both gameplay logic and GPU shaders are written in pure Blood, the anima
 ### 5.1 Core Primitives
 
 ```blood
-namespace anim
+namespace bgpu.anim
 
 /// Any GPU-friendly value that can be smoothly interpolated (scalars, vectors,
 /// quaternions, shader material structs, bone pose tables, morph weights).
@@ -320,11 +320,11 @@ For complex characters or multi-aspect props, compose independent `Machine`s int
      ```blood
      @derive(Copy)
      pub struct PackedAnim {
-         pub prev_state: u32   // @gpu.packed(u8) — exact discriminant of Blood `enum State`
-         pub curr_state: u32   // @gpu.packed(u8)
-         pub prev_phase: f32   // @gpu.packed(unorm16)
-         pub curr_phase: f32   // @gpu.packed(unorm16)
-         pub blend_w: f32      // @gpu.packed(unorm16) — pre-eased on CPU, or eased in shader
+         pub prev_state: u32   // @bgpu.packed(u8) — exact discriminant of Blood `enum State`
+         pub curr_state: u32   // @bgpu.packed(u8)
+         pub prev_phase: f32   // @bgpu.packed(unorm16)
+         pub curr_phase: f32   // @bgpu.packed(unorm16)
+         pub blend_w: f32      // @bgpu.packed(unorm16) — pre-eased on CPU, or eased in shader
      }
      ```
    - The **Blood vertex shader** switches on the exact same `State` enum discriminants and runs the exact same shared `pose(state, phase)` helper, blending `prev` and `curr` on the GPU. Replaces the fragile magic-number protocol (`what_2 == 15`, `how.x > 199.0`) currently in `scene/figures.part.wgsl`.
@@ -339,14 +339,14 @@ For complex characters or multi-aspect props, compose independent `Machine`s int
 
 ### 6.1 Compiler IR Extensions (Phase 2, ~+1,200 LOC)
 The Phase 1 IR already reserves the enum hooks; Phase 2 activates them:
-- **Entry & Builtins:** `/// @compute @gpu.workgroup_size(x, y, z)` with `global_invocation_id`, `local_invocation_id`, `workgroup_id`, `num_workgroups`, `local_invocation_index`. Default workgroup budget ≤ **128 invocations** (e.g. `8×8` or `64×1×1`) for GLES 3.1 portability (256 on Metal/WebGPU).
+- **Entry & Builtins:** `/// @compute @bgpu.workgroup_size(x, y, z)` with `global_invocation_id`, `local_invocation_id`, `workgroup_id`, `num_workgroups`, `local_invocation_index`. Default workgroup budget ≤ **128 invocations** (e.g. `8×8` or `64×1×1`) for GLES 3.1 portability (256 on Metal/WebGPU).
 - **Storage & Workgroup Memory:**
-  - `@gpu.storage(read)` / `@gpu.storage(read_write)` slices `[T]` with canonical **std430-compatible layout** (natural align for scalar/vec2/vec4, 16-byte align for vec3, explicit length uniform for MSL parity).
-  - `@gpu.workgroup mut tile: [u32; 64]` (safe mobile shared-memory cap: **16 KB** per workgroup).
+  - `@bgpu.storage(read)` / `@bgpu.storage(read_write)` slices `[T]` with canonical **std430-compatible layout** (natural align for scalar/vec2/vec4, 16-byte align for vec3, explicit length uniform for MSL parity).
+  - `@bgpu.workgroup mut tile: [u32; 64]` (safe mobile shared-memory cap: **16 KB** per workgroup).
 - **Barriers & 32-bit Atomics:**
-  - `gpu.workgroup_barrier()` → MSL `threadgroup_barrier(mem_flags::mem_threadgroup)`, WGSL `workgroupBarrier()`, GLSL ES 3.10 `memoryBarrierShared(); barrier();`.
-  - `gpu.storage_barrier()` → MSL `mem_device`, WGSL `storageBarrier()`, GLSL ES 3.10 `memoryBarrierBuffer(); barrier();`.
-  - `gpu.AtomicU32` / `gpu.AtomicI32` (`load`, `store`, `add`, `sub`, `min`, `max`, `and`, `or`, `xor`, `exchange`, `cas`) — strictly 32-bit across all backends.
+  - `bgpu.workgroup_barrier()` → MSL `threadgroup_barrier(mem_flags::mem_threadgroup)`, WGSL `workgroupBarrier()`, GLSL ES 3.10 `memoryBarrierShared(); barrier();`.
+  - `bgpu.storage_barrier()` → MSL `mem_device`, WGSL `storageBarrier()`, GLSL ES 3.10 `memoryBarrierBuffer(); barrier();`.
+  - `bgpu.AtomicU32` / `bgpu.AtomicI32` (`load`, `store`, `add`, `sub`, `min`, `max`, `and`, `or`, `xor`, `exchange`, `cas`) — strictly 32-bit across all backends.
 - **Compiler-Emitted Binding Table:** extend the `ui.Shader` header with `binding <n> group <g> <uniform|storage_read|storage_write|texture2d|depth_compare> <name>` and `workgroup <x> <y> <z>` so WebGPU/Metal/GLES painters never need runtime reflection.
 - **SPIR-V Deferral Policy:** Do **not** build a binary SPIR-V emitter in Phase 2. Metal (MSL), Android GLES 3.1 (GLSL ES 3.10), and WebGPU (WGSL) cover every active painter. Revisit SPIR-V (~2.7–4.3k LOC compute-only, ~5–8k full graphics) only if/when Vein builds an Android Vulkan door painter.
 

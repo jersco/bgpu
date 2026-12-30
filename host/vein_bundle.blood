@@ -1,5 +1,5 @@
 /// Vein `ui.Shader` bundle assembler: exact wire string, FNV-1a content id, GLSL + MSL + WGSL.
-namespace shader_emit
+namespace bgpu.emit
 
 pub struct DoorBundle {
     pub id: u64,
@@ -28,8 +28,8 @@ pub fn fnv1a_64(s: str) -> u64 {
 /// `layout_header + "--- vertex\n" + vs + "--- fragment\n" + fs + "--- metal\n" + msl`.
 /// Emit GLSL ES 3.00 vertex + fragment, MSL and WGSL for `m`, then assemble the Vein
 /// `ui.Shader.code` wire string and its content-addressed FNV-1a id.
-pub fn emit_door_bundle(m: shader_ir.Module, layout_header: str, record_bytes: u32, shape_bytes: u32) -> (DoorBundle, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn emit_door_bundle(m: bgpu.ir.Module, layout_header: str, record_bytes: u32, shape_bytes: u32) -> (DoorBundle, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let (vs, vd) = emit_glsl(m, .Vertex)
     let (fs, fd) = emit_glsl(m, .Fragment)
     let (msl, md) = emit_msl(m)

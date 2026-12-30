@@ -1,12 +1,12 @@
 /// Canonical struct layout engine (Packed, Std140, Std430, WgslUniform,
 /// Natural), Metal struct reconciliation, and Vein Door packed-layout headers.
-namespace shader_check
+namespace bgpu.check
 
 pub fn sh_align_up(n: u32, a: u32) -> u32 {
     if a <= 1u32 { n } else { (n + a - 1u32) / a * a }
 }
 
-pub fn sh_vec_width(m: shader_ir.Module, tid: shader_ir.TypeId) -> u32 {
+pub fn sh_vec_width(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> u32 {
     if tid.index < m.types.len() {
         match m.types[tid.index].kind {
             .Vec { width, .. } => width.to_u32(),
@@ -17,7 +17,7 @@ pub fn sh_vec_width(m: shader_ir.Module, tid: shader_ir.TypeId) -> u32 {
     }
 }
 
-priv fn lay_vec(width: u32, rule: shader_ir.LayoutRule) -> (u32, u32) {
+priv fn lay_vec(width: u32, rule: bgpu.ir.LayoutRule) -> (u32, u32) {
     match rule {
         .Packed => (4u32 * width, 4u32),
         .Natural => {
@@ -34,7 +34,7 @@ priv fn lay_vec(width: u32, rule: shader_ir.LayoutRule) -> (u32, u32) {
     }
 }
 
-priv fn lay_mat(cols: u32, rows: u32, rule: shader_ir.LayoutRule) -> (u32, u32) {
+priv fn lay_mat(cols: u32, rows: u32, rule: bgpu.ir.LayoutRule) -> (u32, u32) {
     match rule {
         .Packed => (16u32 * cols, 4u32),
         .Natural => {
@@ -61,14 +61,14 @@ priv fn lay_mat(cols: u32, rows: u32, rule: shader_ir.LayoutRule) -> (u32, u32) 
     }
 }
 
-priv fn lay_array_stride(esize: u32, ealign: u32, rule: shader_ir.LayoutRule) -> u32 {
+priv fn lay_array_stride(esize: u32, ealign: u32, rule: bgpu.ir.LayoutRule) -> u32 {
     match rule {
         .Std140 | .WgslUniform => sh_align_up(sh_align_up(esize, ealign), 16u32),
         _ => sh_align_up(esize, ealign),
     }
 }
 
-priv fn lay_array_align(esize: u32, ealign: u32, rule: shader_ir.LayoutRule) -> u32 {
+priv fn lay_array_align(esize: u32, ealign: u32, rule: bgpu.ir.LayoutRule) -> u32 {
     match rule {
         .Std140 | .WgslUniform => lay_array_stride(esize, ealign, rule),
         _ => ealign,
@@ -76,7 +76,7 @@ priv fn lay_array_align(esize: u32, ealign: u32, rule: shader_ir.LayoutRule) -> 
 }
 
 struct LayoutCtx {
-    rule: shader_ir.LayoutRule = .Natural
+    rule: bgpu.ir.LayoutRule = .Natural
     visiting: Vec<bool> = []
 }
 
@@ -84,7 +84,7 @@ struct LayoutCtx {
 // buffers. The direct check stops at nested structs (their own fields are
 // diagnosed when the nested struct is laid out under the propagated rule);
 // the recursive check is used for packed fields, which bypass `lay_type`.
-priv fn lay_type_has_bool_direct(m: shader_ir.Module, tid: shader_ir.TypeId, depth: u32) -> bool {
+priv fn lay_type_has_bool_direct(m: bgpu.ir.Module, tid: bgpu.ir.TypeId, depth: u32) -> bool {
     if depth > 32u32 || tid.index >= m.types.len() { return false }
     match m.types[tid.index].kind {
         .Scalar(.Bool) => true,
@@ -97,8 +97,8 @@ priv fn lay_type_has_bool_direct(m: shader_ir.Module, tid: shader_ir.TypeId, dep
 }
 
 priv fn lay_type_has_bool_rec(
-    m: shader_ir.Module,
-    tid: shader_ir.TypeId,
+    m: bgpu.ir.Module,
+    tid: bgpu.ir.TypeId,
     depth: u32,
     mut visiting: Vec<bool>,
 ) -> bool {
@@ -122,16 +122,16 @@ priv fn lay_type_has_bool_rec(
     }
 }
 
-priv fn lay_type_has_bool_full(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+priv fn lay_type_has_bool_full(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> bool {
     let visiting = Vec.filled<bool>(m.structs.len(), false)
     lay_type_has_bool_rec(m, tid, 0u32, mut visiting)
 }
 
 priv fn lay_type(
-    m: shader_ir.Module,
-    tid: shader_ir.TypeId,
+    m: bgpu.ir.Module,
+    tid: bgpu.ir.TypeId,
     mut ctx: LayoutCtx,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) -> (u32, u32) {
     if tid.index >= m.types.len() { return (0u32, 1u32) }
     match m.types[tid.index].kind {
@@ -146,9 +146,9 @@ priv fn lay_type(
                 let al = lay_array_align(es, ea, ctx.rule)
                 (stride * n, al)
             } else {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "runtime-sized array is only allowed as the last field of a std430 storage struct",
-                    shader_ir.Span {},
+                    bgpu.ir.Span {},
                 ))
                 (0u32, lay_array_align(es, ea, ctx.rule))
             }
@@ -163,18 +163,18 @@ priv fn lay_type(
 }
 
 priv fn lay_struct_full(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
     mut ctx: LayoutCtx,
-    mut diags: Vec<shader_ir.Diagnostic>,
-) -> shader_ir.StructLayout {
-    let out = shader_ir.StructLayout { size: 0u32, align: 1u32, fields: Vec.new() }
+    mut diags: Vec<bgpu.ir.Diagnostic>,
+) -> bgpu.ir.StructLayout {
+    let out = bgpu.ir.StructLayout { size: 0u32, align: 1u32, fields: Vec.new() }
     if sid.index >= m.structs.len() {
-        diags.push(shader_ir.diag_err("unknown struct id", shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("unknown struct id", bgpu.ir.Span {}))
         return out
     }
     if ctx.visiting[sid.index] {
-        diags.push(shader_ir.diag_err(
+        diags.push(bgpu.ir.diag_err(
             "recursive struct layout cycle at `${m.structs[sid.index].name}`",
             m.structs[sid.index].span,
         ))
@@ -193,7 +193,7 @@ priv fn lay_struct_full(
         // in every ABI layout; the outer rule propagates into nested structs,
         // so a bool field of a nested struct is diagnosed at that field too.
         if rule != .Natural && lay_type_has_bool_direct(m, f.ty, 0u32) {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "bool is not allowed in ABI structs: field `${f.name}` of `${s.name}` has a bool type",
                 fspan,
             ))
@@ -201,16 +201,16 @@ priv fn lay_struct_full(
         // A record/shape field may carry an explicit packed scalar kind.
         if rule == .Packed && f.packed is .Some(pk) {
             if !lay_type_has_bool_direct(m, f.ty, 0u32) && lay_type_has_bool_full(m, f.ty) {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "bool is not allowed in ABI structs: field `${f.name}` of `${s.name}` has a bool type",
                     fspan,
                 ))
             }
             let count = sh_vec_width(m, f.ty)
-            let scalar = shader_ir.packed_scalar_bytes(pk)
+            let scalar = bgpu.ir.packed_scalar_bytes(pk)
             let size = scalar * count
             let off = sh_align_up(cur, scalar)
-            out.fields.push(shader_ir.FieldLayout { offset: off, size, align: scalar })
+            out.fields.push(bgpu.ir.FieldLayout { offset: off, size, align: scalar })
             cur = off + size
             if scalar > max_align { max_align = scalar }
             continue
@@ -225,18 +225,18 @@ priv fn lay_struct_full(
                         let (es, ea) = lay_type(m, elem, mut ctx, mut diags)
                         let _ = es
                         if rule != .Std430 {
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "runtime-sized array field `${f.name}` in `${s.name}` is only allowed in a std430 storage struct",
                                 fspan,
                             ))
                         } else if i + 1u64 != n {
-                            diags.push(shader_ir.diag_err(
+                            diags.push(bgpu.ir.diag_err(
                                 "runtime-sized array field `${f.name}` in `${s.name}` must be the last field of the struct",
                                 fspan,
                             ))
                         }
                         let off = sh_align_up(cur, ea)
-                        out.fields.push(shader_ir.FieldLayout { offset: off, size: 0u32, align: ea })
+                        out.fields.push(bgpu.ir.FieldLayout { offset: off, size: 0u32, align: ea })
                         cur = off
                         if ea > max_align { max_align = ea }
                     }
@@ -247,7 +247,7 @@ priv fn lay_struct_full(
         if handled_rt { continue }
         let (fsize, falign) = lay_type(m, f.ty, mut ctx, mut diags)
         let off = sh_align_up(cur, falign)
-        out.fields.push(shader_ir.FieldLayout { offset: off, size: fsize, align: falign })
+        out.fields.push(bgpu.ir.FieldLayout { offset: off, size: fsize, align: falign })
         cur = off + fsize
         if falign > max_align { max_align = falign }
     }
@@ -273,14 +273,14 @@ priv fn lay_struct_full(
 
 /// Compute the canonical layout of struct `sid` under `rule`.
 pub fn compute_layout(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
-    rule: shader_ir.LayoutRule,
-) -> (shader_ir.StructLayout, Vec<shader_ir.Diagnostic>) {
-    let diags = Vec.new<shader_ir.Diagnostic>()
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
+    rule: bgpu.ir.LayoutRule,
+) -> (bgpu.ir.StructLayout, Vec<bgpu.ir.Diagnostic>) {
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
     if sid.index >= m.structs.len() {
-        diags.push(shader_ir.diag_err("unknown struct id", shader_ir.Span {}))
-        return (shader_ir.StructLayout { size: 0u32, align: 1u32, fields: Vec.new() }, move diags)
+        diags.push(bgpu.ir.diag_err("unknown struct id", bgpu.ir.Span {}))
+        return (bgpu.ir.StructLayout { size: 0u32, align: 1u32, fields: Vec.new() }, move diags)
     }
     let ctx = LayoutCtx { rule, visiting: Vec.filled<bool>(m.structs.len(), false) }
     let lay = lay_struct_full(m, sid, mut ctx, mut diags)
@@ -289,13 +289,13 @@ pub fn compute_layout(
 
 // ── Metal reconciliation ─────────────────────────────────────────────────────
 
-priv fn type_layout_under(m: shader_ir.Module, tid: shader_ir.TypeId, rule: shader_ir.LayoutRule) -> (u32, u32) {
-    let scratch = Vec.new<shader_ir.Diagnostic>()
+priv fn type_layout_under(m: bgpu.ir.Module, tid: bgpu.ir.TypeId, rule: bgpu.ir.LayoutRule) -> (u32, u32) {
+    let scratch = Vec.new<bgpu.ir.Diagnostic>()
     let ctx = LayoutCtx { rule, visiting: Vec.filled<bool>(m.structs.len(), false) }
     lay_type(m, tid, mut ctx, mut scratch)
 }
 
-priv fn natural_type_layout(m: shader_ir.Module, tid: shader_ir.TypeId) -> (u32, u32) {
+priv fn natural_type_layout(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> (u32, u32) {
     type_layout_under(m, tid, .Natural)
 }
 
@@ -311,9 +311,9 @@ struct StrideMismatch {
 // interior padding, so `reconcile_msl` must fail closed instead of letting
 // the emitter silently misread element/column strides.
 priv fn lay_stride_mismatch_rec(
-    m: shader_ir.Module,
-    tid: shader_ir.TypeId,
-    rule: shader_ir.LayoutRule,
+    m: bgpu.ir.Module,
+    tid: bgpu.ir.TypeId,
+    rule: bgpu.ir.LayoutRule,
     depth: u32,
     mut visiting: Vec<bool>,
 ) -> Option<StrideMismatch> {
@@ -358,15 +358,15 @@ priv fn lay_stride_mismatch_rec(
 }
 
 priv fn lay_first_stride_mismatch(
-    m: shader_ir.Module,
-    tid: shader_ir.TypeId,
-    rule: shader_ir.LayoutRule,
+    m: bgpu.ir.Module,
+    tid: bgpu.ir.TypeId,
+    rule: bgpu.ir.LayoutRule,
 ) -> Option<StrideMismatch> {
     let visiting = Vec.filled<bool>(m.structs.len(), false)
     lay_stride_mismatch_rec(m, tid, rule, 0u32, mut visiting)
 }
 
-pub fn type_is_vec3(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
+pub fn type_is_vec3(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> bool {
     if tid.index < m.types.len() {
         match m.types[tid.index].kind {
             .Vec { width, .. } => width == 3u8,
@@ -384,19 +384,19 @@ pub fn type_is_vec3(m: shader_ir.Module, tid: shader_ir.TypeId) -> bool {
 /// under the struct's declared rule (the canonical layout passed in is expected
 /// to have been computed under that same rule via `compute_layout`).
 pub fn reconcile_msl(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
-    canonical: shader_ir.StructLayout,
-) -> (shader_ir.MslStructPlan, Vec<shader_ir.Diagnostic>) {
-    let diags = Vec.new<shader_ir.Diagnostic>()
-    let plan = shader_ir.MslStructPlan { fields: Vec.new(), tail_pad: 0u32, total_size: 0u32 }
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
+    canonical: bgpu.ir.StructLayout,
+) -> (bgpu.ir.MslStructPlan, Vec<bgpu.ir.Diagnostic>) {
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
+    let plan = bgpu.ir.MslStructPlan { fields: Vec.new(), tail_pad: 0u32, total_size: 0u32 }
     if sid.index >= m.structs.len() {
-        diags.push(shader_ir.diag_err("unknown struct id", shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("unknown struct id", bgpu.ir.Span {}))
         return (plan, move diags)
     }
     let s = m.structs[sid.index]
     if s.fields.len() != canonical.fields.len() {
-        diags.push(shader_ir.diag_err(
+        diags.push(bgpu.ir.diag_err(
             "canonical layout for `${s.name}` has ${canonical.fields.len()} fields but the struct has ${s.fields.len()}",
             s.span,
         ))
@@ -408,14 +408,14 @@ pub fn reconcile_msl(
         let f = s.fields[i]
         let cf = canonical.fields[i]
         let target = cf.offset
-        let fp = shader_ir.MslFieldPlan { pad_before: 0u32, use_packed_float3: false, offset: target, emitted_size: 0u32 }
+        let fp = bgpu.ir.MslFieldPlan { pad_before: 0u32, use_packed_float3: false, offset: target, emitted_size: 0u32 }
         let placed = false
         let vec3 = type_is_vec3(m, f.ty)
         // Packed scalar fields (records/shapes) are emitted as their packed
         // scalar/vector storage type, never as natural float4 etc.
         if f.packed is .Some(pk) && !vec3 {
             let count = sh_vec_width(m, f.ty)
-            let scalar = shader_ir.packed_scalar_bytes(pk)
+            let scalar = bgpu.ir.packed_scalar_bytes(pk)
             let esize = scalar * count
             let aligned = sh_align_up(pos, scalar)
             if aligned == target && target + esize <= canonical.size {
@@ -424,7 +424,7 @@ pub fn reconcile_msl(
                 pos = target + esize
                 placed = true
             } else {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "field `${f.name}` of `${s.name}`: canonical offset $target cannot be represented in MSL (packed field would start at $aligned)",
                     f.span,
                 ))
@@ -448,7 +448,7 @@ pub fn reconcile_msl(
                 pos = target + 12u32
                 placed = true
             } else {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "field `${f.name}` of `${s.name}`: canonical offset $target cannot be represented in MSL (neither float3 nor packed_float3 fits)",
                     f.span,
                 ))
@@ -459,7 +459,7 @@ pub fn reconcile_msl(
             // no per-element/per-column padding to represent it.
             match lay_first_stride_mismatch(m, f.ty, s.rule) {
                 .Some(mm) => {
-                    diags.push(shader_ir.diag_err(
+                    diags.push(bgpu.ir.diag_err(
                         "field `${f.name}` of `${s.name}`: canonical ${mm.kind} stride ${mm.canon} differs from MSL natural stride ${mm.natural}; cannot be represented in MSL (fail-closed)",
                         f.span,
                     ))
@@ -471,7 +471,7 @@ pub fn reconcile_msl(
                     let (nsize, nalign) = natural_type_layout(m, f.ty)
                     let aligned = sh_align_up(pos, nalign)
                     if aligned != target || target < pos || target + nsize > canonical.size {
-                        diags.push(shader_ir.diag_err(
+                        diags.push(bgpu.ir.diag_err(
                             "field `${f.name}` of `${s.name}`: canonical offset $target cannot be represented in MSL (natural field would start at $aligned with size $nsize)",
                             f.span,
                         ))
@@ -504,14 +504,14 @@ pub struct DoorPart {
 }
 
 priv fn format_door_part(
-    m: shader_ir.Module,
-    sid: shader_ir.StructId,
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StructId,
     prefix: str,
     mut part: DoorPart,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if sid.index >= m.structs.len() {
-        diags.push(shader_ir.diag_err("unknown struct for `$prefix`", shader_ir.Span {}))
+        diags.push(bgpu.ir.diag_err("unknown struct for `$prefix`", bgpu.ir.Span {}))
         return
     }
     let s = m.structs[sid.index]
@@ -519,7 +519,7 @@ priv fn format_door_part(
         let f = s.fields[i]
         if f.location is .None {
             if f.builtin is .None {
-                diags.push(shader_ir.diag_err(
+                diags.push(bgpu.ir.diag_err(
                     "field `${f.name}` of `${s.name}` has no @location",
                     f.span,
                 ))
@@ -528,13 +528,13 @@ priv fn format_door_part(
         }
         let loc = f.location ?? 0u32
         if part.has_prev && loc <= part.prev_loc {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "`${f.name}` has @location($loc) but stands after `${part.prev_name}` with @location(${part.prev_loc}) in `${s.name}`: locations must strictly increase",
                 f.span,
             ))
         }
         if loc > 15u32 {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "@location($loc) of `${f.name}` in `${s.name}` is outside 0..=15",
                 f.span,
             ))
@@ -547,8 +547,8 @@ priv fn format_door_part(
         let scalar = 4u32
         let count = 1u32
         if f.packed is .Some(pk) {
-            kind = shader_ir.packed_name(pk)
-            scalar = shader_ir.packed_scalar_bytes(pk)
+            kind = bgpu.ir.packed_name(pk)
+            scalar = bgpu.ir.packed_scalar_bytes(pk)
             count = sh_vec_width(m, f.ty)
         } else if f.ty.index < m.types.len() {
             match m.types[f.ty.index].kind {
@@ -568,7 +568,7 @@ priv fn format_door_part(
                     count = 1u32
                 }
                 .Scalar(.Bool) => {
-                    diags.push(shader_ir.diag_err(
+                    diags.push(bgpu.ir.diag_err(
                         "field `${f.name}` of `${s.name}` is bool; packed records and shapes take 1/2/4-byte scalar or vector fields",
                         f.span,
                     ))
@@ -584,7 +584,7 @@ priv fn format_door_part(
                     }
                 }
                 _ => {
-                    diags.push(shader_ir.diag_err(
+                    diags.push(bgpu.ir.diag_err(
                         "field `${f.name}` of `${s.name}` has a type that cannot be packed into a vertex record or shape",
                         f.span,
                     ))
@@ -603,11 +603,11 @@ priv fn format_door_part(
 /// Validates strictly increasing locations per struct and disjoint locations
 /// across record and shape in 0..=15.
 pub fn format_door_layout(
-    m: shader_ir.Module,
-    record: Option<shader_ir.StructId>,
-    shape: Option<shader_ir.StructId>,
-) -> (str, u32, u32, Vec<shader_ir.Diagnostic>) {
-    let diags = Vec.new<shader_ir.Diagnostic>()
+    m: bgpu.ir.Module,
+    record: Option<bgpu.ir.StructId>,
+    shape: Option<bgpu.ir.StructId>,
+) -> (str, u32, u32, Vec<bgpu.ir.Diagnostic>) {
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
     let rec = DoorPart {}
     let shp = DoorPart {}
     if record is .Some(sid) { format_door_part(m, sid, "field", mut rec, mut diags) }
@@ -623,9 +623,9 @@ pub fn format_door_layout(
     for i in 0..shp.locs.len() {
         let a = shp.locs[i]
         if rec.locs.contains(a) {
-            diags.push(shader_ir.diag_err(
+            diags.push(bgpu.ir.diag_err(
                 "location $a is used by both record `$rname` and shape `$sname`",
-                shader_ir.Span {},
+                bgpu.ir.Span {},
             ))
         }
     }

@@ -1,4 +1,4 @@
-namespace render_graph
+namespace bgpu.graph
 
 /// Bytes per pixel for `f`. `Depth24` occupies a full 32-bit slot
 /// (24 depth bits + padding), matching `Depth32F`.

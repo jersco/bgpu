@@ -1,188 +1,188 @@
 /// Unit tests for the HLSL SM 6.0 emitter (`emit_hlsl`), reusing the realistic
 /// IR builders from `emit_tests.blood` plus small HLSL-specific modules below.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── HLSL-Specific IR Builder Helpers (hx_ prefix avoids collisions) ──────────
 
-fn hx_t_f32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.F32)) }
-fn hx_t_u32(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Scalar(.U32)) }
-fn hx_t_v2f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
-fn hx_t_v3u(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .U32, width: 3u8 }) }
-fn hx_t_v4f(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
-fn hx_t_mat4(mut m: shader_ir.Module) -> shader_ir.TypeId { m.add_type(shader_ir.TypeKind.Mat { cols: 4u8, rows: 4u8, lane: .F32 }) }
-fn hx_t_arr(mut m: shader_ir.Module, elem: shader_ir.TypeId, n: u32) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.Some(n) })
+fn hx_t_f32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.F32)) }
+fn hx_t_u32(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Scalar(.U32)) }
+fn hx_t_v2f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 2u8 }) }
+fn hx_t_v3u(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .U32, width: 3u8 }) }
+fn hx_t_v4f(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Vec { lane: .F32, width: 4u8 }) }
+fn hx_t_mat4(mut m: bgpu.ir.Module) -> bgpu.ir.TypeId { m.add_type(bgpu.ir.TypeKind.Mat { cols: 4u8, rows: 4u8, lane: .F32 }) }
+fn hx_t_arr(mut m: bgpu.ir.Module, elem: bgpu.ir.TypeId, n: u32) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Array { elem, len: Option.Some(n) })
 }
-fn hx_t_arr_dyn(mut m: shader_ir.Module, elem: shader_ir.TypeId) -> shader_ir.TypeId {
-    m.add_type(shader_ir.TypeKind.Array { elem, len: Option.None })
+fn hx_t_arr_dyn(mut m: bgpu.ir.Module, elem: bgpu.ir.TypeId) -> bgpu.ir.TypeId {
+    m.add_type(bgpu.ir.TypeKind.Array { elem, len: Option.None })
 }
 
-fn hx_ex(mut m: shader_ir.Module, kind: shader_ir.ExprKind, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    m.add_expr(shader_ir.Expr { kind: kind.clone(), ty, span: shader_ir.Span {} })
+fn hx_ex(mut m: bgpu.ir.Module, kind: bgpu.ir.ExprKind, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    m.add_expr(bgpu.ir.Expr { kind: kind.clone(), ty, span: bgpu.ir.Span {} })
 }
-fn hx_lit_f(mut m: shader_ir.Module, x: f32) -> shader_ir.ExprId {
+fn hx_lit_f(mut m: bgpu.ir.Module, x: f32) -> bgpu.ir.ExprId {
     let ty = hx_t_f32(mut m)
-    hx_ex(mut m, shader_ir.ExprKind.Literal(.F32(x)), ty)
+    hx_ex(mut m, bgpu.ir.ExprKind.Literal(.F32(x)), ty)
 }
-fn hx_lit_u(mut m: shader_ir.Module, x: u32) -> shader_ir.ExprId {
+fn hx_lit_u(mut m: bgpu.ir.Module, x: u32) -> bgpu.ir.ExprId {
     let ty = hx_t_u32(mut m)
-    hx_ex(mut m, shader_ir.ExprKind.Literal(.U32(x)), ty)
+    hx_ex(mut m, bgpu.ir.ExprKind.Literal(.U32(x)), ty)
 }
-fn hx_local(mut m: shader_ir.Module, id: shader_ir.LocalId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    hx_ex(mut m, shader_ir.ExprKind.Local(id), ty)
+fn hx_local(mut m: bgpu.ir.Module, id: bgpu.ir.LocalId, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    hx_ex(mut m, bgpu.ir.ExprKind.Local(id), ty)
 }
-fn hx_global(mut m: shader_ir.Module, gid: shader_ir.GlobalId) -> shader_ir.ExprId {
+fn hx_global(mut m: bgpu.ir.Module, gid: bgpu.ir.GlobalId) -> bgpu.ir.ExprId {
     let ty = m.globals[gid.index.to_u64()].ty
-    hx_ex(mut m, shader_ir.ExprKind.Global(gid), ty)
+    hx_ex(mut m, bgpu.ir.ExprKind.Global(gid), ty)
 }
-fn hx_swz1(mut m: shader_ir.Module, base: shader_ir.ExprId, p: u8) -> shader_ir.ExprId {
+fn hx_swz1(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, p: u8) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let lane = match m.types[bty.index.to_u64()].kind {
         .Vec { lane, .. } => lane,
         .Scalar(s) => s,
-        _ => shader_ir.Scalar.F32,
+        _ => bgpu.ir.Scalar.F32,
     }
-    let ty = m.add_type(shader_ir.TypeKind.Scalar(lane))
+    let ty = m.add_type(bgpu.ir.TypeKind.Scalar(lane))
     let parts = Vec.new<u8>()
     parts.push(p)
-    hx_ex(mut m, shader_ir.ExprKind.Swizzle { base, parts }, ty)
+    hx_ex(mut m, bgpu.ir.ExprKind.Swizzle { base, parts }, ty)
 }
-fn hx_index(mut m: shader_ir.Module, base: shader_ir.ExprId, index: shader_ir.ExprId) -> shader_ir.ExprId {
+fn hx_index(mut m: bgpu.ir.Module, base: bgpu.ir.ExprId, index: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let bty = m.exprs[base.index.to_u64()].ty
     let ty = match m.types[bty.index.to_u64()].kind {
         .Array { elem, .. } => elem,
-        .Vec { lane, .. } => m.add_type(shader_ir.TypeKind.Scalar(lane)),
-        .Mat { rows, lane, .. } => m.add_type(shader_ir.TypeKind.Vec { lane, width: rows }),
+        .Vec { lane, .. } => m.add_type(bgpu.ir.TypeKind.Scalar(lane)),
+        .Mat { rows, lane, .. } => m.add_type(bgpu.ir.TypeKind.Vec { lane, width: rows }),
         _ => bty,
     }
-    hx_ex(mut m, shader_ir.ExprKind.Index { base, index }, ty)
+    hx_ex(mut m, bgpu.ir.ExprKind.Index { base, index }, ty)
 }
-fn hx_bin(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, ty: shader_ir.TypeId) -> shader_ir.ExprId {
-    hx_ex(mut m, shader_ir.ExprKind.Binary { op, lhs, rhs }, ty)
+fn hx_bin(mut m: bgpu.ir.Module, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, ty: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    hx_ex(mut m, bgpu.ir.ExprKind.Binary { op, lhs, rhs }, ty)
 }
-fn hx_arith(mut m: shader_ir.Module, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId) -> shader_ir.ExprId {
+fn hx_arith(mut m: bgpu.ir.Module, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId) -> bgpu.ir.ExprId {
     let ty = m.exprs[lhs.index.to_u64()].ty
     hx_bin(mut m, op, lhs, rhs, ty)
 }
-fn hx_vec(mut m: shader_ir.Module, ty: shader_ir.TypeId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
-    hx_ex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Vector, args: args.to_vec() }, ty)
+fn hx_vec(mut m: bgpu.ir.Module, ty: bgpu.ir.TypeId, args: [bgpu.ir.ExprId]) -> bgpu.ir.ExprId {
+    hx_ex(mut m, bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Vector, args: args.to_vec() }, ty)
 }
-fn hx_struct_c(mut m: shader_ir.Module, sid: shader_ir.StructId, args: [shader_ir.ExprId]) -> shader_ir.ExprId {
-    let ty = m.add_type(shader_ir.TypeKind.Struct(sid))
-    hx_ex(mut m, shader_ir.ExprKind.Construct { kind: shader_ir.ConstructKind.Struct(sid), args: args.to_vec() }, ty)
+fn hx_struct_c(mut m: bgpu.ir.Module, sid: bgpu.ir.StructId, args: [bgpu.ir.ExprId]) -> bgpu.ir.ExprId {
+    let ty = m.add_type(bgpu.ir.TypeKind.Struct(sid))
+    hx_ex(mut m, bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Struct(sid), args: args.to_vec() }, ty)
 }
-fn hx_call(mut m: shader_ir.Module, func: shader_ir.FuncId, args: [shader_ir.ExprId], ret: shader_ir.TypeId) -> shader_ir.ExprId {
-    hx_ex(mut m, shader_ir.ExprKind.Call { func, args: args.to_vec() }, ret)
+fn hx_call(mut m: bgpu.ir.Module, func: bgpu.ir.FuncId, args: [bgpu.ir.ExprId], ret: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    hx_ex(mut m, bgpu.ir.ExprKind.Call { func, args: args.to_vec() }, ret)
 }
-fn hx_intr(mut m: shader_ir.Module, which: shader_ir.Intrinsic, args: [shader_ir.ExprId], ret: shader_ir.TypeId) -> shader_ir.ExprId {
-    hx_ex(mut m, shader_ir.ExprKind.Intrinsic { which, args: args.to_vec() }, ret)
-}
-
-fn hx_blk(mut m: shader_ir.Module, stmts: Vec<shader_ir.StmtId>) -> shader_ir.BlockId {
-    m.add_block(shader_ir.Block { stmts: stmts.clone(), span: shader_ir.Span {} })
-}
-fn hx_stmt(mut m: shader_ir.Module, kind: shader_ir.StmtKind) -> shader_ir.StmtId {
-    m.add_stmt(shader_ir.Stmt { kind: kind.clone(), span: shader_ir.Span {} })
-}
-fn hx_let(mut m: shader_ir.Module, local: shader_ir.LocalId, init: shader_ir.ExprId) -> shader_ir.StmtId {
-    hx_stmt(mut m, shader_ir.StmtKind.Let { local, init })
-}
-fn hx_assign(mut m: shader_ir.Module, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId) -> shader_ir.StmtId {
-    hx_stmt(mut m, shader_ir.StmtKind.Assign { target, op, value })
-}
-fn hx_expr_stmt(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
-    hx_stmt(mut m, shader_ir.StmtKind.Expr(e))
-}
-fn hx_return(mut m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.StmtId {
-    hx_stmt(mut m, shader_ir.StmtKind.Return { value: Option.Some(e) })
+fn hx_intr(mut m: bgpu.ir.Module, which: bgpu.ir.Intrinsic, args: [bgpu.ir.ExprId], ret: bgpu.ir.TypeId) -> bgpu.ir.ExprId {
+    hx_ex(mut m, bgpu.ir.ExprKind.Intrinsic { which, args: args.to_vec() }, ret)
 }
 
-fn hx_add_local(mut m: shader_ir.Module, fid: shader_ir.FuncId, name: str, ty: shader_ir.TypeId) -> shader_ir.LocalId {
+fn hx_blk(mut m: bgpu.ir.Module, stmts: Vec<bgpu.ir.StmtId>) -> bgpu.ir.BlockId {
+    m.add_block(bgpu.ir.Block { stmts: stmts.clone(), span: bgpu.ir.Span {} })
+}
+fn hx_stmt(mut m: bgpu.ir.Module, kind: bgpu.ir.StmtKind) -> bgpu.ir.StmtId {
+    m.add_stmt(bgpu.ir.Stmt { kind: kind.clone(), span: bgpu.ir.Span {} })
+}
+fn hx_let(mut m: bgpu.ir.Module, local: bgpu.ir.LocalId, init: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    hx_stmt(mut m, bgpu.ir.StmtKind.Let { local, init })
+}
+fn hx_assign(mut m: bgpu.ir.Module, target: bgpu.ir.ExprId, op: bgpu.ir.AssignOp, value: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    hx_stmt(mut m, bgpu.ir.StmtKind.Assign { target, op, value })
+}
+fn hx_expr_stmt(mut m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    hx_stmt(mut m, bgpu.ir.StmtKind.Expr(e))
+}
+fn hx_return(mut m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.StmtId {
+    hx_stmt(mut m, bgpu.ir.StmtKind.Return { value: Option.Some(e) })
+}
+
+fn hx_add_local(mut m: bgpu.ir.Module, fid: bgpu.ir.FuncId, name: str, ty: bgpu.ir.TypeId) -> bgpu.ir.LocalId {
     let fi = fid.index.to_u64()
     let pcount = m.funcs[fi].params.len().to_u32()
     let idx = m.funcs[fi].locals.len().to_u32()
-    m.funcs[fi].locals.push(shader_ir.Local { name: name.clone(), ty, span: shader_ir.Span {} })
-    shader_ir.LocalId { index: pcount + idx }
+    m.funcs[fi].locals.push(bgpu.ir.Local { name: name.clone(), ty, span: bgpu.ir.Span {} })
+    bgpu.ir.LocalId { index: pcount + idx }
 }
 
-fn hx_param(name: str, ty: shader_ir.TypeId, by_ref: bool) -> shader_ir.Param {
-    shader_ir.Param { name: name.clone(), ty, by_ref, span: shader_ir.Span {} }
+fn hx_param(name: str, ty: bgpu.ir.TypeId, by_ref: bool) -> bgpu.ir.Param {
+    bgpu.ir.Param { name: name.clone(), ty, by_ref, span: bgpu.ir.Span {} }
 }
 
-fn hx_fdef_loc(name: str, ty: shader_ir.TypeId, loc: u32) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, span: shader_ir.Span {}, location: Option.Some(loc) }
+fn hx_fdef_loc(name: str, ty: bgpu.ir.TypeId, loc: u32) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, span: bgpu.ir.Span {}, location: Option.Some(loc) }
 }
 
-fn hx_fdef_builtin(name: str, ty: shader_ir.TypeId, b: shader_ir.Builtin) -> shader_ir.FieldDef {
-    shader_ir.FieldDef { name: name.clone(), ty, span: shader_ir.Span {}, builtin: Option.Some(b) }
+fn hx_fdef_builtin(name: str, ty: bgpu.ir.TypeId, b: bgpu.ir.Builtin) -> bgpu.ir.FieldDef {
+    bgpu.ir.FieldDef { name: name.clone(), ty, span: bgpu.ir.Span {}, builtin: Option.Some(b) }
 }
 
 // ── Custom Module: Mat4 mul() (VS) ───────────────────────────────────────────
 
-pub fn build_hlsl_mat() -> shader_ir.Module {
-    let m = shader_ir.Module.new()
+pub fn build_hlsl_mat() -> bgpu.ir.Module {
+    let m = bgpu.ir.Module.new()
     let v2f = hx_t_v2f(mut m)
     let v4f = hx_t_v4f(mut m)
     let mat4 = hx_t_mat4(mut m)
 
-    let vf: Vec<shader_ir.FieldDef> = []
+    let vf: Vec<bgpu.ir.FieldDef> = []
     vf.push(hx_fdef_builtin("position", v4f, .Position))
     vf.push(hx_fdef_loc("uv", v2f, 0u32))
-    let varying = m.add_struct(shader_ir.StructDef {
+    let varying = m.add_struct(bgpu.ir.StructDef {
         name: "MatVarying".clone(),
         fields: vf,
-        flags: shader_ir.StructFlags { varying: true },
+        flags: bgpu.ir.StructFlags { varying: true },
     })
-    let var_ty = m.add_type(shader_ir.TypeKind.Struct(varying))
+    let var_ty = m.add_type(bgpu.ir.TypeKind.Struct(varying))
 
-    let g_mvp = m.add_global(shader_ir.Global {
-        name: "mvp".clone(), span: shader_ir.Span {}, ty: mat4, space: .Uniform,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let g_mvp = m.add_global(bgpu.ir.Global {
+        name: "mvp".clone(), span: bgpu.ir.Span {}, ty: mat4, space: .Uniform,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
 
     // xform(m: mat4x4, p: float4) -> float4 { return m * p; }
-    let xf_params: Vec<shader_ir.Param> = []
+    let xf_params: Vec<bgpu.ir.Param> = []
     xf_params.push(hx_param("m", mat4, false))
     xf_params.push(hx_param("p", v4f, false))
     let xf_empty = hx_blk(mut m, [])
-    let xform = m.add_func(shader_ir.Function {
-        name: "xform".clone(), span: shader_ir.Span {}, params: xf_params, result: v4f, body: xf_empty, locals: [], stage: Option.None,
+    let xform = m.add_func(bgpu.ir.Function {
+        name: "xform".clone(), span: bgpu.ir.Span {}, params: xf_params, result: v4f, body: xf_empty, locals: [], stage: Option.None,
     })
     let xf_ret = hx_bin(mut m, .Mul,
-        hx_local(mut m, shader_ir.LocalId { index: 0u32 }, mat4),
-        hx_local(mut m, shader_ir.LocalId { index: 1u32 }, v4f), v4f)
+        hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, mat4),
+        hx_local(mut m, bgpu.ir.LocalId { index: 1u32 }, v4f), v4f)
     let xf_body = hx_blk(mut m, [hx_return(mut m, xf_ret)].to_vec())
     m.funcs[xform.index.to_u64()].body = xf_body
 
     // xform2(a: mat4x4, b: mat4x4) -> mat4x4 { return a * b; }
-    let x2_params: Vec<shader_ir.Param> = []
+    let x2_params: Vec<bgpu.ir.Param> = []
     x2_params.push(hx_param("a", mat4, false))
     x2_params.push(hx_param("b", mat4, false))
     let x2_empty = hx_blk(mut m, [])
-    let xform2 = m.add_func(shader_ir.Function {
-        name: "xform2".clone(), span: shader_ir.Span {}, params: x2_params, result: mat4, body: x2_empty, locals: [], stage: Option.None,
+    let xform2 = m.add_func(bgpu.ir.Function {
+        name: "xform2".clone(), span: bgpu.ir.Span {}, params: x2_params, result: mat4, body: x2_empty, locals: [], stage: Option.None,
     })
     let x2_ret = hx_bin(mut m, .Mul,
-        hx_local(mut m, shader_ir.LocalId { index: 0u32 }, mat4),
-        hx_local(mut m, shader_ir.LocalId { index: 1u32 }, mat4), mat4)
+        hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, mat4),
+        hx_local(mut m, bgpu.ir.LocalId { index: 1u32 }, mat4), mat4)
     let x2_body = hx_blk(mut m, [hx_return(mut m, x2_ret)].to_vec())
     m.funcs[xform2.index.to_u64()].body = x2_body
 
     // vs(pos: float4) -> MatVarying
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(hx_param("pos", v4f, false))
     let vs_empty = hx_blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function {
-        name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: var_ty, body: vs_empty, locals: [], stage: Option.Some(.Vertex),
+    let vs = m.add_func(bgpu.ir.Function {
+        name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: var_ty, body: vs_empty, locals: [], stage: Option.Some(.Vertex),
     })
     let l_m2 = hx_add_local(mut m, vs, "m2", mat4)
     let l_wp = hx_add_local(mut m, vs, "wp", v4f)
-    let stmts: Vec<shader_ir.StmtId> = []
+    let stmts: Vec<bgpu.ir.StmtId> = []
     let m2_expr = hx_call(mut m, xform2, [hx_global(mut m, g_mvp), hx_global(mut m, g_mvp)], mat4)
     stmts.push(hx_let(mut m, l_m2, m2_expr))
     let wp_expr = hx_call(mut m, xform, [
         hx_local(mut m, l_m2, mat4),
-        hx_local(mut m, shader_ir.LocalId { index: 0u32 }, v4f),
+        hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v4f),
     ], v4f)
     stmts.push(hx_let(mut m, l_wp, wp_expr))
     let ret_expr = hx_struct_c(mut m, varying, [
@@ -193,20 +193,20 @@ pub fn build_hlsl_mat() -> shader_ir.Module {
     let vs_body = hx_blk(mut m, stmts)
     m.funcs[vs.index.to_u64()].body = vs_body
 
-    let inputs: Vec<shader_ir.IoSlot> = []
-    inputs.push(shader_ir.IoSlot {
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    inputs.push(bgpu.ir.IoSlot {
         name: "pos".clone(), ty: v4f, source: .Param(0u32), location: Option.Some(0u32),
     })
-    let outputs: Vec<shader_ir.IoSlot> = []
-    outputs.push(shader_ir.IoSlot {
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    outputs.push(bgpu.ir.IoSlot {
         name: "position".clone(), ty: v4f, source: .Field { struct_: varying, field: 0u32 }, builtin: Option.Some(.Position),
     })
-    outputs.push(shader_ir.IoSlot {
+    outputs.push(bgpu.ir.IoSlot {
         name: "uv".clone(), ty: v2f, source: .Field { struct_: varying, field: 1u32 }, location: Option.Some(0u32),
     })
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs, outputs,
         },
@@ -216,46 +216,46 @@ pub fn build_hlsl_mat() -> shader_ir.Module {
 
 // ── Custom Module: Compute with 64,1,1 workgroup + Dispatch/Group builtins ───
 
-pub fn build_hlsl_compute64() -> shader_ir.Module {
-    let m = shader_ir.Module.new()
+pub fn build_hlsl_compute64() -> bgpu.ir.Module {
+    let m = bgpu.ir.Module.new()
     let su = hx_t_u32(mut m)
     let v3u = hx_t_v3u(mut m)
-    let void_ty = m.add_type(shader_ir.TypeKind.Void)
+    let void_ty = m.add_type(bgpu.ir.TypeKind.Void)
     let arr_dyn = hx_t_arr_dyn(mut m, su)
     let tile_ty = hx_t_arr(mut m, su, 64u32)
 
-    let g_src = m.add_global(shader_ir.Global {
-        name: "src".clone(), span: shader_ir.Span {}, ty: arr_dyn, space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
+    let g_src = m.add_global(bgpu.ir.Global {
+        name: "src".clone(), span: bgpu.ir.Span {}, ty: arr_dyn, space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 0u32 }), access: .Read, init: Option.None,
     })
-    let g_dst = m.add_global(shader_ir.Global {
-        name: "dst".clone(), span: shader_ir.Span {}, ty: arr_dyn, space: .Storage,
-        binding: Option.Some(shader_ir.Binding { group: 0u32, binding: 1u32 }), access: .ReadWrite, init: Option.None,
+    let g_dst = m.add_global(bgpu.ir.Global {
+        name: "dst".clone(), span: bgpu.ir.Span {}, ty: arr_dyn, space: .Storage,
+        binding: Option.Some(bgpu.ir.Binding { group: 0u32, binding: 1u32 }), access: .ReadWrite, init: Option.None,
     })
-    let g_tile = m.add_global(shader_ir.Global {
-        name: "tile".clone(), span: shader_ir.Span {}, ty: tile_ty, space: .Workgroup,
+    let g_tile = m.add_global(bgpu.ir.Global {
+        name: "tile".clone(), span: bgpu.ir.Span {}, ty: tile_ty, space: .Workgroup,
         binding: Option.None, access: .ReadWrite, init: Option.None,
     })
 
     // cs(gid: uint3, lid: uint3, wid: uint3, lidx: uint)
-    let cs_params: Vec<shader_ir.Param> = []
+    let cs_params: Vec<bgpu.ir.Param> = []
     cs_params.push(hx_param("gid", v3u, false))
     cs_params.push(hx_param("lid", v3u, false))
     cs_params.push(hx_param("wid", v3u, false))
     cs_params.push(hx_param("lidx", su, false))
     let cs_empty = hx_blk(mut m, [])
-    let cs = m.add_func(shader_ir.Function {
-        name: "cs".clone(), span: shader_ir.Span {}, params: cs_params, result: void_ty, body: cs_empty, locals: [], stage: Option.Some(.Compute),
+    let cs = m.add_func(bgpu.ir.Function {
+        name: "cs".clone(), span: bgpu.ir.Span {}, params: cs_params, result: void_ty, body: cs_empty, locals: [], stage: Option.Some(.Compute),
     })
     let l_idx = hx_add_local(mut m, cs, "idx", su)
     let l_val = hx_add_local(mut m, cs, "val", su)
     let l_old = hx_add_local(mut m, cs, "old", su)
 
-    let gid = hx_local(mut m, shader_ir.LocalId { index: 0u32 }, v3u)
-    let lid = hx_local(mut m, shader_ir.LocalId { index: 1u32 }, v3u)
-    let lidx = hx_local(mut m, shader_ir.LocalId { index: 3u32 }, su)
+    let gid = hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v3u)
+    let lid = hx_local(mut m, bgpu.ir.LocalId { index: 1u32 }, v3u)
+    let lidx = hx_local(mut m, bgpu.ir.LocalId { index: 3u32 }, su)
 
-    let stmts: Vec<shader_ir.StmtId> = []
+    let stmts: Vec<bgpu.ir.StmtId> = []
     // let idx = gid.x + lidx;
     let idx_expr = hx_arith(mut m, .Add, hx_swz1(mut m, gid, 0u8), lidx)
     stmts.push(hx_let(mut m, l_idx, idx_expr))
@@ -291,23 +291,23 @@ pub fn build_hlsl_compute64() -> shader_ir.Module {
     let cs_body = hx_blk(mut m, stmts)
     m.funcs[cs.index.to_u64()].body = cs_body
 
-    let inputs: Vec<shader_ir.IoSlot> = []
-    inputs.push(shader_ir.IoSlot {
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    inputs.push(bgpu.ir.IoSlot {
         name: "gid".clone(), ty: v3u, source: .Param(0u32), builtin: Option.Some(.GlobalInvocationId),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "lid".clone(), ty: v3u, source: .Param(1u32), builtin: Option.Some(.LocalInvocationId),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "wid".clone(), ty: v3u, source: .Param(2u32), builtin: Option.Some(.WorkgroupId),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "lidx".clone(), ty: su, source: .Param(3u32), builtin: Option.Some(.LocalInvocationIndex),
     })
-    let outputs: Vec<shader_ir.IoSlot> = []
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Compute, name: "cs".clone(), func: cs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Compute, name: "cs".clone(), func: cs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -317,41 +317,41 @@ pub fn build_hlsl_compute64() -> shader_ir.Module {
 
 // ── Custom Module: Keyword-named locals/globals (VS) ─────────────────────────
 
-pub fn build_hlsl_keyword() -> shader_ir.Module {
-    let m = shader_ir.Module.new()
+pub fn build_hlsl_keyword() -> bgpu.ir.Module {
+    let m = bgpu.ir.Module.new()
     let sf = hx_t_f32(mut m)
     let su = hx_t_u32(mut m)
     let v2f = hx_t_v2f(mut m)
     let v4f = hx_t_v4f(mut m)
 
-    let vf: Vec<shader_ir.FieldDef> = []
+    let vf: Vec<bgpu.ir.FieldDef> = []
     vf.push(hx_fdef_builtin("position", v4f, .Position))
     vf.push(hx_fdef_loc("uv", v2f, 0u32))
-    let varying = m.add_struct(shader_ir.StructDef {
+    let varying = m.add_struct(bgpu.ir.StructDef {
         name: "KwVarying".clone(),
         fields: vf,
-        flags: shader_ir.StructFlags { varying: true },
+        flags: bgpu.ir.StructFlags { varying: true },
     })
-    let var_ty = m.add_type(shader_ir.TypeKind.Struct(varying))
+    let var_ty = m.add_type(bgpu.ir.TypeKind.Struct(varying))
 
     let init_expr = hx_lit_f(mut m, 0.25)
-    let g_sample = m.add_global(shader_ir.Global {
-        name: "sample".clone(), span: shader_ir.Span {}, ty: sf, space: .Private,
+    let g_sample = m.add_global(bgpu.ir.Global {
+        name: "sample".clone(), span: bgpu.ir.Span {}, ty: sf, space: .Private,
         binding: Option.None, access: .ReadWrite, init: Option.Some(init_expr),
     })
 
-    let vs_params: Vec<shader_ir.Param> = []
+    let vs_params: Vec<bgpu.ir.Param> = []
     vs_params.push(hx_param("pos", v4f, false))
     vs_params.push(hx_param("vid", su, false))
     vs_params.push(hx_param("inst", su, false))
     let vs_empty = hx_blk(mut m, [])
-    let vs = m.add_func(shader_ir.Function {
-        name: "vs".clone(), span: shader_ir.Span {}, params: vs_params, result: var_ty, body: vs_empty, locals: [], stage: Option.Some(.Vertex),
+    let vs = m.add_func(bgpu.ir.Function {
+        name: "vs".clone(), span: bgpu.ir.Span {}, params: vs_params, result: var_ty, body: vs_empty, locals: [], stage: Option.Some(.Vertex),
     })
     let l_out = hx_add_local(mut m, vs, "out", sf)
     let l_linear = hx_add_local(mut m, vs, "linear", sf)
-    let stmts: Vec<shader_ir.StmtId> = []
-    let pos_local = hx_local(mut m, shader_ir.LocalId { index: 0u32 }, v4f)
+    let stmts: Vec<bgpu.ir.StmtId> = []
+    let pos_local = hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v4f)
     let out_expr = hx_arith(mut m, .Add, hx_swz1(mut m, pos_local, 0u8), hx_global(mut m, g_sample))
     stmts.push(hx_let(mut m, l_out, out_expr))
     let lin_expr = hx_arith(mut m, .Mul, hx_local(mut m, l_out, sf), hx_lit_f(mut m, 2.0))
@@ -370,26 +370,26 @@ pub fn build_hlsl_keyword() -> shader_ir.Module {
     let vs_body = hx_blk(mut m, stmts)
     m.funcs[vs.index.to_u64()].body = vs_body
 
-    let inputs: Vec<shader_ir.IoSlot> = []
-    inputs.push(shader_ir.IoSlot {
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    inputs.push(bgpu.ir.IoSlot {
         name: "pos".clone(), ty: v4f, source: .Param(0u32), location: Option.Some(0u32),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "vid".clone(), ty: su, source: .Param(1u32), builtin: Option.Some(.VertexIndex),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "inst".clone(), ty: su, source: .Param(2u32), builtin: Option.Some(.InstanceIndex),
     })
-    let outputs: Vec<shader_ir.IoSlot> = []
-    outputs.push(shader_ir.IoSlot {
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    outputs.push(bgpu.ir.IoSlot {
         name: "position".clone(), ty: v4f, source: .Field { struct_: varying, field: 0u32 }, builtin: Option.Some(.Position),
     })
-    outputs.push(shader_ir.IoSlot {
+    outputs.push(bgpu.ir.IoSlot {
         name: "uv".clone(), ty: v2f, source: .Field { struct_: varying, field: 1u32 }, location: Option.Some(0u32),
     })
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Vertex, name: "vs".clone(), func: vs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Vertex, name: "vs".clone(), func: vs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.Some(varying),
             inputs, outputs,
         },
@@ -399,53 +399,53 @@ pub fn build_hlsl_keyword() -> shader_ir.Module {
 
 // ── Custom Module: Fragment depth output (FS) ────────────────────────────────
 
-pub fn build_hlsl_depth() -> shader_ir.Module {
-    let m = shader_ir.Module.new()
+pub fn build_hlsl_depth() -> bgpu.ir.Module {
+    let m = bgpu.ir.Module.new()
     let sf = hx_t_f32(mut m)
     let v2f = hx_t_v2f(mut m)
     let v4f = hx_t_v4f(mut m)
 
-    let of: Vec<shader_ir.FieldDef> = []
+    let of: Vec<bgpu.ir.FieldDef> = []
     of.push(hx_fdef_loc("colour", v4f, 0u32))
     of.push(hx_fdef_builtin("depth", sf, .FragDepth))
-    let frag_out = m.add_struct(shader_ir.StructDef {
+    let frag_out = m.add_struct(bgpu.ir.StructDef {
         name: "DepthOut".clone(),
         fields: of,
-        flags: shader_ir.StructFlags { frag_out: true },
+        flags: bgpu.ir.StructFlags { frag_out: true },
     })
-    let out_ty = m.add_type(shader_ir.TypeKind.Struct(frag_out))
+    let out_ty = m.add_type(bgpu.ir.TypeKind.Struct(frag_out))
 
-    let fs_params: Vec<shader_ir.Param> = []
+    let fs_params: Vec<bgpu.ir.Param> = []
     fs_params.push(hx_param("frag_coord", v4f, false))
     fs_params.push(hx_param("uv", v2f, false))
     let fs_empty = hx_blk(mut m, [])
-    let fs = m.add_func(shader_ir.Function {
-        name: "fs".clone(), span: shader_ir.Span {}, params: fs_params, result: out_ty, body: fs_empty, locals: [], stage: Option.Some(.Fragment),
+    let fs = m.add_func(bgpu.ir.Function {
+        name: "fs".clone(), span: bgpu.ir.Span {}, params: fs_params, result: out_ty, body: fs_empty, locals: [], stage: Option.Some(.Fragment),
     })
     let ret_expr = hx_struct_c(mut m, frag_out, [
-        hx_local(mut m, shader_ir.LocalId { index: 0u32 }, v4f),
+        hx_local(mut m, bgpu.ir.LocalId { index: 0u32 }, v4f),
         hx_lit_f(mut m, 0.5),
     ])
     let fs_body = hx_blk(mut m, [hx_return(mut m, ret_expr)].to_vec())
     m.funcs[fs.index.to_u64()].body = fs_body
 
-    let inputs: Vec<shader_ir.IoSlot> = []
-    inputs.push(shader_ir.IoSlot {
+    let inputs: Vec<bgpu.ir.IoSlot> = []
+    inputs.push(bgpu.ir.IoSlot {
         name: "frag_coord".clone(), ty: v4f, source: .Param(0u32), builtin: Option.Some(.FragCoord),
     })
-    inputs.push(shader_ir.IoSlot {
+    inputs.push(bgpu.ir.IoSlot {
         name: "uv".clone(), ty: v2f, source: .Param(1u32), location: Option.Some(0u32),
     })
-    let outputs: Vec<shader_ir.IoSlot> = []
-    outputs.push(shader_ir.IoSlot {
+    let outputs: Vec<bgpu.ir.IoSlot> = []
+    outputs.push(bgpu.ir.IoSlot {
         name: "colour".clone(), ty: v4f, source: .Field { struct_: frag_out, field: 0u32 }, location: Option.Some(0u32),
     })
-    outputs.push(shader_ir.IoSlot {
+    outputs.push(bgpu.ir.IoSlot {
         name: "depth".clone(), ty: sf, source: .Field { struct_: frag_out, field: 1u32 }, builtin: Option.Some(.FragDepth),
     })
-    m.entries.push(shader_ir.EntryPoint {
-        stage: .Fragment, name: "fs".clone(), func: fs, span: shader_ir.Span {},
-        io: shader_ir.EntryIo {
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: .Fragment, name: "fs".clone(), func: fs, span: bgpu.ir.Span {},
+        io: bgpu.ir.EntryIo {
             record: Option.None, shape: Option.None, varyings: Option.None,
             inputs, outputs,
         },
@@ -502,7 +502,7 @@ test "hlsl keyword mangling unit" {
 
 test "hlsl minimap vertex emission" {
     let built = build_minimap()
-    let (vs, vd) = emit_hlsl(built.m, .Vertex, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_hlsl(built.m, .Vertex, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64
     dbg(vs.clone())
     assert vs.contains("struct VSInput {")
@@ -521,7 +521,7 @@ test "hlsl minimap vertex emission" {
 
 test "hlsl minimap fragment emission" {
     let built = build_minimap()
-    let (fs, fd) = emit_hlsl(built.m, .Fragment, shader_ir.HostAbi.generic())
+    let (fs, fd) = emit_hlsl(built.m, .Fragment, bgpu.ir.HostAbi.generic())
     assert fd.len() == 0u64
     dbg(fs.clone())
     assert fs.contains("PSOutput fs_main(PSInput _sh_in)")
@@ -542,8 +542,8 @@ test "hlsl minimap fragment emission" {
 
 test "hlsl figures vertex and fragment emission" {
     let built = build_figures()
-    let (vs, vd) = emit_hlsl(built.m, .Vertex, shader_ir.HostAbi.generic())
-    let (fs, fd) = emit_hlsl(built.m, .Fragment, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_hlsl(built.m, .Vertex, bgpu.ir.HostAbi.generic())
+    let (fs, fd) = emit_hlsl(built.m, .Fragment, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64 && fd.len() == 0u64
     dbg(vs.clone())
     dbg(fs.clone())
@@ -569,7 +569,7 @@ test "hlsl figures vertex and fragment emission" {
 
 test "hlsl compute emission" {
     let built = build_compute()
-    let (cs, cd) = emit_hlsl(built.m, .Compute, shader_ir.HostAbi.generic())
+    let (cs, cd) = emit_hlsl(built.m, .Compute, bgpu.ir.HostAbi.generic())
     assert cd.len() == 0u64
     dbg(cs.clone())
     assert cs.contains("[numthreads(8, 8, 1)]")
@@ -598,7 +598,7 @@ test "hlsl compute emission" {
 
 test "hlsl custom compute entry signature" {
     let m = build_hlsl_compute64()
-    let (cs, cd) = emit_hlsl(m, .Compute, shader_ir.HostAbi.generic())
+    let (cs, cd) = emit_hlsl(m, .Compute, bgpu.ir.HostAbi.generic())
     assert cd.len() == 0u64
     dbg(cs.clone())
     assert cs.contains("[numthreads(64, 1, 1)]")
@@ -619,7 +619,7 @@ test "hlsl custom compute entry signature" {
 
 test "hlsl probe fragment compare and fragcoord" {
     let built = build_probe(true)
-    let (fs, fd) = emit_hlsl(built.m, .Fragment, shader_ir.HostAbi.generic())
+    let (fs, fd) = emit_hlsl(built.m, .Fragment, bgpu.ir.HostAbi.generic())
     assert fd.len() == 0u64
     dbg(fs.clone())
     assert fs.contains("Texture2D<float> shadow_map : register(t4, space0);")
@@ -636,8 +636,8 @@ test "hlsl probe fragment compare and fragcoord" {
 
 test "hlsl extras texture and math intrinsics" {
     let built = build_extras()
-    let (vs, vd) = emit_hlsl(built.m, .Vertex, shader_ir.HostAbi.generic())
-    let (fs, fd) = emit_hlsl(built.m, .Fragment, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_hlsl(built.m, .Vertex, bgpu.ir.HostAbi.generic())
+    let (fs, fd) = emit_hlsl(built.m, .Fragment, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64 && fd.len() == 0u64
     dbg(fs.clone())
     assert vs.contains("uint i : SV_VertexID;")
@@ -671,7 +671,7 @@ test "hlsl extras texture and math intrinsics" {
 
 test "hlsl mat4 mul" {
     let m = build_hlsl_mat()
-    let (vs, vd) = emit_hlsl(m, .Vertex, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_hlsl(m, .Vertex, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64
     dbg(vs.clone())
     assert vs.contains("cbuffer mvp_cb : register(b0, space0) { float4x4 mvp; };")
@@ -685,7 +685,7 @@ test "hlsl mat4 mul" {
 
 test "hlsl keyword integration" {
     let m = build_hlsl_keyword()
-    let (vs, vd) = emit_hlsl(m, .Vertex, shader_ir.HostAbi.generic())
+    let (vs, vd) = emit_hlsl(m, .Vertex, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64
     dbg(vs.clone())
     assert vs.contains("static float sample_ = 0.25;")
@@ -700,7 +700,7 @@ test "hlsl keyword integration" {
 
 test "hlsl fragment depth output" {
     let m = build_hlsl_depth()
-    let (fs, fd) = emit_hlsl(m, .Fragment, shader_ir.HostAbi.generic())
+    let (fs, fd) = emit_hlsl(m, .Fragment, bgpu.ir.HostAbi.generic())
     assert fd.len() == 0u64
     dbg(fs.clone())
     assert fs.contains("float frag_depth : SV_Depth;")
@@ -712,14 +712,14 @@ test "hlsl fragment depth output" {
 
 test "hlsl missing stage fails closed" {
     let built = build_minimap()
-    let (cs, cd) = emit_hlsl(built.m, .Compute, shader_ir.HostAbi.generic())
+    let (cs, cd) = emit_hlsl(built.m, .Compute, bgpu.ir.HostAbi.generic())
     assert cs == ""
     assert cd.len() == 1u64
     assert cd[0u64].severity == .Error
     assert cd[0u64].message.contains("no entry point")
     assert cd[0u64].message.contains("requested stage")
-    let empty = shader_ir.Module.new()
-    let (vs, vd) = emit_hlsl(empty, .Vertex, shader_ir.HostAbi.generic())
+    let empty = bgpu.ir.Module.new()
+    let (vs, vd) = emit_hlsl(empty, .Vertex, bgpu.ir.HostAbi.generic())
     assert vs == ""
     assert vd.len() == 1u64
     assert vd[0u64].severity == .Error

@@ -1,4 +1,4 @@
-namespace render_graph
+namespace bgpu.graph
 
 /// Sokol-shaped sink a host GPU backend implements to execute a compiled
 /// render graph. `execute` drives these calls in compiled order; slot

@@ -1,6 +1,6 @@
 /// Minimal parented scene graph over `Transform3D` nodes, with world
 /// matrices / bounds, frustum visibility listing and Aabb raycasts.
-namespace scene3d
+namespace bgpu.scene3d
 
 /// Parent sentinel for root nodes (`u32::MAX`).
 pub const PARENT_ROOT: u32 = 4294967295u32

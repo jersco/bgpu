@@ -4,7 +4,7 @@
 /// instead of trapping. Normals are analytic where the surface is known,
 /// smooth-flat elsewhere, and tangents always go through the Lengyel
 /// pipeline (`compute_tangents`, handedness sign stored in `pad`).
-namespace mesh
+namespace bgpu.mesh
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
@@ -22,8 +22,8 @@ fn clamp_seg(v: u32, lo: u32, hi: u32) -> u32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-fn mkv(pos: gpu.Vec3, normal: gpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
-    VertexStatic { pos, normal, tangent: gpu.v3s(0.0), uv, pad: 0.0 }
+fn mkv(pos: bgpu.Vec3, normal: bgpu.Vec3, uv: simd<f32, 2>) -> VertexStatic {
+    VertexStatic { pos, normal, tangent: bgpu.v3s(0.0), uv, pad: 0.0 }
 }
 
 fn push_tri(mut m: StaticMesh, a: u32, b: u32, c: u32) {
@@ -41,7 +41,7 @@ fn finish(mut m: StaticMesh) {
 /// Store `compute_aabb_static(m)` into `m.aabb` (in-place; avoids holding a
 /// borrow of `m` across a field write at the call site).
 fn assign_aabb(mut m: StaticMesh) {
-    let res = scene3d.Aabb.empty()
+    let res = bgpu.scene3d.Aabb.empty()
     for i in 0..m.verts.len() {
         res = res.expand(m.verts[i].pos)
     }
@@ -49,10 +49,10 @@ fn assign_aabb(mut m: StaticMesh) {
 }
 
 /// Face normal (unit, CCW) of triangle `a,b,c`; zero for degenerate faces.
-fn face_normal(a: gpu.Vec3, b: gpu.Vec3, c: gpu.Vec3) -> gpu.Vec3 {
+fn face_normal(a: bgpu.Vec3, b: bgpu.Vec3, c: bgpu.Vec3) -> bgpu.Vec3 {
     let cr = b.sub(a).cross(c.sub(a))
     let l = cr.length()
-    if l > 0.0 { cr.scale(1.0 / l) } else { gpu.v3s(0.0) }
+    if l > 0.0 { cr.scale(1.0 / l) } else { bgpu.v3s(0.0) }
 }
 
 fn uv_lane(uv: simd<f32, 2>, lane: u64) -> f32 {
@@ -62,8 +62,8 @@ fn uv_lane(uv: simd<f32, 2>, lane: u64) -> f32 {
 // ── Bounds ───────────────────────────────────────────────────────────────────
 
 /// Tight AABB over the vertex positions (empty for an empty mesh).
-pub fn compute_aabb_static(m: StaticMesh) -> scene3d.Aabb {
-    let res = scene3d.Aabb.empty()
+pub fn compute_aabb_static(m: StaticMesh) -> bgpu.scene3d.Aabb {
+    let res = bgpu.scene3d.Aabb.empty()
     for i in 0..m.verts.len() {
         res = res.expand(m.verts[i].pos)
     }
@@ -132,11 +132,11 @@ pub fn compute_smooth_normals(mut m: StaticMesh) {
         let gl = std.f64.sqrt(gx0 * gx0 + gy0 * gy0 + gz0 * gz0)
         let old = m.verts[i].normal
         let newn = if gl > 0.0 && std.f64.is_finite(gl) {
-            gpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
+            bgpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
         } else if old.length() > 1.0e-12 {
             old.normalize()
         } else {
-            gpu.v3(0.0, 1.0, 0.0)
+            bgpu.v3(0.0, 1.0, 0.0)
         }
         let v = m.verts[i]
         m.verts[i] = VertexStatic { pos: v.pos, normal: newn, tangent: v.tangent, uv: v.uv, pad: v.pad }
@@ -236,11 +236,11 @@ pub fn compute_creased_normals(mut m: StaticMesh, angle_deg: f32) {
         let gz0 = grp_az[g]
         let gl = std.f64.sqrt(gx0 * gx0 + gy0 * gy0 + gz0 * gz0)
         let newn = if gl > 0.0 && std.f64.is_finite(gl) {
-            gpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
+            bgpu.v3((gx0 / gl).to_f32(), (gy0 / gl).to_f32(), (gz0 / gl).to_f32())
         } else if src.normal.length() > 1.0e-12 {
             src.normal.normalize()
         } else {
-            gpu.v3(0.0, 1.0, 0.0)
+            bgpu.v3(0.0, 1.0, 0.0)
         }
         out_verts.push(VertexStatic { pos: src.pos, normal: newn, tangent: src.tangent, uv: src.uv, pad: src.pad })
     }
@@ -325,7 +325,7 @@ pub fn compute_tangents(mut m: StaticMesh) {
     for i in 0..n {
         let v = m.verts[i]
         let nlen = v.normal.length()
-        let nn = if nlen > 1.0e-12 { v.normal.normalize() } else { gpu.v3(0.0, 1.0, 0.0) }
+        let nn = if nlen > 1.0e-12 { v.normal.normalize() } else { bgpu.v3(0.0, 1.0, 0.0) }
         let nx = nn.x.to_f64()
         let ny = nn.y.to_f64()
         let nz = nn.z.to_f64()
@@ -360,7 +360,7 @@ pub fn compute_tangents(mut m: StaticMesh) {
         m.verts[i] = VertexStatic {
             pos: v.pos
             normal: v.normal
-            tangent: gpu.v3(ox.to_f32(), oy.to_f32(), oz.to_f32())
+            tangent: bgpu.v3(ox.to_f32(), oy.to_f32(), oz.to_f32())
             uv: v.uv
             pad: wsign
         }
@@ -401,24 +401,24 @@ pub fn weld_static(m: StaticMesh) -> StaticMesh {
         let ix = m.indices[k]
         if ix.to_u64() < m.verts.len() { out_idx.push(remap[ix.to_u64()]) }
     }
-    let res = StaticMesh { name: m.name.clone(), verts: out_verts, indices: out_idx, aabb: scene3d.Aabb.empty() }
+    let res = StaticMesh { name: m.name.clone(), verts: out_verts, indices: out_idx, aabb: bgpu.scene3d.Aabb.empty() }
     assign_aabb(mut res)
     res
 }
 
 // ── Box ──────────────────────────────────────────────────────────────────────
 
-fn quad_pt(c: gpu.Vec3, u: gpu.Vec3, v: gpu.Vec3, su: f32, sv: f32) -> gpu.Vec3 {
+fn quad_pt(c: bgpu.Vec3, u: bgpu.Vec3, v: bgpu.Vec3, su: f32, sv: f32) -> bgpu.Vec3 {
     c.add(u.scale(su)).add(v.scale(sv))
 }
 
 /// One box face: `u x v` is the outward normal; corners CCW seen from outside.
-fn add_face(mut m: StaticMesh, c: gpu.Vec3, u: gpu.Vec3, v: gpu.Vec3, normal: gpu.Vec3) {
+fn add_face(mut m: StaticMesh, c: bgpu.Vec3, u: bgpu.Vec3, v: bgpu.Vec3, normal: bgpu.Vec3) {
     let base = m.verts.len().to_u32()
-    m.verts.push(mkv(quad_pt(c, u, v, -1.0, -1.0), normal, gpu.v2(0.0, 0.0)))
-    m.verts.push(mkv(quad_pt(c, u, v, 1.0, -1.0), normal, gpu.v2(1.0, 0.0)))
-    m.verts.push(mkv(quad_pt(c, u, v, 1.0, 1.0), normal, gpu.v2(1.0, 1.0)))
-    m.verts.push(mkv(quad_pt(c, u, v, -1.0, 1.0), normal, gpu.v2(0.0, 1.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, -1.0, -1.0), normal, bgpu.v2(0.0, 0.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, 1.0, -1.0), normal, bgpu.v2(1.0, 0.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, 1.0, 1.0), normal, bgpu.v2(1.0, 1.0)))
+    m.verts.push(mkv(quad_pt(c, u, v, -1.0, 1.0), normal, bgpu.v2(0.0, 1.0)))
     push_tri(mut m, base, base + 1u32, base + 2u32)
     push_tri(mut m, base, base + 2u32, base + 3u32)
 }
@@ -426,18 +426,18 @@ fn add_face(mut m: StaticMesh, c: gpu.Vec3, u: gpu.Vec3, v: gpu.Vec3, normal: gp
 /// Axis-aligned box centered on the origin (24 verts, flat facets).
 /// Negative half-extents fold to their absolute value; tiny extents clamp
 /// to a small positive size.
-pub fn box_mesh(half_extents: gpu.Vec3) -> StaticMesh {
+pub fn box_mesh(half_extents: bgpu.Vec3) -> StaticMesh {
     let hx = clamp_nonneg(half_extents.x, 0.001)
     let hy = clamp_nonneg(half_extents.y, 0.001)
     let hz = clamp_nonneg(half_extents.z, 0.001)
-    let m = StaticMesh { name: "box", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "box", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     // +X, -X, +Y, -Y, +Z, -Z (u x v == outward normal in each row).
-    add_face(mut m, gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, -hz), gpu.v3(0.0, hy, 0.0), gpu.v3(1.0, 0.0, 0.0))
-    add_face(mut m, gpu.v3(-hx, 0.0, 0.0), gpu.v3(0.0, 0.0, hz), gpu.v3(0.0, hy, 0.0), gpu.v3(-1.0, 0.0, 0.0))
-    add_face(mut m, gpu.v3(0.0, hy, 0.0), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, -hz), gpu.v3(0.0, 1.0, 0.0))
-    add_face(mut m, gpu.v3(0.0, -hy, 0.0), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, 0.0, hz), gpu.v3(0.0, -1.0, 0.0))
-    add_face(mut m, gpu.v3(0.0, 0.0, hz), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, hy, 0.0), gpu.v3(0.0, 0.0, 1.0))
-    add_face(mut m, gpu.v3(0.0, 0.0, -hz), gpu.v3(hx, 0.0, 0.0), gpu.v3(0.0, -hy, 0.0), gpu.v3(0.0, 0.0, -1.0))
+    add_face(mut m, bgpu.v3(hx, 0.0, 0.0), bgpu.v3(0.0, 0.0, -hz), bgpu.v3(0.0, hy, 0.0), bgpu.v3(1.0, 0.0, 0.0))
+    add_face(mut m, bgpu.v3(-hx, 0.0, 0.0), bgpu.v3(0.0, 0.0, hz), bgpu.v3(0.0, hy, 0.0), bgpu.v3(-1.0, 0.0, 0.0))
+    add_face(mut m, bgpu.v3(0.0, hy, 0.0), bgpu.v3(hx, 0.0, 0.0), bgpu.v3(0.0, 0.0, -hz), bgpu.v3(0.0, 1.0, 0.0))
+    add_face(mut m, bgpu.v3(0.0, -hy, 0.0), bgpu.v3(hx, 0.0, 0.0), bgpu.v3(0.0, 0.0, hz), bgpu.v3(0.0, -1.0, 0.0))
+    add_face(mut m, bgpu.v3(0.0, 0.0, hz), bgpu.v3(hx, 0.0, 0.0), bgpu.v3(0.0, hy, 0.0), bgpu.v3(0.0, 0.0, 1.0))
+    add_face(mut m, bgpu.v3(0.0, 0.0, -hz), bgpu.v3(hx, 0.0, 0.0), bgpu.v3(0.0, -hy, 0.0), bgpu.v3(0.0, 0.0, -1.0))
     finish(mut m)
     m
 }
@@ -453,13 +453,13 @@ pub fn plane_mesh(width: f32, height: f32, seg_x: u32, seg_y: u32) -> StaticMesh
     let sy = clamp_seg(seg_y, 1u32, 1024u32)
     let sxu = sx.to_u64()
     let syu = sy.to_u64()
-    let m = StaticMesh { name: "plane", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "plane", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     for iy in 0..(syu + 1u64) {
         for ix in 0..(sxu + 1u64) {
             let fx = ix.to_f32() / sxu.to_f32()
             let fy = iy.to_f32() / syu.to_f32()
-            let pos = gpu.v3(-w * 0.5 + w * fx, 0.0, -h * 0.5 + h * fy)
-            m.verts.push(mkv(pos, gpu.v3(0.0, 1.0, 0.0), gpu.v2(fx, fy)))
+            let pos = bgpu.v3(-w * 0.5 + w * fx, 0.0, -h * 0.5 + h * fy)
+            m.verts.push(mkv(pos, bgpu.v3(0.0, 1.0, 0.0), bgpu.v2(fx, fy)))
         }
     }
     let stride = sxu + 1u64
@@ -491,16 +491,16 @@ pub fn sphere_mesh(radius: f32, stacks: u32, slices: u32) -> StaticMesh {
     let slices_c = clamp_seg(slices, 3u32, 1024u32)
     let rows = stacks_c.to_u64() + 1u64
     let cols = slices_c.to_u64() + 1u64
-    let m = StaticMesh { name: "sphere", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "sphere", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     for i in 0..rows {
         let phi = std.f32.PI * i.to_f32() / stacks_c.to_f32()
         let (sp, cp) = std.f32.sin_cos(phi)
         for j in 0..cols {
             let theta = std.f32.TAU * j.to_f32() / slices_c.to_f32()
             let (st, ct) = std.f32.sin_cos(theta)
-            let pos = gpu.v3(r * sp * ct, r * cp, r * sp * st)
-            let nor = gpu.v3(sp * ct, cp, sp * st)
-            let uv = gpu.v2(j.to_f32() / slices_c.to_f32(), i.to_f32() / stacks_c.to_f32())
+            let pos = bgpu.v3(r * sp * ct, r * cp, r * sp * st)
+            let nor = bgpu.v3(sp * ct, cp, sp * st)
+            let uv = bgpu.v2(j.to_f32() / slices_c.to_f32(), i.to_f32() / stacks_c.to_f32())
             m.verts.push(mkv(pos, nor, uv))
         }
     }
@@ -527,14 +527,14 @@ pub fn cylinder_mesh(radius: f32, height: f32, sides: u32, cap_top: bool, cap_bo
     let h = clamp_nonneg(height, 0.001)
     let sides_c = clamp_seg(sides, 3u32, 1024u32)
     let cols = sides_c.to_u64() + 1u64
-    let m = StaticMesh { name: "cylinder", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "cylinder", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     for row in 0..2u64 {
         let y = if row == 0u64 { -h * 0.5 } else { h * 0.5 }
         for j in 0..cols {
             let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
             let (st, ct) = std.f32.sin_cos(theta)
-            let pos = gpu.v3(r * ct, y, r * st)
-            m.verts.push(mkv(pos, gpu.v3(ct, 0.0, st), gpu.v2(j.to_f32() / sides_c.to_f32(), row.to_f32())))
+            let pos = bgpu.v3(r * ct, y, r * st)
+            m.verts.push(mkv(pos, bgpu.v3(ct, 0.0, st), bgpu.v2(j.to_f32() / sides_c.to_f32(), row.to_f32())))
         }
     }
     for j in 0..(cols - 1u64) {
@@ -547,12 +547,12 @@ pub fn cylinder_mesh(radius: f32, height: f32, sides: u32, cap_top: bool, cap_bo
     }
     if cap_top {
         let base = m.verts.len().to_u32()
-        m.verts.push(mkv(gpu.v3(0.0, h * 0.5, 0.0), gpu.v3(0.0, 1.0, 0.0), gpu.v2(0.5, 0.5)))
+        m.verts.push(mkv(bgpu.v3(0.0, h * 0.5, 0.0), bgpu.v3(0.0, 1.0, 0.0), bgpu.v2(0.5, 0.5)))
         for j in 0..sides_c.to_u64() {
             let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
             let (st, ct) = std.f32.sin_cos(theta)
-            let pos = gpu.v3(r * ct, h * 0.5, r * st)
-            m.verts.push(mkv(pos, gpu.v3(0.0, 1.0, 0.0), gpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
+            let pos = bgpu.v3(r * ct, h * 0.5, r * st)
+            m.verts.push(mkv(pos, bgpu.v3(0.0, 1.0, 0.0), bgpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
         }
         for j in 0..sides_c.to_u64() {
             let cur = base + 1u32 + j.to_u32()
@@ -562,12 +562,12 @@ pub fn cylinder_mesh(radius: f32, height: f32, sides: u32, cap_top: bool, cap_bo
     }
     if cap_bottom {
         let base = m.verts.len().to_u32()
-        m.verts.push(mkv(gpu.v3(0.0, -h * 0.5, 0.0), gpu.v3(0.0, -1.0, 0.0), gpu.v2(0.5, 0.5)))
+        m.verts.push(mkv(bgpu.v3(0.0, -h * 0.5, 0.0), bgpu.v3(0.0, -1.0, 0.0), bgpu.v2(0.5, 0.5)))
         for j in 0..sides_c.to_u64() {
             let theta = std.f32.TAU * j.to_f32() / sides_c.to_f32()
             let (st, ct) = std.f32.sin_cos(theta)
-            let pos = gpu.v3(r * ct, -h * 0.5, r * st)
-            m.verts.push(mkv(pos, gpu.v3(0.0, -1.0, 0.0), gpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
+            let pos = bgpu.v3(r * ct, -h * 0.5, r * st)
+            m.verts.push(mkv(pos, bgpu.v3(0.0, -1.0, 0.0), bgpu.v2(0.5 + 0.5 * ct, 0.5 + 0.5 * st)))
         }
         for j in 0..sides_c.to_u64() {
             let cur = base + 1u32 + j.to_u32()
@@ -590,7 +590,7 @@ pub fn torus_mesh(radius: f32, tube: f32, ring_seg: u32, tube_seg: u32) -> Stati
     let tube_c = clamp_seg(tube_seg, 3u32, 1024u32)
     let rows = ring_c.to_u64() + 1u64
     let cols = tube_c.to_u64() + 1u64
-    let m = StaticMesh { name: "torus", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "torus", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     for j in 0..rows {
         let theta = std.f32.TAU * j.to_f32() / ring_c.to_f32()
         let (st, ct) = std.f32.sin_cos(theta)
@@ -598,9 +598,9 @@ pub fn torus_mesh(radius: f32, tube: f32, ring_seg: u32, tube_seg: u32) -> Stati
             let phi = std.f32.TAU * k.to_f32() / tube_c.to_f32()
             let (sp, cp) = std.f32.sin_cos(phi)
             let rr = big_r + tube_r * cp
-            let pos = gpu.v3(rr * ct, tube_r * sp, rr * st)
-            let nor = gpu.v3(cp * ct, sp, cp * st)
-            let uv = gpu.v2(j.to_f32() / ring_c.to_f32(), k.to_f32() / tube_c.to_f32())
+            let pos = bgpu.v3(rr * ct, tube_r * sp, rr * st)
+            let nor = bgpu.v3(cp * ct, sp, cp * st)
+            let uv = bgpu.v2(j.to_f32() / ring_c.to_f32(), k.to_f32() / tube_c.to_f32())
             m.verts.push(mkv(pos, nor, uv))
         }
     }
@@ -620,7 +620,7 @@ pub fn torus_mesh(radius: f32, tube: f32, ring_seg: u32, tube_seg: u32) -> Stati
 
 // ── Icosphere ────────────────────────────────────────────────────────────────
 
-fn find_midpoint(mut pts: Vec<gpu.Vec3>, pa: gpu.Vec3, pb: gpu.Vec3, r: f32) -> u32 {
+fn find_midpoint(mut pts: Vec<bgpu.Vec3>, pa: bgpu.Vec3, pb: bgpu.Vec3, r: f32) -> u32 {
     let mid = pa.add(pb).normalize().scale(r)
     for i in 0..pts.len() {
         let q = pts[i]
@@ -636,12 +636,12 @@ pub fn icosphere_mesh(radius: f32, subdiv: u32) -> StaticMesh {
     let r = clamp_nonneg(radius, 0.001)
     let sub = clamp_seg(subdiv, 0u32, 6u32)
     let t = (1.0 + std.f32.sqrt(5.0)) * 0.5
-    let raw: [gpu.Vec3; 12] = [
-        gpu.v3(-1.0, t, 0.0), gpu.v3(1.0, t, 0.0), gpu.v3(-1.0, -t, 0.0), gpu.v3(1.0, -t, 0.0),
-        gpu.v3(0.0, -1.0, t), gpu.v3(0.0, 1.0, t), gpu.v3(0.0, -1.0, -t), gpu.v3(0.0, 1.0, -t),
-        gpu.v3(t, 0.0, -1.0), gpu.v3(t, 0.0, 1.0), gpu.v3(-t, 0.0, -1.0), gpu.v3(-t, 0.0, 1.0),
+    let raw: [bgpu.Vec3; 12] = [
+        bgpu.v3(-1.0, t, 0.0), bgpu.v3(1.0, t, 0.0), bgpu.v3(-1.0, -t, 0.0), bgpu.v3(1.0, -t, 0.0),
+        bgpu.v3(0.0, -1.0, t), bgpu.v3(0.0, 1.0, t), bgpu.v3(0.0, -1.0, -t), bgpu.v3(0.0, 1.0, -t),
+        bgpu.v3(t, 0.0, -1.0), bgpu.v3(t, 0.0, 1.0), bgpu.v3(-t, 0.0, -1.0), bgpu.v3(-t, 0.0, 1.0),
     ]
-    let pts: Vec<gpu.Vec3> = []
+    let pts: Vec<bgpu.Vec3> = []
     for i in 0..12u64 {
         pts.push(raw[i].normalize().scale(r))
     }
@@ -698,14 +698,14 @@ pub fn icosphere_mesh(radius: f32, subdiv: u32) -> StaticMesh {
         }
         faces = next_faces
     }
-    let m = StaticMesh { name: "icosphere", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "icosphere", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     for i in 0..pts.len() {
         let p = pts[i]
         let nor = p.scale(1.0 / r)
         let u = 0.5 + std.f32.atan2(p.z, p.x) / std.f32.TAU
         let yy = std.f32.min(std.f32.max(nor.y, -1.0), 1.0)
         let v = 0.5 - std.f32.asin(yy) / std.f32.PI
-        m.verts.push(mkv(p, nor, gpu.v2(u, v)))
+        m.verts.push(mkv(p, nor, bgpu.v2(u, v)))
     }
     for f in 0..faces.len() {
         m.indices.push(faces[f])
@@ -721,7 +721,7 @@ fn sanitize_profile(p: simd<f32, 2>) -> simd<f32, 2> {
     let rr = uv_lane(p, 0u64)
     let yy = uv_lane(p, 1u64)
     let r2 = if std.f32.is_finite(rr) && rr > 0.0 { rr } else { 0.0 }
-    gpu.v2(r2, finite_or(yy, 0.0))
+    bgpu.v2(r2, finite_or(yy, 0.0))
 }
 
 /// Surface of revolution about Y. `profile` holds (radius, y) pairs ordered
@@ -732,7 +732,7 @@ pub fn lathe_mesh(profile: Vec<simd<f32, 2>>, segments: u32) -> StaticMesh {
     let seg = clamp_seg(segments, 3u32, 1024u32)
     let rows = profile.len()
     let cols = seg.to_u64() + 1u64
-    let m = StaticMesh { name: "lathe", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "lathe", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     if rows == 0u64 { finish(mut m); return m }
     for i in 0..rows {
         let cur = sanitize_profile(profile[i])
@@ -751,10 +751,10 @@ pub fn lathe_mesh(profile: Vec<simd<f32, 2>>, segments: u32) -> StaticMesh {
         for j in 0..cols {
             let theta = std.f32.TAU * j.to_f32() / seg.to_f32()
             let (st, ct) = std.f32.sin_cos(theta)
-            let pos = gpu.v3(rr * ct, yy, rr * st)
-            let nor = gpu.v3(n2x * ct, n2y, n2x * st)
+            let pos = bgpu.v3(rr * ct, yy, rr * st)
+            let nor = bgpu.v3(n2x * ct, n2y, n2x * st)
             let vv = if rows > 1u64 { i.to_f32() / (rows - 1u64).to_f32() } else { 0.0 }
-            m.verts.push(mkv(pos, nor, gpu.v2(j.to_f32() / seg.to_f32(), vv)))
+            m.verts.push(mkv(pos, nor, bgpu.v2(j.to_f32() / seg.to_f32(), vv)))
         }
     }
     if rows > 1u64 {
@@ -779,7 +779,7 @@ pub fn lathe_mesh(profile: Vec<simd<f32, 2>>, segments: u32) -> StaticMesh {
 /// centered on the origin with `cell` spacing. Smooth normals from the
 /// welded area-weighted pass. Empty input yields an empty mesh.
 pub fn heightfield_mesh(heights: Vec<f32>, nx: u32, nz: u32, cell: f32) -> StaticMesh {
-    let m = StaticMesh { name: "heightfield", verts: [], indices: [], aabb: scene3d.Aabb.empty() }
+    let m = StaticMesh { name: "heightfield", verts: [], indices: [], aabb: bgpu.scene3d.Aabb.empty() }
     if nx == 0u32 || nz == 0u32 || heights.len() == 0u64 { finish(mut m); return m }
     let cell_c = clamp_nonneg(cell, 0.001)
     let nxu = nx.to_u64()
@@ -792,7 +792,7 @@ pub fn heightfield_mesh(heights: Vec<f32>, nx: u32, nz: u32, cell: f32) -> Stati
             let pz = (iz.to_f32() - (nzu - 1u64).to_f32() * 0.5) * cell_c
             let uu = if nxu > 1u64 { ix.to_f32() / (nxu - 1u64).to_f32() } else { 0.0 }
             let vv = if nzu > 1u64 { iz.to_f32() / (nzu - 1u64).to_f32() } else { 0.0 }
-            m.verts.push(mkv(gpu.v3(px, hh, pz), gpu.v3(0.0, 1.0, 0.0), gpu.v2(uu, vv)))
+            m.verts.push(mkv(bgpu.v3(px, hh, pz), bgpu.v3(0.0, 1.0, 0.0), bgpu.v2(uu, vv)))
         }
     }
     if nxu > 1u64 && nzu > 1u64 {

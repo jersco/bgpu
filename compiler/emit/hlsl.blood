@@ -8,7 +8,7 @@
 /// `Interlocked*` calls returning the old value through a temporary `out`
 /// parameter at statement level, or through prelude helpers when nested inside a
 /// larger expression. Any stage without a matching entry point fails closed.
-namespace shader_emit
+namespace bgpu.emit
 
 // ── HLSL Keyword Mangling ────────────────────────────────────────────────────
 
@@ -50,7 +50,7 @@ pub fn hlsl_escape_ident(name: str) -> str {
 
 // ── HLSL Type Spelling ───────────────────────────────────────────────────────
 
-pub fn hlsl_scalar_type(s: shader_ir.Scalar) -> str {
+pub fn hlsl_scalar_type(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "bool".clone()
         .F32 => "float".clone()
@@ -59,12 +59,12 @@ pub fn hlsl_scalar_type(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn hlsl_vec_type(s: shader_ir.Scalar, width: u32) -> str {
+pub fn hlsl_vec_type(s: bgpu.ir.Scalar, width: u32) -> str {
     if width <= 1u32 { return hlsl_scalar_type(s) }
     "${hlsl_scalar_type(s)}${fmt_u32(width)}"
 }
 
-fn hlsl_tex_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+fn hlsl_tex_type_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Texture { dim, arrayed, depth, sampled: _ } => {
@@ -88,7 +88,7 @@ fn hlsl_tex_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-pub fn hlsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn hlsl_type_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "void".clone()
@@ -110,7 +110,7 @@ pub fn hlsl_type_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
 }
 
 /// Declaration spelling (`<type> <name>` with array brackets attached to the name).
-pub fn hlsl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
+pub fn hlsl_decl(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, name: str) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Array { elem, len } => {
@@ -123,7 +123,7 @@ pub fn hlsl_decl(m: shader_ir.Module, ty: shader_ir.TypeId, name: str) -> str {
     }
 }
 
-pub fn hlsl_scalar_zero(s: shader_ir.Scalar) -> str {
+pub fn hlsl_scalar_zero(s: bgpu.ir.Scalar) -> str {
     match s {
         .Bool => "false".clone()
         .F32 => "0.0".clone()
@@ -132,7 +132,7 @@ pub fn hlsl_scalar_zero(s: shader_ir.Scalar) -> str {
     }
 }
 
-pub fn hlsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+pub fn hlsl_zero(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let k = m.types[ty.index.to_u64()].kind
     match k {
         .Void => "".clone()
@@ -188,7 +188,7 @@ pub fn hlsl_zero(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
 
 // ── Const Value Spelling ─────────────────────────────────────────────────────
 
-fn hlsl_const_scalar(cv: shader_ir.ConstValue) -> str {
+fn hlsl_const_scalar(cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -198,7 +198,7 @@ fn hlsl_const_scalar(cv: shader_ir.ConstValue) -> str {
     }
 }
 
-pub fn hlsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir.ConstValue) -> str {
+pub fn hlsl_const_value(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, cv: bgpu.ir.ConstValue) -> str {
     match cv {
         .Bool(b) => if b { "true".clone() } else { "false".clone() }
         .F32(x) => fmt_f32(x)
@@ -281,35 +281,35 @@ pub fn hlsl_const_value(m: shader_ir.Module, ty: shader_ir.TypeId, cv: shader_ir
 
 // ── Small Type Queries (HLSL-local copies, no cross-backend coupling) ────────
 
-fn hlsl_ty_struct_sid(m: shader_ir.Module, ty: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+fn hlsl_ty_struct_sid(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> Option<bgpu.ir.StructId> {
     match m.types[ty.index.to_u64()].kind {
         .Struct(sid) => .Some(sid)
         _ => .None,
     }
 }
 
-fn hlsl_ty_is_vec(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_vec(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Vec { .. } => true
         _ => false,
     }
 }
 
-fn hlsl_ty_is_mat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_mat(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Mat { .. } => true
         _ => false,
     }
 }
 
-fn hlsl_ty_vec_width(m: shader_ir.Module, ty: shader_ir.TypeId) -> u32 {
+fn hlsl_ty_vec_width(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> u32 {
     match m.types[ty.index.to_u64()].kind {
         .Vec { width, .. } => width.to_u32()
         _ => 1u32,
     }
 }
 
-fn hlsl_ty_lane(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.Scalar {
+fn hlsl_ty_lane(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bgpu.ir.Scalar {
     match m.types[ty.index.to_u64()].kind {
         .Scalar(s) => s
         .Vec { lane, .. } => lane
@@ -319,42 +319,42 @@ fn hlsl_ty_lane(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.Scalar {
     }
 }
 
-fn hlsl_ty_is_bool_scalar(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_bool_scalar(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Scalar(.Bool) => true
         _ => false,
     }
 }
 
-fn hlsl_ty_is_array(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_array(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Array { .. } => true
         _ => false,
     }
 }
 
-fn hlsl_ty_is_sampler(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_sampler(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Sampler { .. } => true
         _ => false,
     }
 }
 
-fn hlsl_ty_is_texture(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_is_texture(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Texture { .. } => true
         _ => false,
     }
 }
 
-fn hlsl_ty_tex_arrayed(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_ty_tex_arrayed(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     match m.types[ty.index.to_u64()].kind {
         .Texture { arrayed, .. } => arrayed
         _ => false,
     }
 }
 
-fn hlsl_scalar_family(s: shader_ir.Scalar) -> u8 {
+fn hlsl_scalar_family(s: bgpu.ir.Scalar) -> u8 {
     match s {
         .Bool | .F32 => 0u8
         .U32 => 1u8
@@ -362,7 +362,7 @@ fn hlsl_scalar_family(s: shader_ir.Scalar) -> u8 {
     }
 }
 
-fn hlsl_attr_kind(field: shader_ir.FieldDef, field_ty: shader_ir.TypeId, m: shader_ir.Module) -> u8 {
+fn hlsl_attr_kind(field: bgpu.ir.FieldDef, field_ty: bgpu.ir.TypeId, m: bgpu.ir.Module) -> u8 {
     match field.packed {
         .Some(p) => match p {
             .Float32 | .Float16 | .Unorm16 | .Snorm16 | .Unorm8 | .Snorm8 => 0u8
@@ -374,18 +374,18 @@ fn hlsl_attr_kind(field: shader_ir.FieldDef, field_ty: shader_ir.TypeId, m: shad
 }
 
 fn hlsl_attr_type_name(kind: u8, width: u32) -> str {
-    let s = if kind == 0u8 { shader_ir.Scalar.F32 } else if kind == 1u8 { shader_ir.Scalar.U32 } else { shader_ir.Scalar.I32 }
+    let s = if kind == 0u8 { bgpu.ir.Scalar.F32 } else if kind == 1u8 { bgpu.ir.Scalar.U32 } else { bgpu.ir.Scalar.I32 }
     hlsl_vec_type(s, width)
 }
 
-fn hlsl_needs_flat(m: shader_ir.Module, ty: shader_ir.TypeId) -> bool {
+fn hlsl_needs_flat(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
     let lane = hlsl_ty_lane(m, ty)
     lane == .I32 || lane == .U32
 }
 
 // ── Entry Point Resolution (HLSL-local copies) ───────────────────────────────
 
-fn hlsl_find_param_slot(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
+fn hlsl_find_param_slot(e: bgpu.ir.EntryPoint, pi: u32) -> Option<u32> {
     for i in 0..e.io.inputs.len() {
         match e.io.inputs[i].source {
             .Param(k) => if k == pi { return .Some(i.to_u32()) }
@@ -395,14 +395,14 @@ fn hlsl_find_param_slot(e: shader_ir.EntryPoint, pi: u32) -> Option<u32> {
     .None
 }
 
-fn hlsl_find_global_by_name(m: shader_ir.Module, name: str) -> Option<u32> {
+fn hlsl_find_global_by_name(m: bgpu.ir.Module, name: str) -> Option<u32> {
     for i in 0..m.globals.len() {
         if m.globals[i].name == name { return .Some(i.to_u32()) }
     }
     .None
 }
 
-fn hlsl_entry_struct_by_flag(m: shader_ir.Module, f: shader_ir.Function, record: bool) -> Option<shader_ir.StructId> {
+fn hlsl_entry_struct_by_flag(m: bgpu.ir.Module, f: bgpu.ir.Function, record: bool) -> Option<bgpu.ir.StructId> {
     for p in f.params {
         match hlsl_ty_struct_sid(m, p.ty) {
             .Some(sid) => {
@@ -424,7 +424,7 @@ fn hlsl_entry_struct_by_flag(m: shader_ir.Module, f: shader_ir.Function, record:
     .None
 }
 
-fn hlsl_entry_varying_sid(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Option<shader_ir.StructId> {
+fn hlsl_entry_varying_sid(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function) -> Option<bgpu.ir.StructId> {
     if e.io.varyings is .Some(sid) { return .Some(sid) }
     match hlsl_ty_struct_sid(m, f.result) {
         .Some(sid) => if m.structs[sid.index.to_u64()].flags.varying { return .Some(sid) }
@@ -439,7 +439,7 @@ fn hlsl_entry_varying_sid(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shade
     .None
 }
 
-fn hlsl_collect_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shader_ir.Function) -> Vec<u32> {
+fn hlsl_collect_attr_locs(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.Function) -> Vec<u32> {
     let locs: Vec<u32> = []
     let rec = match e.io.record { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, true) }
     let sha = match e.io.shape { .Some(sid) => Option.Some(sid), .None => hlsl_entry_struct_by_flag(m, f, false) }
@@ -463,7 +463,7 @@ fn hlsl_collect_attr_locs(m: shader_ir.Module, e: shader_ir.EntryPoint, f: shade
 
 // ── Module Scope: Structs, Consts & Globals ──────────────────────────────────
 
-fn hlsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn hlsl_struct_defs(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     for i in 0..m.structs.len() {
         if !needs.structs[i] { continue }
         let sd = m.structs[i]
@@ -477,7 +477,7 @@ fn hlsl_struct_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) 
     }
 }
 
-fn hlsl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn hlsl_const_defs(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     let any = false
     for i in 0..m.consts.len() {
         if !needs.consts[i] { continue }
@@ -492,21 +492,21 @@ fn hlsl_const_defs(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
     if any { w.push("\n") }
 }
 
-fn hlsl_binding_of(g: shader_ir.Global, idx: u32) -> shader_ir.Binding {
+fn hlsl_binding_of(g: bgpu.ir.Global, idx: u32) -> bgpu.ir.Binding {
     match g.binding {
         .Some(b) => b
-        .None => shader_ir.Binding { group: 0u32, binding: idx },
+        .None => bgpu.ir.Binding { group: 0u32, binding: idx },
     }
 }
 
-fn hlsl_storage_elem_type(m: shader_ir.Module, ty: shader_ir.TypeId) -> shader_ir.TypeId {
+fn hlsl_storage_elem_type(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bgpu.ir.TypeId {
     match m.types[ty.index.to_u64()].kind {
         .Array { elem, len: _ } => elem
         _ => ty,
     }
 }
 
-fn hlsl_storage_elem_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
+fn hlsl_storage_elem_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
     let et = hlsl_storage_elem_type(m, ty)
     match m.types[et.index.to_u64()].kind {
         .Atomic(s) => hlsl_scalar_type(s)
@@ -514,7 +514,7 @@ fn hlsl_storage_elem_name(m: shader_ir.Module, ty: shader_ir.TypeId) -> str {
     }
 }
 
-fn hlsl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
+fn hlsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -612,7 +612,7 @@ fn hlsl_expr_const(m: shader_ir.Module, e: shader_ir.ExprId, mut w: Writer) {
     }
 }
 
-fn hlsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
+fn hlsl_globals(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
     // Uniform cbuffers: cbuffer <name>_cb : register(b<b>, space<g>) { <Type> <name>; };
     for i in 0..m.globals.len() {
         if !needs.globals[i] { continue }
@@ -691,7 +691,7 @@ fn hlsl_globals(m: shader_ir.Module, needs: shader_ir.Needs, mut w: Writer) {
 
 // ── Prelude Helpers & Usage Scans ────────────────────────────────────────────
 
-fn hlsl_has_intrinsic(m: shader_ir.Module, which: shader_ir.Intrinsic) -> bool {
+fn hlsl_has_intrinsic(m: bgpu.ir.Module, which: bgpu.ir.Intrinsic) -> bool {
     for e in m.exprs {
         match e.kind {
             .Intrinsic { which: w2, args: _ } => { if w2 == which { return true } }
@@ -701,7 +701,7 @@ fn hlsl_has_intrinsic(m: shader_ir.Module, which: shader_ir.Intrinsic) -> bool {
     false
 }
 
-fn hlsl_has_atomic_intrinsic(m: shader_ir.Module) -> bool {
+fn hlsl_has_atomic_intrinsic(m: bgpu.ir.Module) -> bool {
     if hlsl_has_intrinsic(m, .AtomicLoad) { return true }
     if hlsl_has_intrinsic(m, .AtomicStore) { return true }
     if hlsl_has_intrinsic(m, .AtomicAdd) { return true }
@@ -716,7 +716,7 @@ fn hlsl_has_atomic_intrinsic(m: shader_ir.Module) -> bool {
     false
 }
 
-fn hlsl_needs_f2u(m: shader_ir.Module) -> bool {
+fn hlsl_needs_f2u(m: bgpu.ir.Module) -> bool {
     for e in m.exprs {
         match e.kind {
             .Convert { value: _, from, kind } => {
@@ -728,7 +728,7 @@ fn hlsl_needs_f2u(m: shader_ir.Module) -> bool {
     false
 }
 
-fn hlsl_needs_default_sampler(m: shader_ir.Module) -> bool {
+fn hlsl_needs_default_sampler(m: bgpu.ir.Module) -> bool {
     for e in m.exprs {
         match e.kind {
             .Intrinsic { which, args } => {
@@ -811,7 +811,7 @@ fn hlsl_texdim_helpers(mut w: Writer) {
     w.push("\n")
 }
 
-fn hlsl_prelude_helpers(m: shader_ir.Module, mut w: Writer) {
+fn hlsl_prelude_helpers(m: bgpu.ir.Module, mut w: Writer) {
     if hlsl_has_intrinsic(m, .Smoothstep) { hlsl_smoothstep_helpers(mut w) }
     if hlsl_needs_f2u(m) { hlsl_f2u_helpers(mut w) }
     if hlsl_has_atomic_intrinsic(m) { hlsl_atomic_helpers(mut w) }
@@ -833,7 +833,7 @@ fn hlsl_swizzle_chars(parts: Vec<u8>) -> str {
     out
 }
 
-fn hlsl_is_mat_mul(m: shader_ir.Module, lhs_ty: shader_ir.TypeId, rhs_ty: shader_ir.TypeId) -> bool {
+fn hlsl_is_mat_mul(m: bgpu.ir.Module, lhs_ty: bgpu.ir.TypeId, rhs_ty: bgpu.ir.TypeId) -> bool {
     let lhs_mat = hlsl_ty_is_mat(m, lhs_ty)
     let rhs_mat = hlsl_ty_is_mat(m, rhs_ty)
     if lhs_mat && (rhs_mat || hlsl_ty_is_vec(m, rhs_ty)) { return true }
@@ -841,7 +841,7 @@ fn hlsl_is_mat_mul(m: shader_ir.Module, lhs_ty: shader_ir.TypeId, rhs_ty: shader
     false
 }
 
-fn hlsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn hlsl_call(m: bgpu.ir.Module, f: bgpu.ir.Function, func: bgpu.ir.FuncId, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     let cf = m.funcs[func.index.to_u64()]
     if cf.stage is .Some(_) {
         w.push("sh_entry_${hlsl_escape_ident(cf.name.clone())}")
@@ -858,7 +858,7 @@ fn hlsl_call(m: shader_ir.Module, f: shader_ir.Function, func: shader_ir.FuncId,
     w.push(")")
 }
 
-pub fn hlsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+pub fn hlsl_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Literal(lit) => match lit {
@@ -937,7 +937,7 @@ pub fn hlsl_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId
     }
 }
 
-fn hlsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, lhs: shader_ir.ExprId, rhs: shader_ir.ExprId, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn hlsl_binary(m: bgpu.ir.Module, f: bgpu.ir.Function, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     let lhs_ty = m.exprs[lhs.index.to_u64()].ty
     let rhs_ty = m.exprs[rhs.index.to_u64()].ty
     // HLSL rule: `*` is component-wise; matrix products must use mul().
@@ -995,7 +995,7 @@ fn hlsl_binary(m: shader_ir.Module, f: shader_ir.Function, op: shader_ir.BinOp, 
     let _ = result_ty
 }
 
-fn hlsl_convert(m: shader_ir.Module, f: shader_ir.Function, value: shader_ir.ExprId, from: shader_ir.TypeId, to: shader_ir.TypeId, kind: shader_ir.ConvertKind, mut w: Writer) {
+fn hlsl_convert(m: bgpu.ir.Module, f: bgpu.ir.Function, value: bgpu.ir.ExprId, from: bgpu.ir.TypeId, to: bgpu.ir.TypeId, kind: bgpu.ir.ConvertKind, mut w: Writer) {
     if from == to {
         hlsl_expr(m, f, value, mut w)
         return
@@ -1060,7 +1060,7 @@ fn hlsl_convert(m: shader_ir.Module, f: shader_ir.Function, value: shader_ir.Exp
     w.push(")")
 }
 
-fn hlsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
+fn hlsl_construct(m: bgpu.ir.Module, f: bgpu.ir.Function, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     match kind {
         .Vector | .Matrix => {
             // `float3(x)` is no HLSL: a cast says one number for every lane.
@@ -1106,7 +1106,7 @@ fn hlsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.Co
     }
 }
 
-fn hlsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: Vec<shader_ir.ExprId>, from: u64, mut w: Writer) {
+fn hlsl_named_call(m: bgpu.ir.Module, f: bgpu.ir.Function, name: str, args: Vec<bgpu.ir.ExprId>, from: u64, mut w: Writer) {
     w.push(name)
     w.push("(")
     let i = from
@@ -1120,7 +1120,7 @@ fn hlsl_named_call(m: shader_ir.Module, f: shader_ir.Function, name: str, args: 
 
 /// Index of the coordinate expression in texture intrinsic args: supports both
 /// `(tex, sampler, coords...)` and `(tex, coords...)`.
-fn hlsl_tex_coord_start(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64 {
+fn hlsl_tex_coord_start(m: bgpu.ir.Module, args: Vec<bgpu.ir.ExprId>) -> u64 {
     if args.len() >= 3u64 {
         let a1_ty = m.exprs[args[1u64].index.to_u64()].ty
         if hlsl_ty_is_sampler(m, a1_ty) { return 2u64 }
@@ -1139,14 +1139,14 @@ fn hlsl_tex_coord_start(m: shader_ir.Module, args: Vec<shader_ir.ExprId>) -> u64
     1u64
 }
 
-fn hlsl_default_sampler_name(m: shader_ir.Module) -> str {
+fn hlsl_default_sampler_name(m: bgpu.ir.Module) -> str {
     for g in m.globals {
         if hlsl_ty_is_sampler(m, g.ty) { return hlsl_escape_ident(g.name.clone()) }
     }
     "sh_default_sampler".clone()
 }
 
-fn hlsl_emit_sampler(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+fn hlsl_emit_sampler(m: bgpu.ir.Module, f: bgpu.ir.Function, args: Vec<bgpu.ir.ExprId>, ci: u64, mut w: Writer) {
     if ci == 2u64 && args.len() >= 2u64 {
         hlsl_expr(m, f, args[1u64], mut w)
     } else {
@@ -1154,7 +1154,7 @@ fn hlsl_emit_sampler(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shade
     }
 }
 
-fn hlsl_emit_tex_coords(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shader_ir.TypeId, args: Vec<shader_ir.ExprId>, ci: u64, mut w: Writer) {
+fn hlsl_emit_tex_coords(m: bgpu.ir.Module, f: bgpu.ir.Function, tex_ty: bgpu.ir.TypeId, args: Vec<bgpu.ir.ExprId>, ci: u64, mut w: Writer) {
     let arrayed = hlsl_ty_tex_arrayed(m, tex_ty)
     let cw = hlsl_ty_vec_width(m, m.exprs[args[ci].index.to_u64()].ty)
     if arrayed && cw == 2u32 && ci + 1u64 < args.len() {
@@ -1168,7 +1168,7 @@ fn hlsl_emit_tex_coords(m: shader_ir.Module, f: shader_ir.Function, tex_ty: shad
     }
 }
 
-fn hlsl_push_float_arg(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, mut w: Writer) {
+fn hlsl_push_float_arg(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut w: Writer) {
     let ety = m.exprs[e.index.to_u64()].ty
     if hlsl_ty_lane(m, ety) == .F32 {
         hlsl_expr(m, f, e, mut w)
@@ -1179,7 +1179,7 @@ fn hlsl_push_float_arg(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.
     }
 }
 
-fn hlsl_emit_compare(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shader_ir.ExprId>, level_zero: bool, mut w: Writer) {
+fn hlsl_emit_compare(m: bgpu.ir.Module, f: bgpu.ir.Function, args: Vec<bgpu.ir.ExprId>, level_zero: bool, mut w: Writer) {
     let tex = args[0u64]
     let tex_ty = m.exprs[tex.index.to_u64()].ty
     let ci = hlsl_tex_coord_start(m, args)
@@ -1207,7 +1207,7 @@ fn hlsl_emit_compare(m: shader_ir.Module, f: shader_ir.Function, args: Vec<shade
     w.push(")")
 }
 
-fn hlsl_tex_dim_helper_width(m: shader_ir.Module, tex_ty: shader_ir.TypeId) -> u32 {
+fn hlsl_tex_dim_helper_width(m: bgpu.ir.Module, tex_ty: bgpu.ir.TypeId) -> u32 {
     let k = m.types[tex_ty.index.to_u64()].kind
     match k {
         .Texture { dim, arrayed: _, depth: _, sampled: _ } => match dim {
@@ -1219,7 +1219,7 @@ fn hlsl_tex_dim_helper_width(m: shader_ir.Module, tex_ty: shader_ir.TypeId) -> u
     }
 }
 
-fn hlsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_ir.TypeId, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, mut w: Writer) {
+fn hlsl_intrinsic(m: bgpu.ir.Module, f: bgpu.ir.Function, result_ty: bgpu.ir.TypeId, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>, mut w: Writer) {
     match which {
         .Abs => hlsl_named_call(m, f, "abs", args, 0u64, mut w),
         .Sign => hlsl_named_call(m, f, "sign", args, 0u64, mut w),
@@ -1368,7 +1368,7 @@ fn hlsl_intrinsic(m: shader_ir.Module, f: shader_ir.Function, result_ty: shader_
 
 // ── Atomics at Statement Level (direct Interlocked* with temp `out`) ─────────
 
-fn hlsl_atomic_which(m: shader_ir.Module, e: shader_ir.ExprId) -> Option<shader_ir.Intrinsic> {
+fn hlsl_atomic_which(m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> Option<bgpu.ir.Intrinsic> {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Intrinsic { which, args: _ } => {
@@ -1381,18 +1381,18 @@ fn hlsl_atomic_which(m: shader_ir.Module, e: shader_ir.ExprId) -> Option<shader_
     }
 }
 
-fn hlsl_atomic_dest_ty(m: shader_ir.Module, e: shader_ir.ExprId) -> shader_ir.TypeId {
+fn hlsl_atomic_dest_ty(m: bgpu.ir.Module, e: bgpu.ir.ExprId) -> bgpu.ir.TypeId {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Intrinsic { which: _, args } => {
             if args.len() > 0u64 { return m.exprs[args[0u64].index.to_u64()].ty }
-            shader_ir.TypeId { index: 0u32 }
+            bgpu.ir.TypeId { index: 0u32 }
         }
-        _ => shader_ir.TypeId { index: 0u32 },
+        _ => bgpu.ir.TypeId { index: 0u32 },
     }
 }
 
-fn hlsl_emit_interlocked(m: shader_ir.Module, f: shader_ir.Function, which: shader_ir.Intrinsic, args: Vec<shader_ir.ExprId>, old_name: str, mut w: Writer) {
+fn hlsl_emit_interlocked(m: bgpu.ir.Module, f: bgpu.ir.Function, which: bgpu.ir.Intrinsic, args: Vec<bgpu.ir.ExprId>, old_name: str, mut w: Writer) {
     match which {
         .AtomicAdd => {
             w.push("InterlockedAdd(")
@@ -1477,7 +1477,7 @@ fn hlsl_emit_interlocked(m: shader_ir.Module, f: shader_ir.Function, which: shad
     }
 }
 
-fn hlsl_emit_interlocked_for_expr(m: shader_ir.Module, f: shader_ir.Function, e: shader_ir.ExprId, old_name: str, mut w: Writer) {
+fn hlsl_emit_interlocked_for_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, old_name: str, mut w: Writer) {
     let ex = m.exprs[e.index.to_u64()]
     match ex.kind {
         .Intrinsic { which, args } => hlsl_emit_interlocked(m, f, which, args, old_name, mut w),
@@ -1487,7 +1487,7 @@ fn hlsl_emit_interlocked_for_expr(m: shader_ir.Module, f: shader_ir.Function, e:
 
 // ── Statements ───────────────────────────────────────────────────────────────
 
-fn hlsl_assign_op_text(op: shader_ir.AssignOp) -> str {
+fn hlsl_assign_op_text(op: bgpu.ir.AssignOp) -> str {
     match op {
         .Assign => "=".clone()
         .Add => "+=".clone()
@@ -1503,7 +1503,7 @@ fn hlsl_assign_op_text(op: shader_ir.AssignOp) -> str {
     }
 }
 
-fn hlsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.ExprId, op: shader_ir.AssignOp, value: shader_ir.ExprId, mut w: Writer) {
+fn hlsl_assign(m: bgpu.ir.Module, f: bgpu.ir.Function, target: bgpu.ir.ExprId, op: bgpu.ir.AssignOp, value: bgpu.ir.ExprId, mut w: Writer) {
     let tty = m.exprs[target.index.to_u64()].ty
     let vty = m.exprs[value.index.to_u64()].ty
     if op == .Mul && hlsl_is_mat_mul(m, tty, vty) {
@@ -1547,7 +1547,7 @@ fn hlsl_assign(m: shader_ir.Module, f: shader_ir.Function, target: shader_ir.Exp
     hlsl_expr(m, f, value, mut w)
 }
 
-fn hlsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer) {
+fn hlsl_partial(m: bgpu.ir.Module, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -1574,7 +1574,7 @@ fn hlsl_partial(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId,
     }
 }
 
-fn hlsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
+fn hlsl_block_terminates(m: bgpu.ir.Module, b: bgpu.ir.BlockId) -> bool {
     let blk = m.blocks[b.index.to_u64()]
     if blk.stmts.len() == 0u64 { return false }
     let last = m.stmts[blk.stmts[blk.stmts.len() - 1u64].index.to_u64()]
@@ -1590,7 +1590,7 @@ fn hlsl_block_terminates(m: shader_ir.Module, b: shader_ir.BlockId) -> bool {
     }
 }
 
-fn hlsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mut w: Writer, ind: u32) {
+fn hlsl_stmt(m: bgpu.ir.Module, f: bgpu.ir.Function, s: bgpu.ir.StmtId, mut w: Writer, ind: u32) {
     let st = m.stmts[s.index.to_u64()]
     match st.kind {
         .Let { local, init } => {
@@ -1808,7 +1808,7 @@ fn hlsl_stmt(m: shader_ir.Module, f: shader_ir.Function, s: shader_ir.StmtId, mu
     }
 }
 
-fn hlsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, mut w: Writer, ind: u32) {
+fn hlsl_block(m: bgpu.ir.Module, f: bgpu.ir.Function, b: bgpu.ir.BlockId, mut w: Writer, ind: u32) {
     let blk = m.blocks[b.index.to_u64()]
     for s in blk.stmts {
         hlsl_stmt(m, f, s, mut w, ind)
@@ -1817,14 +1817,14 @@ fn hlsl_block(m: shader_ir.Module, f: shader_ir.Function, b: shader_ir.BlockId, 
 
 // ── Helper Functions ─────────────────────────────────────────────────────────
 
-fn hlsl_is_entry_func(m: shader_ir.Module, fi: u32) -> bool {
+fn hlsl_is_entry_func(m: bgpu.ir.Module, fi: u32) -> bool {
     for e in m.entries {
         if e.func.index == fi { return true }
     }
     false
 }
 
-fn hlsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
+fn hlsl_emit_function(m: bgpu.ir.Module, fi: u32, mut w: Writer) {
     let f = m.funcs[fi.to_u64()]
     let fname = if hlsl_is_entry_func(m, fi) { "sh_entry_${hlsl_escape_ident(f.name.clone())}" } else { hlsl_escape_ident(f.name.clone()) }
     w.push("${hlsl_type_name(m, f.result)} ${fname}(")
@@ -1843,7 +1843,7 @@ fn hlsl_emit_function(m: shader_ir.Module, fi: u32, mut w: Writer) {
 
 // ── Entry Point Wrappers ─────────────────────────────────────────────────────
 
-fn hlsl_entry_name(stage: shader_ir.Stage) -> str {
+fn hlsl_entry_name(stage: bgpu.ir.Stage) -> str {
     match stage {
         .Vertex => "vs_main".clone()
         .Fragment => "fs_main".clone()
@@ -1851,7 +1851,7 @@ fn hlsl_entry_name(stage: shader_ir.Stage) -> str {
     }
 }
 
-fn hlsl_push_cast(m: shader_ir.Module, ty: shader_ir.TypeId, raw: str, mut w: Writer) {
+fn hlsl_push_cast(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, raw: str, mut w: Writer) {
     if hlsl_ty_is_array(m, ty) {
         w.push(raw)
     } else {
@@ -1861,7 +1861,7 @@ fn hlsl_push_cast(m: shader_ir.Module, ty: shader_ir.TypeId, raw: str, mut w: Wr
     }
 }
 
-fn hlsl_emit_varying_fields(m: shader_ir.Module, var_sid: Option<shader_ir.StructId>, slots: Vec<shader_ir.IoSlot>, mut w: Writer) {
+fn hlsl_emit_varying_fields(m: bgpu.ir.Module, var_sid: Option<bgpu.ir.StructId>, slots: Vec<bgpu.ir.IoSlot>, mut w: Writer) {
     match var_sid {
         .Some(sid) => {
             let sd = m.structs[sid.index.to_u64()]
@@ -1902,7 +1902,7 @@ fn hlsl_emit_varying_fields(m: shader_ir.Module, var_sid: Option<shader_ir.Struc
     }
 }
 
-fn hlsl_emit_vs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+fn hlsl_emit_vs_entry(m: bgpu.ir.Module, ei: u32, mut w: Writer) {
     let e = m.entries[ei.to_u64()]
     let f = m.funcs[e.func.index.to_u64()]
     let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
@@ -2091,7 +2091,7 @@ fn hlsl_emit_vs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
     w.push("    return _sh_o;\n}\n\n")
 }
 
-fn hlsl_emit_fs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+fn hlsl_emit_fs_entry(m: bgpu.ir.Module, ei: u32, mut w: Writer) {
     let e = m.entries[ei.to_u64()]
     let f = m.funcs[e.func.index.to_u64()]
     let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
@@ -2294,7 +2294,7 @@ fn hlsl_emit_fs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
     w.push("    return _sh_o;\n}\n\n")
 }
 
-fn hlsl_builtin_entry_sig(b: shader_ir.Builtin) -> (str, str) {
+fn hlsl_builtin_entry_sig(b: bgpu.ir.Builtin) -> (str, str) {
     match b {
         .GlobalInvocationId => ("uint3".clone(), "SV_DispatchThreadID".clone())
         .LocalInvocationId => ("uint3".clone(), "SV_GroupThreadID".clone())
@@ -2316,7 +2316,7 @@ fn hlsl_str_vec_contains(list: Vec<str>, s: str) -> bool {
     false
 }
 
-fn hlsl_emit_cs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
+fn hlsl_emit_cs_entry(m: bgpu.ir.Module, ei: u32, mut w: Writer) {
     let e = m.entries[ei.to_u64()]
     let f = m.funcs[e.func.index.to_u64()]
     let impl_name = "sh_entry_${hlsl_escape_ident(f.name.clone())}"
@@ -2393,7 +2393,7 @@ fn hlsl_emit_cs_entry(m: shader_ir.Module, ei: u32, mut w: Writer) {
     w.push("    ${impl_name}(${call_args});\n}\n\n")
 }
 
-fn hlsl_emit_entry(m: shader_ir.Module, ei: u32, stage: shader_ir.Stage, mut w: Writer) {
+fn hlsl_emit_entry(m: bgpu.ir.Module, ei: u32, stage: bgpu.ir.Stage, mut w: Writer) {
     match stage {
         .Vertex => hlsl_emit_vs_entry(m, ei, mut w),
         .Fragment => hlsl_emit_fs_entry(m, ei, mut w),
@@ -2406,12 +2406,12 @@ fn hlsl_emit_entry(m: shader_ir.Module, ei: u32, stage: shader_ir.Stage, mut w: 
 /// Emit HLSL Shader Model 6.0 source (Windows D3D12) for the first entry point
 /// matching `stage`. Returns the source plus any diagnostics; a missing entry
 /// point fails closed with an empty string and a single error diagnostic.
-pub fn emit_hlsl(m: shader_ir.Module, stage: shader_ir.Stage, abi: shader_ir.HostAbi) -> (str, Vec<shader_ir.Diagnostic>) {
-    let diags: Vec<shader_ir.Diagnostic> = []
+pub fn emit_hlsl(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    let diags: Vec<bgpu.ir.Diagnostic> = []
     let ei = match find_entry(m, stage) {
         .Some(i) => i,
         .None => {
-            diags.push(shader_ir.diag_err("no entry point for the requested stage", shader_ir.Span {}))
+            diags.push(bgpu.ir.diag_err("no entry point for the requested stage", bgpu.ir.Span {}))
             return ("", diags)
         }
     }

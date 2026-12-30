@@ -1,5 +1,5 @@
 /// Arena / index based AST for pure-Blood shader sources. No `Box`, no reference cycles.
-namespace shader_front
+namespace bgpu.front
 
 @derive(Copy, Eq) pub struct ExprId { pub index: u32 }
 @derive(Copy, Eq) pub struct StmtId { pub index: u32 }
@@ -63,25 +63,25 @@ pub struct AttrArg {
     pub kind: AttrArgKind
     pub ival: u64
     pub text: str
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub struct Attr {
-    /// Dotted attribute name without the leading `@`, e.g. `gpu.location`, `derive`, `overflow`.
+    /// Dotted attribute name without the leading `@`, e.g. `bgpu.location`, `derive`, `overflow`.
     pub name: str
     pub args: Vec<AttrArg>
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 // ── Type references ──────────────────────────────────────────────────────────
 
 pub struct TyRef {
     pub kind: TyRefKind
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub enum TyRefKind {
-    /// `f32`, `gpu.Vec3`, `realm.scene.Cell`, `Vec<u64>`, ...
+    /// `f32`, `bgpu.Vec3`, `realm.scene.Cell`, `Vec<u64>`, ...
     Path { qual: str, name: str }
     /// `simd<lane, width>`
     Simd { lane: TyId, width: u32 }
@@ -94,7 +94,7 @@ pub enum TyRefKind {
 pub struct FieldInit {
     pub name: str
     pub value: ExprId
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 @derive(Copy, Eq)
@@ -107,12 +107,12 @@ pub enum Pattern {
 pub struct MatchArm {
     pub patterns: Vec<Pattern>
     pub body: BlockId
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub struct ExprNode {
     pub kind: ExprKind
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub enum ExprKind {
@@ -139,15 +139,15 @@ pub enum ExprKind {
 
 pub struct StmtNode {
     pub kind: StmtKind
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub enum StmtKind {
-    Let { name: str, name_span: shader_ir.Span, ty: Option<TyId>, init: ExprId }
+    Let { name: str, name_span: bgpu.ir.Span, ty: Option<TyId>, init: ExprId }
     Assign { target: ExprId, op: AssignOp, value: ExprId }
     Expr(ExprId)
     While { cond: ExprId, body: BlockId }
-    ForRange { var: str, var_span: shader_ir.Span, lo: ExprId, hi: ExprId, inclusive: bool, body: BlockId }
+    ForRange { var: str, var_span: bgpu.ir.Span, lo: ExprId, hi: ExprId, inclusive: bool, body: BlockId }
     Break
     Continue
     Return { value: Option<ExprId> }
@@ -156,7 +156,7 @@ pub enum StmtKind {
 pub struct BlockNode {
     pub stmts: Vec<StmtId>
     pub tail: Option<ExprId>
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 // ── Items ────────────────────────────────────────────────────────────────────
@@ -171,7 +171,7 @@ pub struct Pragmas {
 
 pub struct Item {
     pub kind: ItemKind
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
 }
 
 pub enum ItemKind {
@@ -183,16 +183,16 @@ pub enum ItemKind {
 
 pub struct StructItem {
     pub name: str
-    pub name_span: shader_ir.Span
-    pub span: shader_ir.Span
+    pub name_span: bgpu.ir.Span
+    pub span: bgpu.ir.Span
     pub attrs: Vec<Attr>
     pub fields: Vec<FieldItem>
 }
 
 pub struct FieldItem {
     pub name: str
-    pub name_span: shader_ir.Span
-    pub span: shader_ir.Span
+    pub name_span: bgpu.ir.Span
+    pub span: bgpu.ir.Span
     pub attrs: Vec<Attr>
     pub ty: TyId
     /// what a literal that leaves it out gives it
@@ -201,15 +201,15 @@ pub struct FieldItem {
 
 pub struct ConstItem {
     pub name: str
-    pub name_span: shader_ir.Span
-    pub span: shader_ir.Span
+    pub name_span: bgpu.ir.Span
+    pub span: bgpu.ir.Span
     pub ty: TyId
     pub value: ExprId
 }
 
 pub struct ParamItem {
     pub name: str
-    pub span: shader_ir.Span
+    pub span: bgpu.ir.Span
     pub attrs: Vec<Attr>
     pub ty: TyId
     pub by_ref: bool
@@ -217,8 +217,8 @@ pub struct ParamItem {
 
 pub struct FuncItem {
     pub name: str
-    pub name_span: shader_ir.Span
-    pub span: shader_ir.Span
+    pub name_span: bgpu.ir.Span
+    pub span: bgpu.ir.Span
     pub attrs: Vec<Attr>
     pub pragmas: Pragmas
     pub params: Vec<ParamItem>

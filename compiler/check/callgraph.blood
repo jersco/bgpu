@@ -1,44 +1,44 @@
 /// Call-graph construction, recursion rejection, reverse-topological ordering, and
 /// transitive dependency needs for the typed structured shader IR.
-namespace shader_check
+namespace bgpu.check
 
 @derive(Copy, Eq)
 pub struct IntrinsicSite {
-    pub which: shader_ir.Intrinsic
-    pub span: shader_ir.Span = shader_ir.Span {}
+    pub which: bgpu.ir.Intrinsic
+    pub span: bgpu.ir.Span = bgpu.ir.Span {}
 }
 
 /// Everything one walk of a function body collects. Shared by the call-graph
 /// builder, the uniformity analyzer's dirtiness pass, and the ABI validator.
 pub struct ExprScan {
-    pub calls: Vec<shader_ir.FuncId> = []
-    pub globals: Vec<shader_ir.GlobalId> = []
-    pub consts: Vec<shader_ir.ConstId> = []
-    pub structs: Vec<shader_ir.StructId> = []
+    pub calls: Vec<bgpu.ir.FuncId> = []
+    pub globals: Vec<bgpu.ir.GlobalId> = []
+    pub consts: Vec<bgpu.ir.ConstId> = []
+    pub structs: Vec<bgpu.ir.StructId> = []
     pub intrinsics: Vec<IntrinsicSite> = []
-    pub discards: Vec<shader_ir.Span> = []
-    pub builtin_reads: Vec<shader_ir.Builtin> = []
+    pub discards: Vec<bgpu.ir.Span> = []
+    pub builtin_reads: Vec<bgpu.ir.Builtin> = []
 }
 
-priv fn scan_push_func(mut out: ExprScan, f: shader_ir.FuncId) {
+priv fn scan_push_func(mut out: ExprScan, f: bgpu.ir.FuncId) {
     if !out.calls.contains(f) { out.calls.push(f) }
 }
 
-priv fn scan_push_global(mut out: ExprScan, g: shader_ir.GlobalId) {
+priv fn scan_push_global(mut out: ExprScan, g: bgpu.ir.GlobalId) {
     if !out.globals.contains(g) { out.globals.push(g) }
 }
 
-priv fn scan_push_const(mut out: ExprScan, c: shader_ir.ConstId) {
+priv fn scan_push_const(mut out: ExprScan, c: bgpu.ir.ConstId) {
     if !out.consts.contains(c) { out.consts.push(c) }
 }
 
-priv fn scan_push_struct(mut out: ExprScan, s: shader_ir.StructId) {
+priv fn scan_push_struct(mut out: ExprScan, s: bgpu.ir.StructId) {
     if !out.structs.contains(s) { out.structs.push(s) }
 }
 
 /// Record the struct ids mentioned directly by a type (arrays recurse into their
 /// element; structs themselves are closed over in a later pass).
-pub fn collect_type_structs(m: shader_ir.Module, tid: shader_ir.TypeId, mut out: ExprScan, depth: u32) {
+pub fn collect_type_structs(m: bgpu.ir.Module, tid: bgpu.ir.TypeId, mut out: ExprScan, depth: u32) {
     if depth > 64u32 || tid.index >= m.types.len() { return }
     match m.types[tid.index].kind {
         .Struct(sid) => scan_push_struct(mut out, sid),
@@ -47,14 +47,14 @@ pub fn collect_type_structs(m: shader_ir.Module, tid: shader_ir.TypeId, mut out:
     }
 }
 
-pub fn scan_block(m: shader_ir.Module, b: shader_ir.BlockId, mut out: ExprScan) {
+pub fn scan_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut out: ExprScan) {
     if b.index >= m.blocks.len() { return }
     for s in m.blocks[b.index].stmts {
         scan_stmt(m, s, mut out)
     }
 }
 
-pub fn scan_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut out: ExprScan) {
+pub fn scan_stmt(m: bgpu.ir.Module, sid: bgpu.ir.StmtId, mut out: ExprScan) {
     if sid.index >= m.stmts.len() { return }
     let span = m.stmts[sid.index].span
     match m.stmts[sid.index].kind {
@@ -94,7 +94,7 @@ pub fn scan_stmt(m: shader_ir.Module, sid: shader_ir.StmtId, mut out: ExprScan) 
     }
 }
 
-pub fn scan_expr(m: shader_ir.Module, eid: shader_ir.ExprId, mut out: ExprScan) {
+pub fn scan_expr(m: bgpu.ir.Module, eid: bgpu.ir.ExprId, mut out: ExprScan) {
     if eid.index >= m.exprs.len() { return }
     let span = m.exprs[eid.index].span
     collect_type_structs(m, m.exprs[eid.index].ty, mut out, 0u32)
@@ -159,13 +159,13 @@ pub fn scan_expr(m: shader_ir.Module, eid: shader_ir.ExprId, mut out: ExprScan) 
 // ── 3-colour DFS ─────────────────────────────────────────────────────────────
 
 priv fn dfs_order(
-    m: shader_ir.Module,
-    cg: shader_ir.CallGraph,
-    fi: shader_ir.FuncId,
+    m: bgpu.ir.Module,
+    cg: bgpu.ir.CallGraph,
+    fi: bgpu.ir.FuncId,
     mut color: Vec<u8>,
-    mut stack: Vec<shader_ir.FuncId>,
-    mut order: Vec<shader_ir.FuncId>,
-    mut diags: Vec<shader_ir.Diagnostic>,
+    mut stack: Vec<bgpu.ir.FuncId>,
+    mut order: Vec<bgpu.ir.FuncId>,
+    mut diags: Vec<bgpu.ir.Diagnostic>,
 ) {
     if fi.index >= color.len() { return }
     color[fi.index] = 1u8
@@ -191,7 +191,7 @@ priv fn dfs_order(
                 names.push(m.funcs[c.index].name.clone())
                 let trace = std.text.join(names, " -> ")
                 let msg = "recursive call cycle: $trace"
-                diags.push(shader_ir.diag_err(msg, m.funcs[fi.index].span))
+                diags.push(bgpu.ir.diag_err(msg, m.funcs[fi.index].span))
             } else if color[c.index] == 0u8 {
                 dfs_order(m, cg, c, mut color, mut stack, mut order, mut diags)
             }
@@ -205,13 +205,13 @@ priv fn dfs_order(
 /// Build the call graph of every function in `m`, banning all recursion (direct
 /// and mutual) with an error diagnostic naming the cycle. `order` is reverse
 /// topological: every callee appears before every caller.
-pub fn build_call_graph(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader_ir.Diagnostic>) {
+pub fn build_call_graph(m: bgpu.ir.Module) -> (bgpu.ir.CallGraph, Vec<bgpu.ir.Diagnostic>) {
     let n = m.funcs.len()
-    let cg = shader_ir.CallGraph { callees: Vec.new(), callers: Vec.new(), order: Vec.new() }
-    let diags = Vec.new<shader_ir.Diagnostic>()
+    let cg = bgpu.ir.CallGraph { callees: Vec.new(), callers: Vec.new(), order: Vec.new() }
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
     for _ in 0..n {
-        cg.callees.push(Vec.new<shader_ir.FuncId>())
-        cg.callers.push(Vec.new<shader_ir.FuncId>())
+        cg.callees.push(Vec.new<bgpu.ir.FuncId>())
+        cg.callers.push(Vec.new<bgpu.ir.FuncId>())
     }
     for fi in 0..n {
         let f = m.funcs[fi]
@@ -221,18 +221,18 @@ pub fn build_call_graph(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader
             if c.index >= n { continue }
             if !cg.callees[fi].contains(c) {
                 cg.callees[fi].push(c)
-                if c.index < cg.callers.len() && !cg.callers[c.index].contains(shader_ir.FuncId { index: fi.to_u32() }) {
-                    cg.callers[c.index].push(shader_ir.FuncId { index: fi.to_u32() })
+                if c.index < cg.callers.len() && !cg.callers[c.index].contains(bgpu.ir.FuncId { index: fi.to_u32() }) {
+                    cg.callers[c.index].push(bgpu.ir.FuncId { index: fi.to_u32() })
                 }
             }
         }
     }
     let color = Vec.filled<u8>(n, 0u8)
-    let stack = Vec.new<shader_ir.FuncId>()
-    let order = Vec.new<shader_ir.FuncId>()
+    let stack = Vec.new<bgpu.ir.FuncId>()
+    let order = Vec.new<bgpu.ir.FuncId>()
     for fi in 0..n {
         if color[fi] == 0u8 {
-            dfs_order(m, cg, shader_ir.FuncId { index: fi.to_u32() }, mut color, mut stack, mut order, mut diags)
+            dfs_order(m, cg, bgpu.ir.FuncId { index: fi.to_u32() }, mut color, mut stack, mut order, mut diags)
         }
     }
     cg.order = order
@@ -243,19 +243,19 @@ pub fn build_call_graph(m: shader_ir.Module) -> (shader_ir.CallGraph, Vec<shader
 
 /// Transitive closure of everything reachable from `entry`: functions, globals,
 /// consts, and structs (including nested struct field types).
-pub fn needs_of(m: shader_ir.Module, cg: shader_ir.CallGraph, entry: shader_ir.FuncId) -> shader_ir.Needs {
+pub fn needs_of(m: bgpu.ir.Module, cg: bgpu.ir.CallGraph, entry: bgpu.ir.FuncId) -> bgpu.ir.Needs {
     let nf = m.funcs.len()
     let ng = m.globals.len()
     let nc = m.consts.len()
     let ns = m.structs.len()
-    let needs = shader_ir.Needs {
+    let needs = bgpu.ir.Needs {
         funcs: Vec.filled<bool>(nf, false),
         globals: Vec.filled<bool>(ng, false),
         consts: Vec.filled<bool>(nc, false),
         structs: Vec.filled<bool>(ns, false),
     }
     if entry.index >= nf { return needs }
-    let work = Vec.new<shader_ir.FuncId>()
+    let work = Vec.new<bgpu.ir.FuncId>()
     work.push(entry)
     let wi: u64 = 0u64
     while wi < work.len() {
@@ -332,13 +332,13 @@ pub fn needs_of(m: shader_ir.Module, cg: shader_ir.CallGraph, entry: shader_ir.F
 
 /// Per-function ordered list of transitively referenced globals (ascending id).
 /// Drives MSL resource/private-state threading through helper signatures.
-pub fn func_needs_globals(m: shader_ir.Module, cg: shader_ir.CallGraph) -> Vec<Vec<shader_ir.GlobalId>> {
-    let out = Vec.new<Vec<shader_ir.GlobalId>>()
+pub fn func_needs_globals(m: bgpu.ir.Module, cg: bgpu.ir.CallGraph) -> Vec<Vec<bgpu.ir.GlobalId>> {
+    let out = Vec.new<Vec<bgpu.ir.GlobalId>>()
     for fi in 0..m.funcs.len() {
-        let needs = needs_of(m, cg, shader_ir.FuncId { index: fi.to_u32() })
-        let gs = Vec.new<shader_ir.GlobalId>()
+        let needs = needs_of(m, cg, bgpu.ir.FuncId { index: fi.to_u32() })
+        let gs = Vec.new<bgpu.ir.GlobalId>()
         for gi in 0..m.globals.len() {
-            if needs.globals[gi] { gs.push(shader_ir.GlobalId { index: gi.to_u32() }) }
+            if needs.globals[gi] { gs.push(bgpu.ir.GlobalId { index: gi.to_u32() }) }
         }
         out.push(move gs)
     }

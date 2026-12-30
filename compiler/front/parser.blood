@@ -1,10 +1,10 @@
 /// Recursive-descent parser producing the arena AST. Supports forward references (resolution is
 /// deferred to lowering), doc pragmas on functions, attributes, and pure-Blood statement forms.
-namespace shader_front
+namespace bgpu.front
 
 pub struct ParseResult {
     pub ast: Ast
-    pub diags: Vec<shader_ir.Diagnostic>
+    pub diags: Vec<bgpu.ir.Diagnostic>
 }
 
 enum StmtOrTail {
@@ -12,13 +12,13 @@ enum StmtOrTail {
     Tail(ExprId)
 }
 
-fn join_spans(a: shader_ir.Span, b: shader_ir.Span) -> shader_ir.Span {
-    shader_ir.Span { file: a.file, start: a.start, end: b.end }
+fn join_spans(a: bgpu.ir.Span, b: bgpu.ir.Span) -> bgpu.ir.Span {
+    bgpu.ir.Span { file: a.file, start: a.start, end: b.end }
 }
 
 fn doc_is_delim(b: u8) -> bool {
     // Doc-pragma tokens are split on whitespace and parentheses only, so
-    // `@gpu.workgroup_size(8, 8, 1)` yields `@gpu.workgroup_size` and the prose word
+    // `@bgpu.workgroup_size(8, 8, 1)` yields `@bgpu.workgroup_size` and the prose word
     // `@fragmentation` never equals the `@fragment` token.
     b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 40u8 || b == 41u8
 }
@@ -50,7 +50,7 @@ fn doc_parse_pragmas(text: str, mut pg: Pragmas) {
             pg.fragment = true
         } else if tok == "@compute" {
             pg.compute = true
-        } else if tok == "@gpu.workgroup_size" {
+        } else if tok == "@bgpu.workgroup_size" {
             // `i` sits on the `(` (or other delimiter) right after the token; scan the
             // parenthesised integer list that follows.
             let j = i
@@ -153,7 +153,7 @@ struct Parser {
     tokens: Vec<Token>
     pos: u64
     ast: Ast
-    diags: Vec<shader_ir.Diagnostic>
+    diags: Vec<bgpu.ir.Diagnostic>
     allow_struct: bool
     pending: Pragmas
 }
@@ -192,15 +192,15 @@ fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
     false
 }
 
-fn Parser.span_tok(p: Parser, tok: Token) -> shader_ir.Span {
-    shader_ir.Span { file: tok.file, start: tok.start, end: tok.end }
+fn Parser.span_tok(p: Parser, tok: Token) -> bgpu.ir.Span {
+    bgpu.ir.Span { file: tok.file, start: tok.start, end: tok.end }
 }
 
-fn Parser.prev_span(p: Parser) -> shader_ir.Span {
+fn Parser.prev_span(p: Parser) -> bgpu.ir.Span {
     p.span_tok(p.prev_tok())
 }
 
-fn Parser.span_of_expr(p: Parser, eid: ExprId) -> shader_ir.Span {
+fn Parser.span_of_expr(p: Parser, eid: ExprId) -> bgpu.ir.Span {
     p.ast.exprs[eid.index.to_u64()].span
 }
 
@@ -208,13 +208,13 @@ fn Parser.text(p: Parser, tok: Token) -> str {
     p.sm.text_slice(tok.file, tok.start, tok.end)
 }
 
-fn Parser.add_expr(mut p: Parser, kind: ExprKind, span: shader_ir.Span) -> ExprId {
+fn Parser.add_expr(mut p: Parser, kind: ExprKind, span: bgpu.ir.Span) -> ExprId {
     let idx = p.ast.exprs.len().to_u32()
     p.ast.exprs.push(ExprNode { kind: kind.clone(), span })
     ExprId { index: idx }
 }
 
-fn Parser.add_stmt(mut p: Parser, kind: StmtKind, span: shader_ir.Span) -> StmtId {
+fn Parser.add_stmt(mut p: Parser, kind: StmtKind, span: bgpu.ir.Span) -> StmtId {
     let idx = p.ast.stmts.len().to_u32()
     p.ast.stmts.push(StmtNode { kind: kind.clone(), span })
     StmtId { index: idx }
@@ -232,8 +232,8 @@ fn Parser.add_ty(mut p: Parser, t: TyRef) -> TyId {
     TyId { index: idx }
 }
 
-fn Parser.err(mut p: Parser, span: shader_ir.Span, msg: str) {
-    p.diags.push(shader_ir.diag_err(msg.clone(), span))
+fn Parser.err(mut p: Parser, span: bgpu.ir.Span, msg: str) {
+    p.diags.push(bgpu.ir.diag_err(msg.clone(), span))
 }
 
 fn Parser.advance(mut p: Parser) -> Token {
@@ -1122,7 +1122,7 @@ fn Parser.parse_match_expr(mut p: Parser) -> ExprId {
     p.add_expr(ExprKind.Match { scrutinee: scrut, arms }, span)
 }
 
-pub fn parse(sm: SourceMap, tokens: Vec<Token>, diags: Vec<shader_ir.Diagnostic>) -> ParseResult {
+pub fn parse(sm: SourceMap, tokens: Vec<Token>, diags: Vec<bgpu.ir.Diagnostic>) -> ParseResult {
     let p = Parser {
         sm: sm.clone()
         tokens: tokens.clone()

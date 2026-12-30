@@ -1,7 +1,7 @@
 /// Structured uniformity / uniform-control-flow analysis for the shader IR.
 /// Tracks Uniform vs NonUniform dataflow through expressions and locals and
 /// computes inter-procedural `Req { flow, params }` summaries bottom-up.
-namespace shader_check
+namespace bgpu.check
 
 pub struct Req {
     pub flow: bool = false
@@ -36,17 +36,17 @@ struct FnCtx {
     div_params: u64 = 0u64
     req_flow: bool = false
     req_params: u64 = 0u64
-    diags: Vec<shader_ir.Diagnostic> = []
+    diags: Vec<bgpu.ir.Diagnostic> = []
 }
 
-pub fn is_uniform_flow_intrinsic(i: shader_ir.Intrinsic) -> bool {
+pub fn is_uniform_flow_intrinsic(i: bgpu.ir.Intrinsic) -> bool {
     match i {
         .Dpdx | .Dpdy | .Fwidth | .TextureSample | .TextureSampleCompare | .TextureSampleBias | .WorkgroupBarrier | .StorageBarrier => true,
         _ => false,
     }
 }
 
-pub fn flow_intrinsic_name(i: shader_ir.Intrinsic) -> str {
+pub fn flow_intrinsic_name(i: bgpu.ir.Intrinsic) -> str {
     match i {
         .Dpdx => "dpdx",
         .Dpdy => "dpdy",
@@ -60,7 +60,7 @@ pub fn flow_intrinsic_name(i: shader_ir.Intrinsic) -> str {
     }
 }
 
-priv fn is_value_nonuniform_intrinsic(i: shader_ir.Intrinsic) -> bool {
+priv fn is_value_nonuniform_intrinsic(i: bgpu.ir.Intrinsic) -> bool {
     match i {
         .Dpdx | .Dpdy | .Fwidth | .TextureSample | .TextureSampleLevel | .TextureSampleCompare | .TextureSampleCompareLevel | .TextureSampleBias | .TextureSampleGrad
         | .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr
@@ -69,7 +69,7 @@ priv fn is_value_nonuniform_intrinsic(i: shader_ir.Intrinsic) -> bool {
     }
 }
 
-pub fn is_atomic_intrinsic(i: shader_ir.Intrinsic) -> bool {
+pub fn is_atomic_intrinsic(i: bgpu.ir.Intrinsic) -> bool {
     match i {
         .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax | .AtomicAnd | .AtomicOr
         | .AtomicXor | .AtomicExchange | .AtomicCas => true,
@@ -79,7 +79,7 @@ pub fn is_atomic_intrinsic(i: shader_ir.Intrinsic) -> bool {
 
 // ── Non-uniform parameter masks from entry-point IO ──────────────────────────
 
-priv fn struct_has_nonuniform_builtin(m: shader_ir.Module, sid: shader_ir.StructId) -> bool {
+priv fn struct_has_nonuniform_builtin(m: bgpu.ir.Module, sid: bgpu.ir.StructId) -> bool {
     if sid.index >= m.structs.len() { return false }
     for f in m.structs[sid.index].fields {
         if f.builtin is .Some(_) { return true }
@@ -87,7 +87,7 @@ priv fn struct_has_nonuniform_builtin(m: shader_ir.Module, sid: shader_ir.Struct
     false
 }
 
-priv fn type_struct(m: shader_ir.Module, tid: shader_ir.TypeId) -> Option<shader_ir.StructId> {
+priv fn type_struct(m: bgpu.ir.Module, tid: bgpu.ir.TypeId) -> Option<bgpu.ir.StructId> {
     if tid.index < m.types.len() {
         match m.types[tid.index].kind {
             .Struct(sid) => .Some(sid),
@@ -102,7 +102,7 @@ priv fn set_bit(mask: u64, bit: u32) -> u64 {
     if bit < 64u32 { mask | (1u64 << bit.to_u64()) } else { mask }
 }
 
-priv fn compute_param_masks(m: shader_ir.Module) -> Vec<u64> {
+priv fn compute_param_masks(m: bgpu.ir.Module) -> Vec<u64> {
     let n = m.funcs.len()
     let masks = Vec.filled<u64>(n, 0u64)
     for e in m.entries {
@@ -143,9 +143,9 @@ priv fn compute_param_masks(m: shader_ir.Module) -> Vec<u64> {
 // ── Expression evaluation (returns taint) ────────────────────────────────────
 
 priv fn u_eval(
-    m: shader_ir.Module,
-    eid: shader_ir.ExprId,
-    fi: shader_ir.FuncId,
+    m: bgpu.ir.Module,
+    eid: bgpu.ir.ExprId,
+    fi: bgpu.ir.FuncId,
     reqs: Vec<Req>,
     dirty: Vec<bool>,
     mut cx: FnCtx,
@@ -215,7 +215,7 @@ priv fn u_eval(
                 if req_flow {
                     if cx.flow_nonuniform {
                         let nm = m.funcs[func.index].name
-                        cx.diags.push(shader_ir.diag_err(
+                        cx.diags.push(bgpu.ir.diag_err(
                             "call to `$nm` requires uniform control flow, but is under non-uniform control flow",
                             span,
                         ))
@@ -230,7 +230,7 @@ priv fn u_eval(
                         let t = arg_taints[pi]
                         if t.nonuniform {
                             let nm = m.funcs[func.index].name
-                            cx.diags.push(shader_ir.diag_err(
+                            cx.diags.push(bgpu.ir.diag_err(
                                 "call to `$nm` requires argument $p to be uniform, but it depends on a non-uniform value",
                                 span,
                             ))
@@ -259,7 +259,7 @@ priv fn u_eval(
                 cx.req_flow = true
                 if cx.flow_nonuniform {
                     let nm = flow_intrinsic_name(which)
-                    cx.diags.push(shader_ir.diag_err(
+                    cx.diags.push(bgpu.ir.diag_err(
                         "`$nm` requires uniform control flow, but is under non-uniform control flow",
                         span,
                     ))
@@ -297,7 +297,7 @@ priv fn u_eval(
     }
 }
 
-priv fn store_local(id: shader_ir.LocalId, t: Taint, mut cx: FnCtx) {
+priv fn store_local(id: bgpu.ir.LocalId, t: Taint, mut cx: FnCtx) {
     if id.index < cx.locals.len() {
         let old = cx.locals[id.index]
         cx.locals[id.index] = t_union(old, t)
@@ -305,7 +305,7 @@ priv fn store_local(id: shader_ir.LocalId, t: Taint, mut cx: FnCtx) {
 }
 
 // C5: root local of an lvalue chain (`s.x`, `arr[i]`, `v.x`, `a.b[i]`, ...).
-priv fn u_root_local(m: shader_ir.Module, eid: shader_ir.ExprId, depth: u32) -> Option<shader_ir.LocalId> {
+priv fn u_root_local(m: bgpu.ir.Module, eid: bgpu.ir.ExprId, depth: u32) -> Option<bgpu.ir.LocalId> {
     if depth > 64u32 || eid.index >= m.exprs.len() { return .None }
     match m.exprs[eid.index].kind {
         .Local(id) => .Some(id),
@@ -355,8 +355,8 @@ priv fn t_locals_union(a: Vec<Taint>, b: Vec<Taint>) -> Vec<Taint> {
 
 // Loop fixpoint iterations re-evaluate the same sites; keep only the first
 // occurrence of each (message, severity, span) among the new diagnostics.
-priv fn u_prune_duplicate_diags(mut cx: FnCtx, saved: Vec<shader_ir.Diagnostic>) {
-    let fresh = Vec.new<shader_ir.Diagnostic>()
+priv fn u_prune_duplicate_diags(mut cx: FnCtx, saved: Vec<bgpu.ir.Diagnostic>) {
+    let fresh = Vec.new<bgpu.ir.Diagnostic>()
     let start = saved.len()
     for i in start..cx.diags.len() {
         let d = cx.diags[i].clone()
@@ -378,9 +378,9 @@ priv fn u_prune_duplicate_diags(mut cx: FnCtx, saved: Vec<shader_ir.Diagnostic>)
 // ── Statement traversal with structured control-flow taint ──────────────────
 
 priv fn u_block(
-    m: shader_ir.Module,
-    b: shader_ir.BlockId,
-    fi: shader_ir.FuncId,
+    m: bgpu.ir.Module,
+    b: bgpu.ir.BlockId,
+    fi: bgpu.ir.FuncId,
     reqs: Vec<Req>,
     dirty: Vec<bool>,
     mut cx: FnCtx,
@@ -397,9 +397,9 @@ priv fn u_block(
 }
 
 priv fn u_stmt(
-    m: shader_ir.Module,
-    sid: shader_ir.StmtId,
-    fi: shader_ir.FuncId,
+    m: bgpu.ir.Module,
+    sid: bgpu.ir.StmtId,
+    fi: bgpu.ir.FuncId,
     reqs: Vec<Req>,
     dirty: Vec<bool>,
     mut cx: FnCtx,
@@ -637,8 +637,8 @@ priv fn u_stmt(
 
 // ── Entry point of the analysis ──────────────────────────────────────────────
 
-pub fn cg_order_all(cg: shader_ir.CallGraph, n: u64) -> Vec<shader_ir.FuncId> {
-    let order = Vec.new<shader_ir.FuncId>()
+pub fn cg_order_all(cg: bgpu.ir.CallGraph, n: u64) -> Vec<bgpu.ir.FuncId> {
+    let order = Vec.new<bgpu.ir.FuncId>()
     let seen = Vec.filled<bool>(n, false)
     for f in cg.order {
         if f.index < n && !seen[f.index] {
@@ -649,13 +649,13 @@ pub fn cg_order_all(cg: shader_ir.CallGraph, n: u64) -> Vec<shader_ir.FuncId> {
     for i in 0..n {
         if !seen[i] {
             seen[i] = true
-            order.push(shader_ir.FuncId { index: i.to_u32() })
+            order.push(bgpu.ir.FuncId { index: i.to_u32() })
         }
     }
     order
 }
 
-priv fn fn_direct_nonuniform(m: shader_ir.Module, fi: shader_ir.FuncId, pmask: u64) -> bool {
+priv fn fn_direct_nonuniform(m: bgpu.ir.Module, fi: bgpu.ir.FuncId, pmask: u64) -> bool {
     if fi.index >= m.funcs.len() { return false }
     let out = ExprScan {}
     scan_block(m, m.funcs[fi.index].body, mut out)
@@ -681,9 +681,9 @@ priv fn fn_direct_nonuniform(m: shader_ir.Module, fi: shader_ir.FuncId, pmask: u
 /// Analyze uniformity for every function in the module, bottom-up in `cg.order`.
 /// Emits errors for derivative/texture-implicit-sample/barrier intrinsics and
 /// calls under non-uniform control flow.
-pub fn check_uniformity(m: shader_ir.Module, cg: shader_ir.CallGraph) -> Vec<shader_ir.Diagnostic> {
+pub fn check_uniformity(m: bgpu.ir.Module, cg: bgpu.ir.CallGraph) -> Vec<bgpu.ir.Diagnostic> {
     let n = m.funcs.len()
-    let diags = Vec.new<shader_ir.Diagnostic>()
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
     let order = cg_order_all(cg, n)
     let pmask = compute_param_masks(m)
     // Value dirtiness: does a function's result depend on a non-uniform source?
