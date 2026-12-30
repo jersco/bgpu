@@ -5046,11 +5046,9 @@ fn Lowerer.lower_method(mut l: Lowerer, recv: bgpu.ir.ExprId, name: str, args: V
                     return l.mk_zero(l.ty_err, span)
                 }
                 if width == 3u8 && lane == bgpu.ir.Scalar.F32 {
-                    let x = l.mk_expr(bgpu.ir.ExprKind.Swizzle { base: recv, parts: parts1(0u8) }, l.ty_f32, span)
-                    let y = l.mk_expr(bgpu.ir.ExprKind.Swizzle { base: recv, parts: parts1(1u8) }, l.ty_f32, span)
-                    let z = l.mk_expr(bgpu.ir.ExprKind.Swizzle { base: recv, parts: parts1(2u8) }, l.ty_f32, span)
+                    // The three as they are: taken apart, `shade(p).to4(a)` would call `shade` three times.
                     let w = if args.len() == 1u64 { l.lower_typed(args, 0u64, l.ty_f32, span, mut sink) } else { l.mk_f32(1.0, span) }
-                    return l.mk_construct(bgpu.ir.ConstructKind.Vector, args4(x, y, z, w), l.ty_f32x4, span)
+                    return l.mk_construct(bgpu.ir.ConstructKind.Vector, args2(recv, w), l.ty_f32x4, span)
                 }
                 if width == 4u8 {
                     return recv

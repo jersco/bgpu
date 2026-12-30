@@ -670,9 +670,9 @@ pub fn msl_expr(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir
         .Binary { op, lhs, rhs } => msl_binary(m, plans, f, op, lhs, rhs, ex.ty, mut w),
         .Select { cond, accept, reject } => {
             w.push("metal::select(")
-            msl_expr(m, plans, f, accept, mut w)
-            w.push(", ")
             msl_expr(m, plans, f, reject, mut w)
+            w.push(", ")
+            msl_expr(m, plans, f, accept, mut w)
             w.push(", ")
             msl_expr(m, plans, f, cond, mut w)
             w.push(")")
@@ -1854,10 +1854,9 @@ fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32,
         .Vertex => {
             // vsInput
             let locs = msl_entry_attr_locs(m, e, f)
-            w.push("struct vsInput {\n")
-            if locs.len() == 0u64 {
-                w.push("    uint _sh_unused [[attribute(0)]];\n")
-            } else {
+            // A shader without a record or a shape takes no input: Metal refuses one that asks for an attribute nobody describes.
+            if locs.len() > 0u64 {
+                w.push("struct vsInput {\n")
                 // Re-derive kinds/widths in the same order.
                 let kinds: Vec<u8> = []
                 let widths: Vec<u32> = []
@@ -1902,8 +1901,8 @@ fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32,
                     let at = msl_attr_type(kinds[j], widths[j])
                     w.push("    ${at} _p2vs_location${fmt_u32(locs[j])} [[attribute(${fmt_u32(locs[j])})]];\n")
                 }
+                w.push("};\n\n")
             }
-            w.push("};\n\n")
             // vsOutput
             w.push("struct vsOutput {\n    float4 position [[position]];\n")
             match var_sid {
@@ -1931,8 +1930,8 @@ fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32,
             }
             w.push("};\n\n")
             // Entry function
-            let first = false
-            w.push("vertex vsOutput vs(vsInput in [[stage_in]]")
+            let first = locs.len() == 0u64
+            w.push(if first { "vertex vsOutput vs(" } else { "vertex vsOutput vs(vsInput in [[stage_in]]" })
             msl_res_sig_entry(m, needs, mut w, mut first)
             for pi in 0..f.params.len() {
                 if find_param_slot(e, pi.to_u32()) is .Some(si) {

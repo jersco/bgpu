@@ -40,5 +40,5 @@ External validators (`xcrun -sdk macosx metal -c`, `/opt/homebrew/bin/glslangVal
 ## Status
 
 - `blood check`: clean
-- `blood test`: 294 / 294 passing
+- `blood test`: 295 / 295 passing
 - Real compiler validation: Apple Metal, Khronos `glslangValidator`, Khronos `spirv-val --target-env vulkan1.1`

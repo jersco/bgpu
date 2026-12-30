@@ -1247,6 +1247,7 @@ test "figures emission" {
     assert msl.contains("thread float4& king")
     assert msl.contains("thread uint& beast")
     assert msl.contains("metal::select(")
+    assert msl.contains("metal::select(-1.0, 1.0, ") // the second where it is true
     assert msl.contains("switch (")
     assert msl.contains("for (")
     assert msl.contains("_sh_sw")
@@ -1894,8 +1895,9 @@ test "extras texture, packing and math intrinsics emission" {
     assert msl.contains("metal::fma(")
     assert msl.contains("metal::cross(")
     assert msl.contains("metal::reflect(")
-    assert msl.contains("vertex vsOutput vs(vsInput in [[stage_in]], uint _sh_b0 [[vertex_id]])")
-    assert msl.contains("uint _sh_unused [[attribute(0)]]")
+    assert msl.contains("vertex vsOutput vs(uint _sh_b0 [[vertex_id]])")
+    // Metal picks the second where the third is true.
+    assert !msl.contains("vsInput")
 
     // WGSL: helper sampler/texture params, all texture ops, pack/unpack and math.
     assert wg.contains("fn shade(samp: sampler, tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32>")
