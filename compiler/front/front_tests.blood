@@ -1256,7 +1256,7 @@ test "constants fold, vector methods chain, selects and texture ops lower to int
                                         .Vector => is_vec_construct = true
                                         _ => {}
                                     }
-                                    if is_vec_construct && args.len() == 4u64 {
+                                    if is_vec_construct && args.len() == 1u64 {
                                         sel_vec4_ok = true
                                     }
                                 }
@@ -2450,13 +2450,13 @@ test "real gpu_dsl prelude signatures: scalar clamp/with_w/yx/floor2/fract, Mat2
                             .Construct { kind: ck, args: ca } => {
                                 let is_vec = false
                                 match ck { .Vector => is_vec = true, _ => {} }
-                                if is_vec && ca.len() == 3u64 && m.exprs[args[1u64].index.to_u64()].ty == m.exprs[args[0u64].index.to_u64()].ty {
+                                if is_vec && ca.len() == 1u64 && m.exprs[args[1u64].index.to_u64()].ty == m.exprs[args[0u64].index.to_u64()].ty {
                                     clamp_splatted = true
                                     match m.exprs[args[2u64].index.to_u64()].kind {
                                         .Construct { kind: ck2, args: cb } => {
                                             let is_vec2 = false
                                             match ck2 { .Vector => is_vec2 = true, _ => {} }
-                                            if is_vec2 && cb.len() == 3u64 {
+                                            if is_vec2 && cb.len() == 1u64 {
                                                 clamp_vec_arg_kinds_ok = true
                                             }
                                         }

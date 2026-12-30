@@ -1063,6 +1063,15 @@ fn hlsl_convert(m: shader_ir.Module, f: shader_ir.Function, value: shader_ir.Exp
 fn hlsl_construct(m: shader_ir.Module, f: shader_ir.Function, kind: shader_ir.ConstructKind, args: Vec<shader_ir.ExprId>, result_ty: shader_ir.TypeId, mut w: Writer) {
     match kind {
         .Vector | .Matrix => {
+            // `float3(x)` is no HLSL: a cast says one number for every lane.
+            if kind == .Vector && args.len() == 1u64 {
+                w.push("((")
+                w.push(hlsl_type_name(m, result_ty))
+                w.push(")(")
+                hlsl_expr(m, f, args[0u64], mut w)
+                w.push("))")
+                return
+            }
             w.push(hlsl_type_name(m, result_ty))
             w.push("(")
             let i = 0u64

@@ -7,21 +7,22 @@
 namespace gpu
 
 // ── Attribute stubs ──────────────────────────────────────────────────────────
-// Blood does not typecheck attribute arguments; these symbols only have to resolve so that
+// Blood does not typecheck attribute arguments, but the owner of a field's attribute has to be a trait (Blood 0.0.26), so each
+// of these is one that nothing implements: they are only there so that
 // `@gpu.location(0)`, `@gpu.builtin(position)`, `@gpu.interpolate(flat)`, `@gpu.packed(unorm8)`,
 // `@gpu.storage(read_write)`, `@gpu.workgroup` and `@gpu.discard` parse and typecheck.
 // `pkg/shader` validates the arguments strictly and lowers each attribute.
 
-pub fn location(i: u64) -> u64 { i }
-pub fn builtin(i: u64) -> u64 { i }
-pub fn interpolate(i: u64) -> u64 { i }
-pub fn packed(i: u64) -> u64 { i }
-pub fn group(i: u64) -> u64 { i }
-pub fn binding(i: u64) -> u64 { i }
-pub fn storage(i: u64) -> u64 { i }
-pub fn workgroup(i: u64) -> u64 { i }
-pub fn workgroup_size(x: u64, y: u64, z: u64) -> u64 { x }
-pub fn discard() -> u64 { 0u64 }
+pub trait location { fn gpu_attribute(v: Self) }
+pub trait builtin { fn gpu_attribute(v: Self) }
+pub trait interpolate { fn gpu_attribute(v: Self) }
+pub trait packed { fn gpu_attribute(v: Self) }
+pub trait group { fn gpu_attribute(v: Self) }
+pub trait binding { fn gpu_attribute(v: Self) }
+pub trait storage { fn gpu_attribute(v: Self) }
+pub trait workgroup { fn gpu_attribute(v: Self) }
+pub trait workgroup_size { fn gpu_attribute(v: Self) }
+pub trait discard { fn gpu_attribute(v: Self) }
 
 // ── Vec3 ─────────────────────────────────────────────────────────────────────
 // 3-vectors are a plain Copy struct with method chaining; hot 4-wide math can use the native

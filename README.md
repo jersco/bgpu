@@ -21,7 +21,7 @@ See [SPEC.md](SPEC.md) for the full architecture and [WIRING_AND_MIGRATION_PLAN.
 
 ## Check & test
 
-Requires Blood `0.0.25`.
+Requires Blood `0.0.26`.
 
 ```sh
 blood check

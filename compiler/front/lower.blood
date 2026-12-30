@@ -3850,11 +3850,8 @@ fn Lowerer.splat_to_vec(mut l: Lowerer, e: shader_ir.ExprId, vec_ty: shader_ir.T
                 }
             }
             if is_lane_scalar {
-                let args = Vec.new<shader_ir.ExprId>()
-                for _ in 0..width.to_u64() {
-                    args.push(e2)
-                }
-                return l.mk_construct(shader_ir.ConstructKind.Vector, args.clone(), vec_ty, span)
+                let _ = width
+                return l.mk_construct(shader_ir.ConstructKind.Vector, args1(e2), vec_ty, span)
             }
             let want = l.ty_name(vec_ty)
             let got = l.ty_name(et)
@@ -3937,7 +3934,9 @@ fn Lowerer.dispatch_gpu(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shad
             return .Some(l.mk_zero(l.ty_err, span))
         }
         let x = l.lower_typed(args, 0u64, l.ty_f32, span, mut sink)
-        let y = if n == 2u64 { l.lower_typed(args, 1u64, l.ty_f32, span, mut sink) } else { x }
+        // One number for every lane is written once: saying it again would work it out again.
+        if n == 1u64 { return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args1(x), l.ty_f32x2, span)) }
+        let y = l.lower_typed(args, 1u64, l.ty_f32, span, mut sink)
         return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args2(x, y), l.ty_f32x2, span))
     }
     if name == "v3" || name == "v3s" {
@@ -3946,8 +3945,9 @@ fn Lowerer.dispatch_gpu(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shad
             return .Some(l.mk_zero(l.ty_err, span))
         }
         let x = l.lower_typed(args, 0u64, l.ty_f32, span, mut sink)
-        let y = if n == 3u64 { l.lower_typed(args, 1u64, l.ty_f32, span, mut sink) } else { x }
-        let z = if n == 3u64 { l.lower_typed(args, 2u64, l.ty_f32, span, mut sink) } else { x }
+        if n == 1u64 { return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args1(x), l.ty_f32x3, span)) }
+        let y = l.lower_typed(args, 1u64, l.ty_f32, span, mut sink)
+        let z = l.lower_typed(args, 2u64, l.ty_f32, span, mut sink)
         return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args3(x, y, z), l.ty_f32x3, span))
     }
     if name == "v4" || name == "v4s" {
@@ -3956,9 +3956,10 @@ fn Lowerer.dispatch_gpu(mut l: Lowerer, name: str, args: Vec<ExprId>, span: shad
             return .Some(l.mk_zero(l.ty_err, span))
         }
         let x = l.lower_typed(args, 0u64, l.ty_f32, span, mut sink)
-        let y = if n == 4u64 { l.lower_typed(args, 1u64, l.ty_f32, span, mut sink) } else { x }
-        let z = if n == 4u64 { l.lower_typed(args, 2u64, l.ty_f32, span, mut sink) } else { x }
-        let w = if n == 4u64 { l.lower_typed(args, 3u64, l.ty_f32, span, mut sink) } else { x }
+        if n == 1u64 { return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args1(x), l.ty_f32x4, span)) }
+        let y = l.lower_typed(args, 1u64, l.ty_f32, span, mut sink)
+        let z = l.lower_typed(args, 2u64, l.ty_f32, span, mut sink)
+        let w = l.lower_typed(args, 3u64, l.ty_f32, span, mut sink)
         return .Some(l.mk_construct(shader_ir.ConstructKind.Vector, args4(x, y, z, w), l.ty_f32x4, span))
     }
     if name == "mat2" {

@@ -1,0 +1,269 @@
+/// Bindings that are handed on: shader source names what a helper reads as a parameter (`fn fog(hour: Hour, ..)`), as
+/// Blood does, and a GPU has no parameters that cost nothing. GLSL copies a struct of 4 KB for every call. So a parameter
+/// that is given the same binding, or the same field of one, at every call there is becomes that binding, as if the helper
+/// had read the global itself.
+namespace shader_ir
+
+/// What a parameter is given: a global and the fields on the way into it.
+struct Path {
+    global: GlobalId
+    fields: Vec<u32>
+}
+
+enum Given {
+    /// No call has been seen.
+    Nothing
+    Same(Path)
+    /// Different things, or something that is not a binding.
+    Varies
+}
+
+fn Path.same(a: Path, b: Path) -> bool {
+    if a.global != b.global || a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() { if a.fields[i] != b.fields[i] { return false } }
+    true
+}
+
+fn Given.met(a: Given, b: Given) -> Given {
+    match a {
+        .Nothing => b.clone()
+        .Varies => .Varies
+        .Same(p) => match b {
+            .Nothing => a.clone()
+            .Varies => .Varies
+            .Same(q) => if p.same(q) { a.clone() } else { .Varies }
+        }
+    }
+}
+
+/// A call, and the function it is made in.
+@derive(Copy)
+struct CallAt { caller: u64, expr: ExprId }
+
+struct Walk {
+    calls: Vec<CallAt> = []
+    /// Expressions already seen: some are shared by several others.
+    seen: Vec<bool> = []
+    /// Every mention of a local, and every local that is written to, by the function they are in.
+    locals: Vec<CallAt> = []
+    written: Vec<(u64, u32)> = []
+}
+
+fn Walk.expr(mut w: Walk, m: Module, f: u64, e: ExprId) {
+    if w.seen[e.index.to_u64()] { return }
+    w.seen[e.index.to_u64()] = true
+    match m.exprs[e.index.to_u64()].kind {
+        .Literal(_) | .Global(_) | .Const(_) | .Zero => {}
+        .Local(_) => w.locals.push(CallAt { caller: f, expr: e })
+        .Field { base, .. } => w.expr(m, f, base)
+        .Swizzle { base, .. } => w.expr(m, f, base)
+        .Index { base, index } => { w.expr(m, f, base); w.expr(m, f, index) }
+        .Call { args, .. } => {
+            for a in args { w.expr(m, f, a) }
+            w.calls.push(CallAt { caller: f, expr: e })
+        }
+        .Intrinsic { args, .. } => for a in args { w.expr(m, f, a) }
+        .Convert { value, .. } => w.expr(m, f, value)
+        .Construct { args, .. } => for a in args { w.expr(m, f, a) }
+        .Unary { value, .. } => w.expr(m, f, value)
+        .Binary { lhs, rhs, .. } => { w.expr(m, f, lhs); w.expr(m, f, rhs) }
+        .Select { cond, accept, reject } => { w.expr(m, f, cond); w.expr(m, f, accept); w.expr(m, f, reject) }
+    }
+}
+
+fn Walk.block(mut w: Walk, m: Module, f: u64, b: BlockId) {
+    for s in m.blocks[b.index.to_u64()].stmts { w.stmt(m, f, s) }
+}
+
+fn Walk.stmt(mut w: Walk, m: Module, f: u64, s: StmtId) {
+    match m.stmts[s.index.to_u64()].kind {
+        .Let { init, .. } => w.expr(m, f, init)
+        .Var { init, .. } => if init is .Some(e) { w.expr(m, f, e) }
+        .Assign { target, value, .. } => {
+            if root_local(m, target) is .Some(l) { w.written.push((f, l)) }
+            w.expr(m, f, target)
+            w.expr(m, f, value)
+        }
+        .Expr(e) => w.expr(m, f, e)
+        .If { cond, then_, else_ } => {
+            w.expr(m, f, cond)
+            w.block(m, f, then_)
+            if else_ is .Some(b) { w.block(m, f, b) }
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(i) { w.stmt(m, f, i) }
+            if cond is .Some(c) { w.expr(m, f, c) }
+            if update is .Some(u) { w.stmt(m, f, u) }
+            w.block(m, f, body)
+        }
+        .While { cond, body } => { w.expr(m, f, cond); w.block(m, f, body) }
+        .Switch { scrutinee, cases } => {
+            w.expr(m, f, scrutinee)
+            for c in cases { w.block(m, f, c.body) }
+        }
+        .Break | .Continue | .Discard => {}
+        .Return { value } => if value is .Some(e) { w.expr(m, f, e) }
+    }
+}
+
+/// The local that `e` is, or is a part of.
+fn root_local(m: Module, e: ExprId) -> Option<u32> {
+    match m.exprs[e.index.to_u64()].kind {
+        .Local(l) => .Some(l.index)
+        .Field { base, .. } => root_local(m, base)
+        .Swizzle { base, .. } => root_local(m, base)
+        .Index { base, .. } => root_local(m, base)
+        _ => .None
+    }
+}
+
+/// What `e`, said in the function `f`, is as a binding.
+fn given_by(m: Module, given: Vec<Vec<Given>>, f: u64, e: ExprId) -> Given {
+    match m.exprs[e.index.to_u64()].kind {
+        .Global(g) => {
+            let what = m.globals[g.index.to_u64()]
+            if what.space == .Private || what.space == .Workgroup || what.access != .Read { return .Varies }
+            .Same(Path { global: g, fields: [] })
+        }
+        .Field { base, field } => match given_by(m, given, f, base) {
+            .Same(p) => {
+                let fields = p.fields.clone()
+                fields.push(field)
+                .Same(Path { global: p.global, fields })
+            }
+            .Nothing => .Nothing
+            .Varies => .Varies
+        }
+        .Local(l) => if l.index.to_u64() < given[f].len() { given[f][l.index.to_u64()].clone() } else { .Varies }
+        _ => .Varies
+    }
+}
+
+/// Every parameter that is always given the same binding becomes that binding.
+pub fn forward_bindings(mut m: Module) {
+    let w = Walk { seen: Vec.filled<bool>(m.exprs.len(), false) }
+    for f in 0..m.funcs.len() { w.block(m, f, m.funcs[f].body) }
+
+    // Only calls that some entry comes to count: the rest is never sent to a GPU.
+    let reached = Vec.filled<bool>(m.funcs.len(), false)
+    for e in m.entries { reached[e.func.index.to_u64()] = true }
+    let more = true
+    while more {
+        more = false
+        for c in w.calls {
+            if !reached[c.caller] { continue }
+            if m.exprs[c.expr.index.to_u64()].kind is .Call { func, .. } {
+                if !reached[func.index.to_u64()] { reached[func.index.to_u64()] = true; more = true }
+            }
+        }
+    }
+
+    let given: Vec<Vec<Given>> = []
+    for f in 0..m.funcs.len() {
+        let own: Vec<Given> = []
+        // What an entry is given comes from its host.
+        for p in m.funcs[f].params { own.push(if p.by_ref || m.funcs[f].stage.is_some() { Given.Varies } else { Given.Nothing }) }
+        given.push(own)
+    }
+    for (f, l) in w.written { if l.to_u64() < given[f].len() { given[f][l.to_u64()] = .Varies } }
+    // From "no call yet" to one binding to "varies", never back, so this ends.
+    more = true
+    while more {
+        more = false
+        for c in w.calls {
+            if !reached[c.caller] { continue }
+            if m.exprs[c.expr.index.to_u64()].kind is .Call { func, args } {
+                let f = func.index.to_u64()
+                for i in 0..args.len() {
+                    let now = given[f][i].met(given_by(m, given, c.caller, args[i]))
+                    let changed = match (given[f][i].rank(), now.rank()) { (a, b) => a != b }
+                    if changed { given[f][i] = now; more = true }
+                }
+            }
+        }
+    }
+
+    // The mentions of such a parameter become the binding, and the locals after it move up.
+    for at in w.locals {
+        let e = at.expr.index.to_u64()
+        if m.exprs[e].kind is .Local(l) {
+            let own = l.index.to_u64()
+            if own < given[at.caller].len() {
+                if given[at.caller][own] is .Same(p) { m.write_path(at.expr, p.clone()); continue }
+            }
+            let fewer = gone_before(given[at.caller], own)
+            m.exprs[e].kind = .Local(LocalId { index: l.index - fewer })
+        }
+    }
+    for f in 0..m.funcs.len() {
+        if gone_before(given[f], given[f].len()) == 0u32 { continue }
+        m.renumber_block(m.funcs[f].body, given[f])
+        let params: Vec<Param> = []
+        let locals: Vec<Local> = []
+        for i in 0..m.funcs[f].locals.len() {
+            if i < given[f].len() && given[f][i].rank() == 1u32 { continue }
+            locals.push(m.funcs[f].locals[i].clone())
+            if i < given[f].len() { params.push(m.funcs[f].params[i].clone()) }
+        }
+        m.funcs[f].params = params
+        m.funcs[f].locals = locals
+    }
+    for c in w.calls {
+        let e = c.expr.index.to_u64()
+        let kept: Vec<ExprId> = []
+        let who = FuncId { index: 0u32 }
+        if m.exprs[e].kind is .Call { func, args } {
+            who = func
+            for i in 0..args.len() { if given[func.index.to_u64()][i].rank() != 1u32 { kept.push(args[i]) } }
+        }
+        m.exprs[e].kind = .Call { func: who, args: kept }
+    }
+}
+
+fn Given.rank(g: Given) -> u32 { match g { .Nothing => 0u32, .Same(_) => 1u32, .Varies => 2u32 } }
+
+/// How many of the parameters before `n` are gone.
+fn gone_before(given: Vec<Given>, n: u64) -> u32 {
+    let gone = 0u32
+    for i in 0..given.len() { if i < n && given[i].rank() == 1u32 { gone += 1u32 } }
+    gone
+}
+
+/// Makes the expression `e` the binding `p`: the fields on the way are new expressions, the last is `e` itself.
+fn Module.write_path(mut m: Module, e: ExprId, p: Path) {
+    let span = m.exprs[e.index.to_u64()].span
+    let ty = m.globals[p.global.index.to_u64()].ty
+    let kind: ExprKind = .Global(p.global)
+    for field in p.fields {
+        let base = m.add_expr(Expr { kind, ty, span })
+        if m.types[ty.index.to_u64()].kind is .Struct(sid) { ty = m.structs[sid.index.to_u64()].fields[field.to_u64()].ty }
+        kind = .Field { base, field }
+    }
+    m.exprs[e.index.to_u64()].kind = kind
+}
+
+fn Module.renumber_block(mut m: Module, b: BlockId, given: Vec<Given>) {
+    let stmts = m.blocks[b.index.to_u64()].stmts.clone()
+    for s in stmts { m.renumber_stmt(s, given) }
+}
+
+/// Moves up the locals that statements declare.
+fn Module.renumber_stmt(mut m: Module, s: StmtId, given: Vec<Given>) {
+    let i = s.index.to_u64()
+    match m.stmts[i].kind.clone() {
+        .Let { local, init } => m.stmts[i].kind = .Let { local: LocalId { index: local.index - gone_before(given, local.index.to_u64()) }, init }
+        .Var { local, init } => m.stmts[i].kind = .Var { local: LocalId { index: local.index - gone_before(given, local.index.to_u64()) }, init }
+        .If { then_, else_, .. } => {
+            m.renumber_block(then_, given)
+            if else_ is .Some(b) { m.renumber_block(b, given) }
+        }
+        .For { init, update, body, .. } => {
+            if init is .Some(x) { m.renumber_stmt(x, given) }
+            if update is .Some(x) { m.renumber_stmt(x, given) }
+            m.renumber_block(body, given)
+        }
+        .While { body, .. } => m.renumber_block(body, given)
+        .Switch { cases, .. } => for c in cases { m.renumber_block(c.body, given) }
+        _ => {}
+    }
+}

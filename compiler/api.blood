@@ -43,6 +43,7 @@ pub fn compile(
     if has_errors(diags.view_of()) {
         return CompiledShader { module: move m, diagnostics: move diags }
     }
+    shader_ir.forward_bindings(mut m)
     let glsl_vs = ""
     let glsl_fs = ""
     let glsl_cs = ""
@@ -145,6 +146,10 @@ pub fn compile_vein_door(files: Vec<shader_front.SourceFile>) -> (shader_emit.Do
     }
     let (_, val_diags) = shader_check.validate_module_with(m, abi)
     for d in move val_diags { diags.push(move d) }
+    if has_errors(diags.view_of()) {
+        return (shader_emit.DoorBundle { id: 0u64, record: 0u32, shape: 0u32, code: "", wgsl: "" }, move diags)
+    }
+    shader_ir.forward_bindings(mut m)
     let rec: Option<shader_ir.StructId> = .None
     let shp: Option<shader_ir.StructId> = .None
     for e in m.entries {

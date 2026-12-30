@@ -42,18 +42,7 @@ pub struct AttributeProbe {
     @gpu.workgroup pub tile: u32
 }
 
-test "attribute stubs resolve and echo their arguments" {
-    assert gpu.location(4u64) == 4u64
-    assert gpu.builtin(1u64) == 1u64
-    assert gpu.interpolate(2u64) == 2u64
-    assert gpu.packed(3u64) == 3u64
-    assert gpu.group(0u64) == 0u64
-    assert gpu.binding(3u64) == 3u64
-    assert gpu.storage(5u64) == 5u64
-    assert gpu.workgroup(6u64) == 6u64
-    assert gpu.workgroup_size(64u64, 1u64, 1u64) == 64u64
-    assert gpu.workgroup_size(8u64, 8u64, 1u64) == 8u64
-    assert gpu.discard() == 0u64
+test "field attributes typecheck and change nothing" {
 
     let p = AttributeProbe {
         position: gpu.v4s(1.0)

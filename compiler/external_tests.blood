@@ -449,6 +449,61 @@ test "external vein door bundle keeps legacy wire format and passes real metal g
     }
 }
 
+const T_EXT_FORWARD: str = r#"namespace ext_forward
+
+@repr(C, nopad) @derive(Copy)
+pub struct Hour { pub sun: simd<f32, 4>, pub sky: simd<f32, 4> }
+
+@repr(C, nopad) @derive(Copy)
+pub struct Numbers { pub hour: Hour, pub lamps: [simd<f32, 4>; 40], pub many: simd<f32, 4> }
+
+@repr(C, nopad) @derive(Copy)
+pub struct Mark { @gpu.location(0) pub at: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Varying { @gpu.builtin(position) pub position: simd<f32, 4>, @gpu.location(0) pub at: simd<f32, 2> }
+
+fn day(k: f32, hour: Hour, more: f32) -> f32 {
+    let both = gpu.x(hour.sun) * k
+    both + gpu.x(hour.sky) * more
+}
+fn lamp(i: i32, numbers: Numbers) -> f32 { gpu.x(numbers.lamps[i]) + day(1.0, numbers.hour, 0.5) }
+fn paint(art: gpu.Tex2DArray, soft: gpu.Sampler, at: simd<f32, 2>, mut kept: [f32; 4]) -> simd<f32, 4> {
+    kept[1] = 0.5
+    gpu.sample_level_layer(art, soft, at, 2i32, 0.0)
+}
+/// Given two different things, so it stays a parameter.
+fn first(v: simd<f32, 4>) -> f32 { gpu.x(v) }
+
+/// @vertex
+pub fn vs(m: Mark, @gpu.group(0) @gpu.binding(0) door: gpu.Door) -> Varying {
+    Varying { position: gpu.door_place(door, gpu.xy(m.at)), at: gpu.zw(m.at) }
+}
+
+/// @fragment
+pub fn fs(v: Varying, @gpu.group(0) @gpu.binding(1) soft: gpu.Sampler, @gpu.group(0) @gpu.binding(3) numbers: Numbers, @gpu.group(0) @gpu.binding(4) art: gpu.Tex2DArray) -> simd<f32, 4> {
+    let kept: [f32; 4] = [0.0; 4]
+    let c = paint(art, soft, v.at, mut kept)
+    c * gpu.v4s(lamp(3i32, numbers) + day(2.0, numbers.hour, kept[1]) + first(numbers.many) + first(numbers.lamps[2]))
+}
+"#
+
+test "a binding that is handed on is no parameter: nothing of 40 lamps is copied for a call" {
+    provide { std.sys.Host } {
+        let (bundle, diags) = compile_vein_door([shader_front.SourceFile { name: "ext_forward.blood", text: T_EXT_FORWARD }])
+        ext_dump_diags(diags.view_of())
+        assert !has_errors(diags.view_of())
+        let vs_glsl = ext_section(bundle.code.clone(), "--- vertex\n", "--- fragment\n")
+        let fs_glsl = ext_section(bundle.code.clone(), "--- fragment\n", "--- metal\n")
+        let msl = ext_section(bundle.code.clone(), "--- metal\n", "\u{1}never\u{1}")
+        assert !fs_glsl.contains("Numbers numbers,") && !fs_glsl.contains("Hour hour,") && !fs_glsl.contains("Hour hour)")
+        assert !fs_glsl.contains("sampler2DArray art")
+        assert ext_validate_glsl("forward_vs", vs_glsl, "vert")?
+        assert ext_validate_glsl("forward_fs", fs_glsl, "frag")?
+        assert ext_validate_metal("forward", msl)?
+    }
+}
+
 fn ext_read_shader(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text(rel)?
 }
