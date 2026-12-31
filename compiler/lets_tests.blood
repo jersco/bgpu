@@ -1,0 +1,454 @@
+/// Same-name `let` reuse and tuple `let`, through the public `bgpu.compile` way in:
+/// every output language (GLSL, MSL, WGSL, SPIR-V, HLSL) is checked.
+namespace bgpu
+
+/// Whether any diagnostic of `res` contains `needle`.
+fn lets_has_diag(res: CompiledShader, needle: str) -> bool {
+    for d in res.diagnostics.clone() {
+        if d.message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Asserts a clean compile, with SPIR-V present for the vertex stage and verifying.
+fn lets_ok(res: CompiledShader) {
+    let diags = res.diagnostics.clone()
+    assert !has_errors(diags.view_of())
+    assert res.spirv_vertex.len() > 5u64
+    assert bgpu.emit.spirv_verify(res.spirv_vertex.clone()).len() == 0u64
+}
+
+test "let reuse in one block gets its own emitted name in every language" {
+    let src = """
+namespace lets_one_block
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let n = i.to_f32()
+    let n = n * 2.0
+    let m = n + 1.0
+    Varying { position: bgpu.v4(m, 0.0, 0.0, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_one.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // The second `n` is declared as `n_2`; its right side still reads the first `n`,
+    // and the use after it means the second one.
+    assert res.glsl_vertex.contains("float n = float(i);")
+    assert res.glsl_vertex.contains("float n_2 = (n * 2.0);")
+    assert res.glsl_vertex.contains("float m = (n_2 + 1.0);")
+    assert res.msl.contains("float n = float(i);")
+    assert res.msl.contains("float n_2 = (n * 2.0);")
+    assert res.msl.contains("float m = (n_2 + 1.0);")
+    assert res.wgsl.contains("let n: f32 = f32(i);")
+    assert res.wgsl.contains("let n_2: f32 = (n * 2.0);")
+    assert res.wgsl.contains("let m: f32 = (n_2 + 1.0);")
+    assert res.hlsl_vertex.contains("float n = float(i);")
+    assert res.hlsl_vertex.contains("float n_2 = (n * 2.0);")
+    assert res.hlsl_vertex.contains("float m = (n_2 + 1.0);")
+}
+
+test "let reuse skips an emitted name that is already taken" {
+    let src = """
+namespace lets_taken_name
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let n_2 = i.to_f32() + 100.0
+    let n = i.to_f32()
+    let n = n * 2.0
+    let u = n_2 + 1.0
+    let m = n + u
+    Varying { position: bgpu.v4(m, 0.0, 0.0, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_taken.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // `n_2` is taken by the first line, so the second `n` must become `n_3`.
+    assert res.glsl_vertex.contains("float n_2 = (float(i) + 100.0);")
+    assert res.glsl_vertex.contains("float n_3 = (n * 2.0);")
+    assert res.glsl_vertex.contains("float u = (n_2 + 1.0);")
+    assert res.glsl_vertex.contains("float m = (n_3 + u);")
+    assert res.msl.contains("float n_3 = (n * 2.0);")
+    assert res.wgsl.contains("let n_3: f32 = (n * 2.0);")
+    assert res.hlsl_vertex.contains("float n_3 = (n * 2.0);")
+}
+
+test "let reuse in a nested block, and the outer name after the block" {
+    let src = """
+namespace lets_nested
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let n = i.to_f32()
+    if i == 0u32 {
+        let n = n * 10.0
+        let q = n + 1.0
+        let r = q * 2.0
+    }
+    let m = n + 2.0
+    Varying { position: bgpu.v4(m, 0.0, 0.0, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_nested.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // Inside the block the new `n` is `n_2` and reads the outer `n` on its right;
+    // after the block `n` is the outer one again.
+    assert res.glsl_vertex.contains("float n_2 = (n * 10.0);")
+    assert res.glsl_vertex.contains("float q = (n_2 + 1.0);")
+    assert res.glsl_vertex.contains("float m = (n + 2.0);")
+    assert res.msl.contains("float n_2 = (n * 10.0);")
+    assert res.msl.contains("float q = (n_2 + 1.0);")
+    assert res.msl.contains("float m = (n + 2.0);")
+    assert res.wgsl.contains("let n_2: f32 = (n * 10.0);")
+    assert res.wgsl.contains("let q: f32 = (n_2 + 1.0);")
+    assert res.wgsl.contains("let m: f32 = (n + 2.0);")
+    assert res.hlsl_vertex.contains("float n_2 = (n * 10.0);")
+    assert res.hlsl_vertex.contains("float q = (n_2 + 1.0);")
+    assert res.hlsl_vertex.contains("float m = (n + 2.0);")
+}
+
+test "let reuse of a parameter gets its own emitted name" {
+    let src = """
+namespace lets_param
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+fn twice(n: f32, k: f32) -> f32 {
+    let n = n * k
+    n + 1.0
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let m = twice(i.to_f32(), 3.0)
+    Varying { position: bgpu.v4(m, 0.0, 0.0, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_param.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // The parameter keeps `n` in the signature; the `let` over it is `n_2`, its
+    // right side reads the parameter, and the return reads `n_2`.
+    assert res.glsl_vertex.contains("float n_2 = (n * k);")
+    assert res.glsl_vertex.contains("return (n_2 + 1.0);")
+    assert res.msl.contains("float n_2 = (n * k);")
+    assert res.msl.contains("return (n_2 + 1.0);")
+    assert res.wgsl.contains("let n_2: f32 = (n * k);")
+    assert res.wgsl.contains("return (n_2 + 1.0);")
+    assert res.hlsl_vertex.contains("float n_2 = (n * k);")
+    assert res.hlsl_vertex.contains("return (n_2 + 1.0);")
+}
+
+test "let reuse with another type" {
+    let src = """
+namespace lets_other_type
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let n = i
+    let n = n.to_f32() * 2.0
+    let m = n + 1.0
+    Varying { position: bgpu.v4(m, 0.0, 0.0, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_type.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // The first `n` stays `uint`/`u32`; the second is a `float`/`f32` named `n_2`.
+    assert res.glsl_vertex.contains("uint n = i;")
+    assert res.glsl_vertex.contains("float n_2 = (float(n) * 2.0);")
+    assert res.glsl_vertex.contains("float m = (n_2 + 1.0);")
+    assert res.msl.contains("uint n = i;")
+    assert res.msl.contains("float n_2 = (float(n) * 2.0);")
+    assert res.wgsl.contains("let n: u32 = i;")
+    assert res.wgsl.contains("let n_2: f32 = (f32(n) * 2.0);")
+    assert res.hlsl_vertex.contains("uint n = i;")
+    assert res.hlsl_vertex.contains("float n_2 = (float(n) * 2.0);")
+}
+
+test "tuple let with two names" {
+    let src = """
+namespace lets_tuple_two
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let x = i.to_f32()
+    let y = x + 1.0
+    let (a, b) = (y, x + 2.0)
+    let p = a * 10.0
+    let m = p + b
+    Varying { position: bgpu.v4(m, a, b, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_two.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    assert res.glsl_vertex.contains("float a = y;")
+    assert res.glsl_vertex.contains("float b = (x + 2.0);")
+    assert res.glsl_vertex.contains("float p = (a * 10.0);")
+    assert res.glsl_vertex.contains("float m = (p + b);")
+    assert res.msl.contains("float a = y;")
+    assert res.msl.contains("float b = (x + 2.0);")
+    assert res.wgsl.contains("let a: f32 = y;")
+    assert res.wgsl.contains("let b: f32 = (x + 2.0);")
+    assert res.hlsl_vertex.contains("float a = y;")
+    assert res.hlsl_vertex.contains("float b = (x + 2.0);")
+}
+
+test "tuple let with three names of mixed types" {
+    let src = """
+namespace lets_tuple_three
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let x = i.to_f32()
+    let y = x + 1.0
+    let (a, b, c) = (x, i, y)
+    let p = a + c
+    let m = p + b.to_f32()
+    Varying { position: bgpu.v4(m, a, c, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_three.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    assert res.glsl_vertex.contains("float a = x;")
+    assert res.glsl_vertex.contains("uint b = i;")
+    assert res.glsl_vertex.contains("float c = y;")
+    assert res.glsl_vertex.contains("float m = (p + float(b));")
+    assert res.msl.contains("float a = x;")
+    assert res.msl.contains("uint b = i;")
+    assert res.msl.contains("float c = y;")
+    assert res.wgsl.contains("let a: f32 = x;")
+    assert res.wgsl.contains("let b: u32 = i;")
+    assert res.wgsl.contains("let c: f32 = y;")
+    assert res.hlsl_vertex.contains("float a = x;")
+    assert res.hlsl_vertex.contains("uint b = i;")
+    assert res.hlsl_vertex.contains("float c = y;")
+}
+
+test "tuple let swap reads the earlier names on both sides" {
+    let src = """
+namespace lets_tuple_swap
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let a = i.to_f32()
+    let b = a + 1.0
+    let (a, b) = (b, a)
+    let p = a * 10.0
+    let m = p + b
+    Varying { position: bgpu.v4(m, a, b, 1.0), shade: m }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_swap.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    lets_ok(res.clone())
+    // Both right sides read the earlier `a` and `b`; the new names are `a_2`/`b_2`,
+    // so the second right side is still `a`, not the just-declared `a_2`.
+    assert res.glsl_vertex.contains("float a_2 = b;")
+    assert res.glsl_vertex.contains("float b_2 = a;")
+    assert res.glsl_vertex.contains("float p = (a_2 * 10.0);")
+    assert res.glsl_vertex.contains("float m = (p + b_2);")
+    assert res.msl.contains("float a_2 = b;")
+    assert res.msl.contains("float b_2 = a;")
+    assert res.msl.contains("float m = (p + b_2);")
+    assert res.wgsl.contains("let a_2: f32 = b;")
+    assert res.wgsl.contains("let b_2: f32 = a;")
+    assert res.wgsl.contains("let m: f32 = (p + b_2);")
+    assert res.hlsl_vertex.contains("float a_2 = b;")
+    assert res.hlsl_vertex.contains("float b_2 = a;")
+    assert res.hlsl_vertex.contains("float m = (p + b_2);")
+}
+
+test "tuple let without a tuple on the right is a clear error" {
+    let src = """
+namespace lets_tuple_error
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let p = i.to_f32()
+    let (a, b) = p
+    Varying { position: bgpu.v4(a, b, 0.0, 1.0), shade: a }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res = compile([bgpu.front.SourceFile { name: "lets_error.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    let res_diags = res.diagnostics.clone()
+    assert has_errors(res_diags.view_of())
+    assert lets_has_diag(res.clone(), "needs a tuple on the right")
+    assert lets_has_diag(res.clone(), "one expression for each name")
+    assert res.glsl_vertex == ""
+
+    let short_src = """
+namespace lets_tuple_short
+
+@derive(Copy)
+pub struct Varying {
+    @bgpu.builtin(position) pub position: simd<f32, 4>,
+    @bgpu.location(0) pub shade: f32,
+}
+
+pub struct FragOut {
+    @bgpu.location(0) pub colour: simd<f32, 4>,
+    @bgpu.discard pub cut: bool,
+}
+
+/// @vertex
+pub fn vs(@bgpu.builtin(vertex_index) i: u32) -> Varying {
+    let x = i.to_f32()
+    let y = x + 1.0
+    let (a, b, c) = (x, y)
+    Varying { position: bgpu.v4(a, b, c, 1.0), shade: a }
+}
+
+/// @fragment
+pub fn fs(v: Varying) -> FragOut {
+    FragOut { colour: bgpu.v4s(v.shade), cut: false }
+}
+"""
+    let res2 = compile([bgpu.front.SourceFile { name: "lets_short.shader.blood", text: short_src }], bgpu.ir.HostAbi.generic())
+    let res2_diags = res2.diagnostics.clone()
+    assert has_errors(res2_diags.view_of())
+    assert lets_has_diag(res2.clone(), "right-hand expressions")
+    assert res2.glsl_vertex == ""
+}

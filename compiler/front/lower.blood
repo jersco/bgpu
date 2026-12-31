@@ -2245,13 +2245,62 @@ fn Lowerer.lookup_var(l: Lowerer, name: str) -> Option<VarSym> {
     while si > 0u64 {
         si -= 1u64
         let sc = l.scopes[si]
-        for i in 0..sc.len() {
+        // The latest declaration in a scope is the one a use means, so a scope is
+        // searched backwards: `let n = ...` again shadows the earlier `n`.
+        let i = sc.len()
+        while i > 0u64 {
+            i -= 1u64
             if sc[i].name == name {
                 return .Some(sc[i].clone())
             }
         }
     }
     .None
+}
+
+/// Whether `candidate` is already used as the emitted name of a local or parameter of
+/// the function being lowered, or of a parameter that became a global (those are
+/// threaded into helpers under the same name on some backends).
+fn Lowerer.let_name_taken(l: Lowerer, candidate: str) -> bool {
+    let fidx = l.cur_fid.index.to_u64()
+    for i in 0..l.m.funcs[fidx].locals.len() {
+        if l.m.funcs[fidx].locals[i].name == candidate {
+            return true
+        }
+    }
+    for i in 0..l.m.funcs[fidx].params.len() {
+        if l.m.funcs[fidx].params[i].name == candidate {
+            return true
+        }
+    }
+    for i in 0..l.global_params.len() {
+        if l.global_params[i].name == candidate {
+            return true
+        }
+    }
+    false
+}
+
+/// The emitted name for a new `let` binding called `name`. Plain Blood lets a name be
+/// declared again in the same block, in an inner block, or over a parameter, but the
+/// target languages refuse two declarations of one name, so a later binding gets
+/// `name_2`, `name_3`, ... until the name is free in this function. The first binding
+/// keeps the plain name, so code that never redeclares a name is unchanged.
+fn Lowerer.let_name(l: Lowerer, name: str) -> str {
+    if !l.let_name_taken(name.clone()) {
+        return name.clone()
+    }
+    let k = 2u64
+    let cand = name.clone()
+    cand.push("_")
+    cand.push_u64(k)
+    while l.let_name_taken(cand.clone()) {
+        k += 1u64
+        cand = name.clone()
+        cand.push("_")
+        cand.push_u64(k)
+    }
+    cand
 }
 
 fn Lowerer.global_param_index(l: Lowerer, name: str) -> Option<u32> {
@@ -2295,9 +2344,38 @@ fn Lowerer.lower_stmt(mut l: Lowerer, sid: StmtId, mut out: Vec<bgpu.ir.StmtId>)
                 }
                 .None => {}
             }
-            let local = l.new_local(name.clone(), final_ty, name_span)
+            let local = l.new_local(l.let_name(name.clone()), final_ty, name_span)
             l.add_var_sym(name.clone(), local, final_ty)
             l.add_stmt_to(bgpu.ir.StmtKind.Let { local, init: init_e }, span, mut out)
+        }
+        .LetTuple { names, init } => {
+            // A mismatch was already reported by the parser; declare nothing then.
+            if names.len() == init.len() {
+                // Every right side is lowered before any left name is declared, so
+                // `let (a, b) = (b, a)` reads the earlier `a` and `b` on both sides.
+                // Each side keeps the statements its lowering now emits (an `if`
+                // right side, say) queued ahead of its own declaration, so the
+                // right sides still run left to right.
+                let lowered = Vec.new<bgpu.ir.ExprId>()
+                let preps = Vec.new<Vec<bgpu.ir.StmtId>>()
+                for i in 0..init.len() {
+                    let prep = Vec.new<bgpu.ir.StmtId>()
+                    let e = l.lower_expr(init[i], .None, mut prep)
+                    lowered.push(e)
+                    preps.push(prep.clone())
+                }
+                for i in 0..names.len() {
+                    let one_prep = preps[i].clone()
+                    for s in one_prep {
+                        out.push(s)
+                    }
+                    let nm = names[i].clone()
+                    let ty_e = l.expr_ty(lowered[i])
+                    let local = l.new_local(l.let_name(nm.name.clone()), ty_e, nm.span)
+                    l.add_var_sym(nm.name.clone(), local, ty_e)
+                    l.add_stmt_to(bgpu.ir.StmtKind.Let { local, init: lowered[i] }, span, mut out)
+                }
+            }
         }
         .Assign { target, op, value } => {
             let tgt = l.lower_expr(target, .None, mut out)

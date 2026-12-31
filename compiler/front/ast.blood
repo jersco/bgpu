@@ -142,8 +142,16 @@ pub struct StmtNode {
     pub span: bgpu.ir.Span
 }
 
+/// One name on the left of a tuple `let`, with where it was written.
+pub struct LetName {
+    pub name: str
+    pub span: bgpu.ir.Span
+}
+
 pub enum StmtKind {
     Let { name: str, name_span: bgpu.ir.Span, ty: Option<TyId>, init: ExprId }
+    /// `let (a, b) = (x, y)`: `init` holds one expression per name, in order.
+    LetTuple { names: Vec<LetName>, init: Vec<ExprId> }
     Assign { target: ExprId, op: AssignOp, value: ExprId }
     Expr(ExprId)
     While { cond: ExprId, body: BlockId }

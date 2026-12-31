@@ -200,6 +200,7 @@ Pure Blood library with zero I/O (`caps: []`; tests use `test_caps: [.Fs, .Proce
 3. **Semantic Analyzer & Lowering (`sema.blood`, `lower.blood`)**:
    - Multi-pass resolution (supports arbitrary forward references for `const`, `struct`, `fn`).
    - Enforces the **GPU-legal Blood subset**: rejects heap types (`Vec`, `Map`, `str`), closures, traits/`dyn`, recursion, non-const fixed array lengths, runtime-sized arrays outside the last field of a storage struct, and non-32-bit atomics.
+   - `let` may redeclare a name already in scope — in the same block, in an inner block, over a parameter, or with another type. The later declaration is emitted under its own name (`n_2`, `n_3`, …, never used elsewhere in the function), its right side still reads the earlier binding, and uses after an inner block read the outer binding again. Tuple `let (a, b) = (x, y)` is supported only with a tuple written out on the right (one expression per name, any number of names); every right side is lowered before any left name is declared, so `let (a, b) = (b, a)` swaps. Any other right side is an error naming the allowed form.
    - Maps Blood types (`simd<f32, 2>` → `Vec(F32, 2)`, `simd<f32, 4>` → `Vec(F32, 4)`, `bgpu.Vec3` → `Vec(F32, 3)`, `FragOut.cut` → `Discard`, `match` → `Switch`, `for i in a..b` → structured `For`, `mut` params → `Param.by_ref = true`).
 4. **Typed Structured Shader IR (`ir.blood`)**:
    - `Module { types, structs, consts, globals, funcs, entries, exprs, stmts, blocks }`

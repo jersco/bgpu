@@ -662,6 +662,81 @@ fn Parser.parse_block(mut p: Parser) -> BlockId {
 fn Parser.parse_stmt(mut p: Parser) -> StmtOrTail {
     if p.at(.KwLet) {
         let lt = p.advance()
+        if p.at(.LParen) {
+            // Tuple `let (a, b) = (x, y)`: names and right sides are plain lists here;
+            // lowering works out every right side before declaring any of the names.
+            p.advance()
+            let names = Vec.new<LetName>()
+            while !p.at(.RParen) && !p.at(.Eof) {
+                if p.at(.Ident) {
+                    let nt = p.advance()
+                    names.push(LetName { name: p.text(nt), span: p.span_tok(nt) })
+                } else {
+                    let t = p.peek()
+                    let got = token_kind_name(t.kind)
+                    p.err(p.span_tok(t), "expected a variable name in tuple `let`, found `$got`")
+                    p.advance()
+                }
+                if p.eat(.Comma) {
+                    continue
+                }
+                break
+            }
+            p.expect(.RParen)
+            if names.len() == 0u64 {
+                p.err(p.span_tok(lt), "expected at least one variable name in tuple `let`, as `let (a, b) = (x, y)`")
+            }
+            if p.at(.Colon) {
+                let ct = p.advance()
+                p.err(p.span_tok(ct), "tuple `let` takes no type annotation; each name takes the type of its right-hand side")
+                let depth = 0u64
+                while !p.at(.Eof) && !p.at(.Semi) && !p.at(.RBrace) {
+                    if p.at(.Eq) && depth == 0u64 {
+                        break
+                    }
+                    if p.at(.LParen) || p.at(.LBracket) {
+                        depth += 1u64
+                    } else if p.at(.RParen) || p.at(.RBracket) {
+                        if depth > 0u64 {
+                            depth -= 1u64
+                        }
+                    }
+                    p.advance()
+                }
+            }
+            p.expect(.Eq)
+            let saved = p.allow_struct
+            p.allow_struct = true
+            let init = Vec.new<ExprId>()
+            let rhs_ok = true
+            if p.at(.LParen) {
+                p.advance()
+                while !p.at(.RParen) && !p.at(.Eof) {
+                    let e = p.parse_expr()
+                    init.push(e)
+                    if p.eat(.Comma) {
+                        continue
+                    }
+                    break
+                }
+                p.expect(.RParen)
+            } else {
+                rhs_ok = false
+                let rt = p.peek()
+                p.err(p.span_tok(rt), "tuple `let` needs a tuple on the right: write `let (a, b) = (x, y)` with one expression for each name")
+                let _e = p.parse_expr()
+            }
+            p.allow_struct = saved
+            p.eat(.Semi)
+            let span = join_spans(p.span_tok(lt), p.prev_span())
+            if rhs_ok && names.len() != init.len() {
+                let nnames = names.len()
+                let ninit = init.len()
+                p.err(span, "tuple `let` has $nnames names but $ninit right-hand expressions; write one expression for each name, as `let (a, b) = (x, y)`")
+            }
+            let sid = p.add_stmt(StmtKind.LetTuple { names, init }, span)
+            return .Stmt(sid)
+        }
         let name = ""
         let name_span = p.span_tok(p.peek())
         if p.at(.Ident) {
