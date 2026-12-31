@@ -543,30 +543,15 @@ fn glsl_convert(m: bgpu.ir.Module, f: bgpu.ir.Function, value: bgpu.ir.ExprId, f
     let fl = type_lane(m, from)
     let tl = type_lane(m, to)
     if fl == .F32 && tl == .U32 {
-        let width = type_vec_width(m, to)
-        if width <= 1u32 {
-            w.push("sh_f2u32(")
-            glsl_expr(m, f, value, mut w)
-            w.push(")")
-        } else {
-            w.push("${glsl_vec_type(.U32, width)}(")
-            w.push("sh_f2u32((")
-            glsl_expr(m, f, value, mut w)
-            w.push(").x), sh_f2u32((")
-            glsl_expr(m, f, value, mut w)
-            w.push(").y)")
-            if width >= 3u32 {
-                w.push(", sh_f2u32((")
-                glsl_expr(m, f, value, mut w)
-                w.push(").z)")
-            }
-            if width >= 4u32 {
-                w.push(", sh_f2u32((")
-                glsl_expr(m, f, value, mut w)
-                w.push(").w)")
-            }
-            w.push(")")
-        }
+        w.push("sh_f2u32(")
+        glsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    if fl == .F32 && tl == .I32 {
+        w.push("sh_f2i32(")
+        glsl_expr(m, f, value, mut w)
+        w.push(")")
         return
     }
     let _ = (from_k, to_k)
@@ -1311,7 +1296,42 @@ fn glsl_expr_lit(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
     }
 }
 
-fn glsl_smoothstep_helpers(mut w: Writer) {
+/// How many lanes the widest conversion of floats to `lane` in the module has: 0 for none.
+fn widest_float_to(m: bgpu.ir.Module, lane: bgpu.ir.Scalar) -> u32 {
+    let widest = 0u32
+    for e in m.exprs {
+        match e.kind {
+            .Convert { value: _, from, kind } => {
+                if kind == .Convert && from != e.ty && type_lane(m, from) == .F32 && type_lane(m, e.ty) == lane {
+                    let width = type_vec_width(m, e.ty)
+                    if width > widest { widest = width }
+                }
+            }
+            _ => {}
+        }
+    }
+    widest
+}
+
+/// `name` for whole vectors up to `widest` lanes, so that what is converted is written, and run, once.
+/// `head` stands before each: `inline ` on Metal. `to` and `from` are the vectors' names without their width.
+fn vector_conversions(name: str, head: str, to: str, from: str, widest: u32, mut w: Writer) {
+    let lanes = "xyzw"
+    let width = 2u32
+    while width <= widest {
+        w.push("${head}${to}${fmt_u32(width)} ${name}(${from}${fmt_u32(width)} x) { return ${to}${fmt_u32(width)}(")
+        let i = 0u32
+        while i < width {
+            if i > 0u32 { w.push(", ") }
+            w.push("${name}(x.${lanes[i.to_u64()..i.to_u64() + 1u64]})")
+            i += 1u32
+        }
+        w.push("); }\n")
+        width += 1u32
+    }
+}
+
+fn glsl_smoothstep_helpers(m: bgpu.ir.Module, mut w: Writer) {
     w.push("float sh_smoothstep(float e0, float e1, float x) {\n")
     w.push("    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);\n")
     w.push("    return t * t * (3.0 - 2.0 * t);\n}\n")
@@ -1326,7 +1346,18 @@ fn glsl_smoothstep_helpers(mut w: Writer) {
     w.push("uint sh_f2u32(float x) {\n")
     w.push("    if (!(x > 0.0)) { return 0u; }\n")
     w.push("    if (x >= 4294967296.0) { return 4294967295u; }\n")
-    w.push("    return uint(x);\n}\n\n")
+    w.push("    return uint(x);\n}\n")
+    vector_conversions("sh_f2u32", "", "uvec", "vec", widest_float_to(m, .U32), mut w)
+    let ints = widest_float_to(m, .I32)
+    if ints > 0u32 {
+        w.push("int sh_f2i32(float x) {\n")
+        w.push("    if (!(x == x)) { return 0; }\n")
+        w.push("    if (x <= -2147483648.0) { return -2147483647 - 1; }\n")
+        w.push("    if (x >= 2147483647.0) { return 2147483647; }\n")
+        w.push("    return int(x);\n}\n")
+        vector_conversions("sh_f2i32", "", "ivec", "vec", ints, mut w)
+    }
+    w.push("\n")
 }
 
 fn glsl_emit_function(m: bgpu.ir.Module, fi: u32, mut w: Writer) {
@@ -1835,6 +1866,34 @@ pub fn emit_glsl_with(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.Host
             }
         }
     }
+    // GLSL ES 3.00 has no noperspective interpolation qualifier: fail closed
+    // instead of silently interpolating the varying with perspective correction.
+    if stage == .Vertex || stage == .Fragment {
+        let ef = m.funcs[e.func.index.to_u64()]
+        match entry_varying_sid(m, e, ef) {
+            .Some(sid) => {
+                for fld in m.structs[sid.index.to_u64()].fields {
+                    if fld.interp is .Some(.NoPerspective) {
+                        diags.push(bgpu.ir.diag_err("GLSL ES 3.00 has no noperspective interpolation qualifier for varying `${fld.name}`; remove @interpolate(noperspective) or target a backend that supports it", fld.span))
+                        return ("", diags)
+                    }
+                }
+            }
+            .None => {}
+        }
+        for slot in e.io.inputs {
+            if slot.interp is .Some(.NoPerspective) {
+                diags.push(bgpu.ir.diag_err("GLSL ES 3.00 has no noperspective interpolation qualifier for varying `${slot.name}`; remove @interpolate(noperspective) or target a backend that supports it", e.span))
+                return ("", diags)
+            }
+        }
+        for slot in e.io.outputs {
+            if slot.interp is .Some(.NoPerspective) {
+                diags.push(bgpu.ir.diag_err("GLSL ES 3.00 has no noperspective interpolation qualifier for varying `${slot.name}`; remove @interpolate(noperspective) or target a backend that supports it", e.span))
+                return ("", diags)
+            }
+        }
+    }
     let suffix = stage_suffix(stage)
     let w = Writer.with_abi(abi)
     w.suffix = suffix.clone()
@@ -1866,7 +1925,7 @@ pub fn emit_glsl_with(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.Host
         glsl_frag_out_decls(m, e, f, mut w)
         w.push("\n")
     }
-    glsl_smoothstep_helpers(mut w)
+    glsl_smoothstep_helpers(m, mut w)
     let order = func_order(m, needs)
     for fi in order {
         glsl_emit_function(m, fi, mut w)

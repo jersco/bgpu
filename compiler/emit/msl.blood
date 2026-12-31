@@ -773,43 +773,16 @@ fn msl_convert(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.
     }
     let fl = type_lane(m, from)
     let tl = type_lane(m, to)
-    let width = type_vec_width(m, to)
     if fl == .F32 && tl == .U32 {
-        if width <= 1u32 {
-            w.push("sh_f2u32(")
-            msl_expr(m, plans, f, value, mut w)
-            w.push(")")
-        } else {
-            w.push("${msl_vec_type(.U32, width)}(")
-            let i = 0u32
-            while i < width {
-                if i > 0u32 { w.push(", ") }
-                w.push("sh_f2u32((")
-                msl_expr(m, plans, f, value, mut w)
-                w.push(").${msl_swz_char(i.to_u8())})")
-                i += 1u32
-            }
-            w.push(")")
-        }
+        w.push("sh_f2u32(")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
         return
     }
     if fl == .F32 && tl == .I32 {
-        if width <= 1u32 {
-            w.push("sh_f2i32(")
-            msl_expr(m, plans, f, value, mut w)
-            w.push(")")
-        } else {
-            w.push("${msl_vec_type(.I32, width)}(")
-            let i = 0u32
-            while i < width {
-                if i > 0u32 { w.push(", ") }
-                w.push("sh_f2i32((")
-                msl_expr(m, plans, f, value, mut w)
-                w.push(").${msl_swz_char(i.to_u8())})")
-                i += 1u32
-            }
-            w.push(")")
-        }
+        w.push("sh_f2i32(")
+        msl_expr(m, plans, f, value, mut w)
+        w.push(")")
         return
     }
     w.push(msl_type_name(m, to))
@@ -1214,13 +1187,27 @@ fn msl_assign(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.F
                         w.push(tmp)
                         if vw > 1u32 { w.push(".${ch}") }
                     } else if op == .Rem {
+                        // One lane at a time, with the right side taken once into ${tmp}.
                         w.push("= ")
-                        msl_render_rem(m, plans, f, base, value, tty, mut w)
+                        let lane = type_lane(m, tty)
+                        if lane == .F32 {
+                            w.push("metal::fmod(")
+                        } else if lane == .I32 {
+                            w.push("sh_imod(")
+                        } else {
+                            w.push("sh_umod(")
+                        }
+                        msl_expr(m, plans, f, base, mut w)
+                        w.push(".${ch}, ${tmp}")
+                        if vw > 1u32 { w.push(".${ch}") }
+                        w.push(")")
                     } else if op == .Shl || op == .Shr {
                         let mask = if type_lane(m, vty) == .U32 { "31u".clone() } else { "31".clone() }
-                        w.push(if op == .Shl { "= " } else { "= " })
+                        w.push("= ")
                         msl_expr(m, plans, f, base, mut w)
-                        w.push(".${ch} << (${tmp}.${ch} & ${mask})")
+                        if op == .Shl { w.push(".${ch} << (${tmp}") } else { w.push(".${ch} >> (${tmp}") }
+                        if vw > 1u32 { w.push(".${ch}") }
+                        w.push(" & ${mask})")
                     } else {
                         w.push(msl_assign_op_text(op))
                         w.push(" ")
@@ -1453,7 +1440,7 @@ fn msl_block(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, f: bgpu.ir.Fu
 
 // ── Top-level Emission ───────────────────────────────────────────────────────
 
-fn msl_smoothstep_and_helpers(mut w: Writer) {
+fn msl_smoothstep_and_helpers(m: bgpu.ir.Module, mut w: Writer) {
     w.push("#include <metal_stdlib>\n#include <simd/simd.h>\nusing namespace metal;\n\n")
     w.push("template <typename T>\ninline T sh_smoothstep(T e0, T e1, T x) {\n")
     w.push("    T t = metal::clamp((x - e0) / (e1 - e0), T(0.0), T(1.0));\n")
@@ -1462,6 +1449,8 @@ fn msl_smoothstep_and_helpers(mut w: Writer) {
     w.push("inline uint sh_umod(uint a, uint b) { return b == 0u ? 0u : a % b; }\n")
     w.push("inline uint sh_f2u32(float x) { return (x != x) ? 0u : (x <= 0.0) ? 0u : (x >= 4294967296.0) ? 4294967295u : uint(x); }\n")
     w.push("inline int sh_f2i32(float x) { return (x != x) ? 0 : (x <= -2147483648.0) ? (-2147483647 - 1) : (x >= 2147483647.0) ? 2147483647 : int(x); }\n")
+    vector_conversions("sh_f2u32", "inline ", "uint", "float", widest_float_to(m, .U32), mut w)
+    vector_conversions("sh_f2i32", "inline ", "int", "float", widest_float_to(m, .I32), mut w)
     w.push("inline uint sh_atomic_cas(device atomic_uint* p, uint cmp, uint val) { uint e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
     w.push("inline int sh_atomic_cas(device atomic_int* p, int cmp, int val) { int e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
     w.push("inline uint sh_atomic_cas(threadgroup atomic_uint* p, uint cmp, uint val) { uint e = cmp; atomic_compare_exchange_weak_explicit(p, &e, val, memory_order_relaxed, memory_order_relaxed); return e; }\n")
@@ -1927,7 +1916,7 @@ fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32,
                         if slot.builtin is .None {
                             if slot.location is .Some(loc) {
                                 let at = msl_type_name(m, slot.ty)
-                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), _ => "center_perspective".clone() }
+                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), .Some(.NoPerspective) => "center_no_perspective".clone(), _ => "center_perspective".clone() }
                                 w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
                             }
                         }
@@ -2086,7 +2075,7 @@ fn msl_emit_entry(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan>, ei: u32,
                         if slot.builtin is .None {
                             if slot.location is .Some(loc) {
                                 let at = msl_type_name(m, slot.ty)
-                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), _ => "center_perspective".clone() }
+                                let ia = match slot.interp { .Some(.Flat) => "flat".clone(), .Some(.NoPerspective) => "center_no_perspective".clone(), _ => "center_perspective".clone() }
                                 w.push("    ${at} _vs2fs_location${fmt_u32(loc)} [[user(loc${fmt_u32(loc)}), ${ia}]];\n")
                             }
                         }
@@ -2407,7 +2396,7 @@ pub fn emit_msl_planned_with(m: bgpu.ir.Module, plans: Vec<bgpu.ir.MslStructPlan
         for i in 0..needs.structs.len() { if n.structs[i] { needs.structs[i] = true } }
     }
     let w = Writer.with_abi(abi)
-    msl_smoothstep_and_helpers(mut w)
+    msl_smoothstep_and_helpers(m, mut w)
     msl_struct_defs(m, use_plans, needs, mut w)
     msl_const_defs(m, needs, mut w)
     let order = func_order(m, needs)

@@ -94,8 +94,11 @@ pub fn hlsl_type_name(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
         .Void => "void".clone()
         .Scalar(s) => hlsl_scalar_type(s)
         .Vec { lane, width } => hlsl_vec_type(lane, width.to_u32())
-        // HLSL matrix types are row-major spelled: IR Mat{cols,rows} -> float<rows>x<cols>.
-        .Mat { cols, rows, lane } => "${hlsl_scalar_type(lane)}${fmt_u32(rows.to_u32())}x${fmt_u32(cols.to_u32())}"
+        // Transposed spelling (naga-style): IR Mat{cols,rows} -> float<cols>x<rows>,
+        // so each HLSL row is one IR column. Indexing, constructors and buffer
+        // memory (row_major) then agree with the column-major targets, and
+        // mul() arguments are swapped to match.
+        .Mat { cols, rows, lane } => "${hlsl_scalar_type(lane)}${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}"
         .Array { elem, len } => {
             match len {
                 .Some(n) => "${hlsl_type_name(m, elem)}[${fmt_u32(n)}]"
@@ -145,7 +148,7 @@ pub fn hlsl_zero(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
             out
         }
         .Mat { cols, rows, lane } => {
-            let out = "${hlsl_scalar_type(lane)}${fmt_u32(rows.to_u32())}x${fmt_u32(cols.to_u32())}"
+            let out = "${hlsl_scalar_type(lane)}${fmt_u32(cols.to_u32())}x${fmt_u32(rows.to_u32())}"
             out.push("(")
             out.push(hlsl_scalar_zero(lane))
             out.push(")")
@@ -169,13 +172,31 @@ pub fn hlsl_zero(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> str {
         }
         .Struct(sid) => {
             let sd = m.structs[sid.index.to_u64()]
+            let (pad_words, tail_words) = hlsl_struct_pads(m, sid)
             let out = hlsl_escape_ident(sd.name.clone())
             out.push("(")
+            let first = true
             let i = 0u64
             while i < sd.fields.len() {
-                if i > 0u64 { out.push(", ") }
+                let nw = if i < pad_words.len() { pad_words[i] } else { 0u32 }
+                let pj = 0u32
+                while pj < nw {
+                    if !first { out.push(", ") }
+                    first = false
+                    out.push("0.0")
+                    pj += 1u32
+                }
+                if !first { out.push(", ") }
+                first = false
                 out.push(hlsl_zero(m, sd.fields[i].ty))
                 i += 1u64
+            }
+            let tj = 0u32
+            while tj < tail_words {
+                if !first { out.push(", ") }
+                first = false
+                out.push("0.0")
+                tj += 1u32
             }
             out.push(")")
             out
@@ -266,12 +287,30 @@ pub fn hlsl_const_value(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, cv: bgpu.ir.Const
                 _ => return "".clone(),
             }
             let sd = m.structs[sid.index.to_u64()]
+            let (pad_words, tail_words) = hlsl_struct_pads(m, sid)
             let out = "{"
+            let first = true
             let i = 0u64
             while i < items.len() && i < sd.fields.len() {
-                if i > 0u64 { out.push(", ") }
+                let nw = if i < pad_words.len() { pad_words[i] } else { 0u32 }
+                let pj = 0u32
+                while pj < nw {
+                    if !first { out.push(", ") }
+                    first = false
+                    out.push("0.0")
+                    pj += 1u32
+                }
+                if !first { out.push(", ") }
+                first = false
                 out.push(hlsl_const_value(m, sd.fields[i].ty, items[i]))
                 i += 1u64
+            }
+            let tj = 0u32
+            while tj < tail_words {
+                if !first { out.push(", ") }
+                first = false
+                out.push("0.0")
+                tj += 1u32
             }
             out.push("}")
             out
@@ -463,15 +502,239 @@ fn hlsl_collect_attr_locs(m: bgpu.ir.Module, e: bgpu.ir.EntryPoint, f: bgpu.ir.F
 
 // ── Module Scope: Structs, Consts & Globals ──────────────────────────────────
 
+/// Per-field explicit pad bytes (before each field) plus a tail pad, so an
+/// HLSL buffer struct lays its members out at exactly the canonical
+/// `layout.blood` offsets for the struct's rule.
+struct HlslPadPlan {
+    pads: Vec<u32>
+    tail: u32
+}
+
+/// From one column of a matrix to the next: a register in a cbuffer, and nothing between them in a structured buffer.
+fn hlsl_mat_row_stride(rows: u32, rule: bgpu.ir.LayoutRule) -> u32 {
+    match rule {
+        .Std140 | .WgslUniform => 16u32,
+        _ => 4u32 * rows,
+    }
+}
+
+fn hlsl_mat_align(rows: u32, rule: bgpu.ir.LayoutRule) -> u32 {
+    match rule {
+        .Std140 | .WgslUniform | .Packed => 16u32,
+        _ => if rows == 2u32 { 8u32 } else if rows >= 3u32 { 16u32 } else { 4u32 },
+    }
+}
+
+/// HLSL size/align of a type as emitted (buffer structs carry their own pads,
+/// so a nested struct occupies its canonical size).
+fn hlsl_type_layout(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, rule: bgpu.ir.LayoutRule, depth: u32) -> (u32, u32) {
+    if depth > 64u32 || ty.index.to_u64() >= m.types.len() { return (0u32, 1u32) }
+    match m.types[ty.index.to_u64()].kind {
+        .Void => (0u32, 1u32)
+        .Scalar(_) => (4u32, 4u32)
+        .Atomic(_) => (4u32, 4u32)
+        .Vec { width, .. } => {
+            let wdt = width.to_u32()
+            let al = if wdt == 2u32 { 8u32 } else if wdt >= 3u32 { 16u32 } else { 4u32 }
+            (4u32 * wdt, al)
+        }
+        .Mat { cols, rows, .. } => {
+            let c = cols.to_u32()
+            let r = rows.to_u32()
+            // What comes after may begin in what the last column leaves free of its register.
+            (if c == 0u32 { 0u32 } else { hlsl_mat_row_stride(r, rule) * (c - 1u32) + 4u32 * r }, hlsl_mat_align(r, rule))
+        }
+        .Array { elem, len } => {
+            let (es, ea) = hlsl_type_layout(m, elem, rule, depth + 1u32)
+            let stride = match rule {
+                .Std140 | .WgslUniform => bgpu.check.sh_align_up(es, 16u32),
+                _ => es,
+            }
+            let al = match rule {
+                .Std140 | .WgslUniform => stride,
+                _ => ea,
+            }
+            let n = match len { .Some(v) => v, .None => 0u32 }
+            // The last element is not filled up: a cbuffer puts what comes next right behind it.
+            (if n == 0u32 { 0u32 } else { stride * (n - 1u32) + es }, al)
+        }
+        .Struct(sid) => {
+            if sid.index.to_u64() >= m.structs.len() { return (0u32, 1u32) }
+            let (lay, _) = bgpu.check.compute_layout(m, sid, m.structs[sid.index.to_u64()].rule)
+            let al = match rule {
+                .Std140 | .WgslUniform => if lay.align < 16u32 { 16u32 } else { lay.align },
+                _ => lay.align,
+            }
+            (lay.size, al)
+        }
+        .Texture { .. } | .Sampler { .. } => (0u32, 1u32)
+    }
+}
+
+fn hlsl_interior_ok(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, rule: bgpu.ir.LayoutRule, canon_size: u32, depth: u32) -> bool {
+    if depth > 32u32 || ty.index.to_u64() >= m.types.len() { return true }
+    match m.types[ty.index.to_u64()].kind {
+        .Array { elem, len } => {
+            match len {
+                .Some(n) => {
+                    if n == 0u32 { return true }
+                    let (es, _) = hlsl_type_layout(m, elem, rule, depth + 1u32)
+                    let stride_h = match rule {
+                        .Std140 | .WgslUniform => bgpu.check.sh_align_up(es, 16u32),
+                        _ => es,
+                    }
+                    if canon_size % n != 0u32 { return false }
+                    if canon_size / n != stride_h { return false }
+                    hlsl_interior_ok(m, elem, rule, stride_h, depth + 1u32)
+                }
+                .None => true,
+            }
+        }
+        .Mat { cols, rows, .. } => {
+            let c = cols.to_u32()
+            if c == 0u32 { return true }
+            if canon_size % c != 0u32 { return false }
+            canon_size / c == hlsl_mat_row_stride(rows.to_u32(), rule)
+        }
+        _ => true,
+    }
+}
+
+fn hlsl_collect_buffer_struct(m: bgpu.ir.Module, ty: bgpu.ir.TypeId, mut set: Vec<bool>, depth: u32) {
+    if depth > 64u32 || ty.index.to_u64() >= m.types.len() { return }
+    match m.types[ty.index.to_u64()].kind {
+        .Struct(sid) => {
+            if sid.index.to_u64() >= m.structs.len() || set[sid.index.to_u64()] { return }
+            set[sid.index.to_u64()] = true
+            for f in m.structs[sid.index.to_u64()].fields {
+                hlsl_collect_buffer_struct(m, f.ty, mut set, depth + 1u32)
+            }
+        }
+        .Array { elem, len: _ } => hlsl_collect_buffer_struct(m, elem, mut set, depth + 1u32),
+        _ => {}
+    }
+}
+
+/// Structs reachable from uniform/storage globals (transitively), i.e. the
+/// structs whose definitions HLSL packs into buffers.
+fn hlsl_buffer_struct_set(m: bgpu.ir.Module) -> Vec<bool> {
+    let set = Vec.filled<bool>(m.structs.len(), false)
+    for g in m.globals {
+        if g.space == .Uniform || g.space == .Storage {
+            hlsl_collect_buffer_struct(m, g.ty, mut set, 0u32)
+        }
+    }
+    set
+}
+
+fn hlsl_pad_plan(m: bgpu.ir.Module, sid: bgpu.ir.StructId) -> (HlslPadPlan, Vec<bgpu.ir.Diagnostic>) {
+    let diags = Vec.new<bgpu.ir.Diagnostic>()
+    if sid.index.to_u64() >= m.structs.len() {
+        return (HlslPadPlan { pads: [], tail: 0u32 }, diags)
+    }
+    let sd = m.structs[sid.index.to_u64()]
+    let (canon, cdiags) = bgpu.check.compute_layout(m, sid, sd.rule)
+    for d in cdiags {
+        if d.severity == .Error { diags.push(d.clone()) }
+    }
+    let pads = Vec.filled<u32>(sd.fields.len(), 0u32)
+    if canon.fields.len() != sd.fields.len() {
+        diags.push(bgpu.ir.diag_err("struct `${sd.name}` cannot be laid out in HLSL: canonical layout has ${canon.fields.len()} fields but the struct has ${sd.fields.len()}", sd.span))
+        return (HlslPadPlan { pads, tail: 0u32 }, diags)
+    }
+    let pos = 0u32
+    let i = 0u64
+    while i < sd.fields.len() {
+        let f = sd.fields[i].clone()
+        let cf = canon.fields[i]
+        let (hsize, halign) = hlsl_type_layout(m, f.ty, sd.rule, 0u32)
+        if !hlsl_interior_ok(m, f.ty, sd.rule, cf.size, 0u32) {
+            diags.push(bgpu.ir.diag_err("field `${f.name}` of `${sd.name}`: canonical array/matrix stride cannot be laid out in HLSL buffer packing", f.span))
+        }
+        if cf.offset < pos || cf.offset % halign != 0u32 || (cf.offset - pos) % 4u32 != 0u32 || hsize > cf.size {
+            diags.push(bgpu.ir.diag_err("field `${f.name}` of `${sd.name}`: canonical offset ${cf.offset} cannot be laid out in HLSL (previous field ends at $pos, HLSL alignment $halign, canonical size ${cf.size})", f.span))
+        } else {
+            pads[i] = cf.offset - pos
+        }
+        if cf.offset + hsize > pos { pos = cf.offset + hsize }
+        i += 1u64
+    }
+    let tail = 0u32
+    if pos > canon.size {
+        diags.push(bgpu.ir.diag_err("struct `${sd.name}` cannot be laid out in HLSL: fields end at $pos past the canonical size ${canon.size}", sd.span))
+    } else if (canon.size - pos) % 4u32 != 0u32 {
+        diags.push(bgpu.ir.diag_err("struct `${sd.name}` cannot be laid out in HLSL: canonical size ${canon.size} is not a multiple of 4 past offset $pos", sd.span))
+    } else {
+        tail = canon.size - pos
+    }
+    (HlslPadPlan { pads, tail }, diags)
+}
+
+/// Pad words (4-byte scalar pads) before each field plus tail pad words, for
+/// buffer structs only; every other struct gets none.
+fn hlsl_struct_pads(m: bgpu.ir.Module, sid: bgpu.ir.StructId) -> (Vec<u32>, u32) {
+    if sid.index.to_u64() >= m.structs.len() { return (Vec.new<u32>(), 0u32) }
+    let n = m.structs[sid.index.to_u64()].fields.len()
+    if !hlsl_buffer_struct_set(m)[sid.index.to_u64()] {
+        return (Vec.filled<u32>(n, 0u32), 0u32)
+    }
+    let (plan, _) = hlsl_pad_plan(m, sid)
+    let words = Vec.new<u32>()
+    for p in plan.pads { words.push(p / 4u32) }
+    while words.len() < n { words.push(0u32) }
+    (words, plan.tail / 4u32)
+}
+
+fn hlsl_ty_is_mat_or_array_of_mat(m: bgpu.ir.Module, ty: bgpu.ir.TypeId) -> bool {
+    let t = ty
+    let depth = 0u32
+    while depth < 64u32 {
+        if t.index.to_u64() >= m.types.len() { return false }
+        match m.types[t.index.to_u64()].kind {
+            .Mat { cols: _, rows: _, lane: _ } => return true,
+            .Array { elem, len: _ } => { t = elem }
+            _ => return false,
+        }
+        depth += 1u32
+    }
+    false
+}
+
 fn hlsl_struct_defs(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
+    let bufset = hlsl_buffer_struct_set(m)
     for i in 0..m.structs.len() {
         if !needs.structs[i] { continue }
-        let sd = m.structs[i]
+        let sd = m.structs[i].clone()
+        let sid = bgpu.ir.StructId { index: i.to_u32() }
+        let is_buf = bufset[i]
+        let (pad_words, tail_words) = if is_buf {
+            hlsl_struct_pads(m, sid)
+        } else {
+            (Vec.filled<u32>(sd.fields.len(), 0u32), 0u32)
+        }
         w.push("struct ${hlsl_escape_ident(sd.name.clone())} {\n")
-        for fld in sd.fields {
+        let padk = 0u32
+        let fi = 0u64
+        while fi < sd.fields.len() {
+            let fld = sd.fields[fi].clone()
+            let nw = if fi < pad_words.len() { pad_words[fi] } else { 0u32 }
+            let pj = 0u32
+            while pj < nw {
+                w.push("    float _pad${fmt_u32(padk)};\n")
+                padk += 1u32
+                pj += 1u32
+            }
             w.push("    ")
+            if is_buf && hlsl_ty_is_mat_or_array_of_mat(m, fld.ty) { w.push("row_major ") }
             w.push(hlsl_decl(m, fld.ty, hlsl_escape_ident(fld.name.clone())))
             w.push(";\n")
+            fi += 1u64
+        }
+        let tj = 0u32
+        while tj < tail_words {
+            w.push("    float _pad${fmt_u32(padk)};\n")
+            padk += 1u32
+            tj += 1u32
         }
         w.push("};\n\n")
     }
@@ -540,9 +803,9 @@ fn hlsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
             let rhs_ty = m.exprs[rhs.index.to_u64()].ty
             if op == .Mul && hlsl_is_mat_mul(m, lhs_ty, rhs_ty) {
                 w.push("mul(")
-                hlsl_expr_const(m, lhs, mut w)
-                w.push(", ")
                 hlsl_expr_const(m, rhs, mut w)
+                w.push(", ")
+                hlsl_expr_const(m, lhs, mut w)
                 w.push(")")
                 return
             }
@@ -574,7 +837,7 @@ fn hlsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
         }
         .Construct { kind, args } => {
             match kind {
-                .Vector | .Matrix => {
+                .Vector => {
                     w.push(hlsl_type_name(m, ex.ty))
                     w.push("(")
                     let i = 0u64
@@ -584,6 +847,70 @@ fn hlsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
                         i += 1u64
                     }
                     w.push(")")
+                }
+                .Matrix => {
+                    let (mcols, mrows, mlane) = match m.types[ex.ty.index.to_u64()].kind {
+                        .Mat { cols, rows, lane } => (cols.to_u32(), rows.to_u32(), lane),
+                        _ => (0u32, 0u32, bgpu.ir.Scalar.F32),
+                    }
+                    let all_cols = args.len() == mcols.to_u64() && mcols > 0u32
+                    let total = 0u64
+                    let ai = 0u64
+                    while ai < args.len() {
+                        let aw = hlsl_ty_vec_width(m, m.exprs[args[ai].index.to_u64()].ty)
+                        if aw != mrows { all_cols = false }
+                        total += aw.to_u64()
+                        ai += 1u64
+                    }
+                    if mcols > 0u32 && !all_cols && total == (mcols * mrows).to_u64() {
+                        w.push(hlsl_type_name(m, ex.ty))
+                        w.push("(")
+                        let lane_pos = 0u32
+                        let first_col = true
+                        let gi = 0u64
+                        while gi < args.len() {
+                            let a = args[gi]
+                            let aw = hlsl_ty_vec_width(m, m.exprs[a.index.to_u64()].ty)
+                            let lanes = if aw <= 1u32 { 1u32 } else { aw }
+                            let lj = 0u32
+                            while lj < lanes {
+                                if lane_pos == 0u32 {
+                                    if !first_col { w.push(", ") }
+                                    first_col = false
+                                    w.push(hlsl_vec_type(mlane, mrows))
+                                    w.push("(")
+                                } else {
+                                    w.push(", ")
+                                }
+                                if aw <= 1u32 {
+                                    hlsl_expr_const(m, a, mut w)
+                                } else {
+                                    w.push("(")
+                                    hlsl_expr_const(m, a, mut w)
+                                    w.push(").")
+                                    w.push(hlsl_lane_char(lj))
+                                }
+                                lane_pos += 1u32
+                                if lane_pos == mrows {
+                                    w.push(")")
+                                    lane_pos = 0u32
+                                }
+                                lj += 1u32
+                            }
+                            gi += 1u64
+                        }
+                        w.push(")")
+                    } else {
+                        w.push(hlsl_type_name(m, ex.ty))
+                        w.push("(")
+                        let i = 0u64
+                        while i < args.len() {
+                            if i > 0u64 { w.push(", ") }
+                            hlsl_expr_const(m, args[i], mut w)
+                            i += 1u64
+                        }
+                        w.push(")")
+                    }
                 }
                 .Array => {
                     w.push("{")
@@ -596,13 +923,31 @@ fn hlsl_expr_const(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut w: Writer) {
                     w.push("}")
                 }
                 .Struct(sid) => {
+                    let (pad_words, tail_words) = hlsl_struct_pads(m, sid)
                     w.push(hlsl_escape_ident(m.structs[sid.index.to_u64()].name.clone()))
                     w.push("(")
+                    let first = true
                     let i = 0u64
                     while i < args.len() {
-                        if i > 0u64 { w.push(", ") }
+                        let nw = if i < pad_words.len() { pad_words[i] } else { 0u32 }
+                        let pj = 0u32
+                        while pj < nw {
+                            if !first { w.push(", ") }
+                            first = false
+                            w.push("0.0")
+                            pj += 1u32
+                        }
+                        if !first { w.push(", ") }
+                        first = false
                         hlsl_expr_const(m, args[i], mut w)
                         i += 1u64
+                    }
+                    let tj = 0u32
+                    while tj < tail_words {
+                        if !first { w.push(", ") }
+                        first = false
+                        w.push("0.0")
+                        tj += 1u32
                     }
                     w.push(")")
                 }
@@ -621,7 +966,8 @@ fn hlsl_globals(m: bgpu.ir.Module, needs: bgpu.ir.Needs, mut w: Writer) {
         let name = hlsl_escape_ident(g.name.clone())
         let b = hlsl_binding_of(g, i.to_u32())
         let decl = hlsl_decl(m, g.ty, name.clone())
-        w.push("cbuffer ${name}_cb : register(b${fmt_u32(b.binding)}, space${fmt_u32(b.group)}) { ${decl}; };\n")
+        let rm = if hlsl_ty_is_mat_or_array_of_mat(m, g.ty) { "row_major " } else { "" }
+        w.push("cbuffer ${name}_cb : register(b${fmt_u32(b.binding)}, space${fmt_u32(b.group)}) { ${rm}${decl}; };\n")
     }
     // Storage: StructuredBuffer<Elem> (t) for read, RWStructuredBuffer<Elem> (u) for read_write.
     for i in 0..m.globals.len() {
@@ -728,6 +1074,18 @@ fn hlsl_needs_f2u(m: bgpu.ir.Module) -> bool {
     false
 }
 
+fn hlsl_needs_f2i(m: bgpu.ir.Module) -> bool {
+    for e in m.exprs {
+        match e.kind {
+            .Convert { value: _, from, kind } => {
+                if kind == .Convert && from != e.ty && hlsl_ty_lane(m, from) == .F32 && hlsl_ty_lane(m, e.ty) == .I32 { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn hlsl_needs_default_sampler(m: bgpu.ir.Module) -> bool {
     for e in m.exprs {
         match e.kind {
@@ -768,6 +1126,18 @@ fn hlsl_f2u_helpers(mut w: Writer) {
     w.push("uint2 sh_f2u32(float2 x) { return uint2(sh_f2u32(x.x), sh_f2u32(x.y)); }\n")
     w.push("uint3 sh_f2u32(float3 x) { return uint3(sh_f2u32(x.x), sh_f2u32(x.y), sh_f2u32(x.z)); }\n")
     w.push("uint4 sh_f2u32(float4 x) { return uint4(sh_f2u32(x.x), sh_f2u32(x.y), sh_f2u32(x.z), sh_f2u32(x.w)); }\n")
+    w.push("\n")
+}
+
+fn hlsl_f2i_helpers(mut w: Writer) {
+    w.push("int sh_f2i32(float x) {\n")
+    w.push("    if (!(x == x)) { return 0; }\n")
+    w.push("    if (x <= -2147483648.0) { return -2147483647 - 1; }\n")
+    w.push("    if (x >= 2147483647.0) { return 2147483647; }\n")
+    w.push("    return int(x);\n}\n")
+    w.push("int2 sh_f2i32(float2 x) { return int2(sh_f2i32(x.x), sh_f2i32(x.y)); }\n")
+    w.push("int3 sh_f2i32(float3 x) { return int3(sh_f2i32(x.x), sh_f2i32(x.y), sh_f2i32(x.z)); }\n")
+    w.push("int4 sh_f2i32(float4 x) { return int4(sh_f2i32(x.x), sh_f2i32(x.y), sh_f2i32(x.z), sh_f2i32(x.w)); }\n")
     w.push("\n")
 }
 
@@ -814,11 +1184,33 @@ fn hlsl_texdim_helpers(mut w: Writer) {
 fn hlsl_prelude_helpers(m: bgpu.ir.Module, mut w: Writer) {
     if hlsl_has_intrinsic(m, .Smoothstep) { hlsl_smoothstep_helpers(mut w) }
     if hlsl_needs_f2u(m) { hlsl_f2u_helpers(mut w) }
+    if hlsl_needs_f2i(m) { hlsl_f2i_helpers(mut w) }
     if hlsl_has_atomic_intrinsic(m) { hlsl_atomic_helpers(mut w) }
     if hlsl_has_intrinsic(m, .TextureDimensions) { hlsl_texdim_helpers(mut w) }
 }
 
 // ── Expressions ──────────────────────────────────────────────────────────────
+
+fn hlsl_lane_char(i: u32) -> str {
+    match i {
+        0u32 => "x".clone()
+        1u32 => "y".clone()
+        2u32 => "z".clone()
+        _ => "w".clone(),
+    }
+}
+
+/// One lane of a (possibly scalar) select operand: scalars splat to every lane.
+fn hlsl_lane_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, ty: bgpu.ir.TypeId, i: u32, mut w: Writer) {
+    if hlsl_ty_vec_width(m, ty) <= 1u32 {
+        hlsl_expr(m, f, e, mut w)
+    } else {
+        w.push("(")
+        hlsl_expr(m, f, e, mut w)
+        w.push(").")
+        w.push(hlsl_lane_char(i))
+    }
+}
 
 fn hlsl_swizzle_chars(parts: Vec<u8>) -> str {
     let out = ""
@@ -915,13 +1307,28 @@ pub fn hlsl_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut 
         .Binary { op, lhs, rhs } => hlsl_binary(m, f, op, lhs, rhs, ex.ty, mut w),
         .Select { cond, accept, reject } => {
             let cty = m.exprs[cond.index.to_u64()].ty
-            if hlsl_ty_is_vec(m, cty) && hlsl_ty_lane(m, ex.ty) == .F32 {
-                w.push("lerp(")
-                hlsl_expr(m, f, reject, mut w)
-                w.push(", ")
-                hlsl_expr(m, f, accept, mut w)
-                w.push(", ")
-                hlsl_expr(m, f, cond, mut w)
+            if hlsl_ty_is_vec(m, cty) && hlsl_ty_vec_width(m, cty) > 1u32 {
+                // Per-lane choice: lerp(reject, accept, cond) would spread a
+                // NaN or infinity from the unchosen side into the result.
+                let ew = hlsl_ty_vec_width(m, ex.ty)
+                let aty = m.exprs[accept.index.to_u64()].ty
+                let rty = m.exprs[reject.index.to_u64()].ty
+                w.push(hlsl_type_name(m, ex.ty))
+                w.push("(")
+                let i = 0u32
+                while i < ew {
+                    if i > 0u32 { w.push(", ") }
+                    w.push("(")
+                    hlsl_expr(m, f, cond, mut w)
+                    w.push(").")
+                    w.push(hlsl_lane_char(i))
+                    w.push(" ? ")
+                    hlsl_lane_expr(m, f, accept, aty, i, mut w)
+                    w.push(" : ")
+                    hlsl_lane_expr(m, f, reject, rty, i, mut w)
+                    w.push(")")
+                    i += 1u32
+                }
                 w.push(")")
             } else {
                 w.push("(")
@@ -940,12 +1347,13 @@ pub fn hlsl_expr(m: bgpu.ir.Module, f: bgpu.ir.Function, e: bgpu.ir.ExprId, mut 
 fn hlsl_binary(m: bgpu.ir.Module, f: bgpu.ir.Function, op: bgpu.ir.BinOp, lhs: bgpu.ir.ExprId, rhs: bgpu.ir.ExprId, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     let lhs_ty = m.exprs[lhs.index.to_u64()].ty
     let rhs_ty = m.exprs[rhs.index.to_u64()].ty
-    // HLSL rule: `*` is component-wise; matrix products must use mul().
+    // HLSL rule: `*` is component-wise; matrix products must use mul(). The
+    // HLSL matrix value is the IR transpose, so mul() arguments swap.
     if op == .Mul && hlsl_is_mat_mul(m, lhs_ty, rhs_ty) {
         w.push("mul(")
-        hlsl_expr(m, f, lhs, mut w)
-        w.push(", ")
         hlsl_expr(m, f, rhs, mut w)
+        w.push(", ")
+        hlsl_expr(m, f, lhs, mut w)
         w.push(")")
         let _ = result_ty
         return
@@ -1020,34 +1428,19 @@ fn hlsl_convert(m: bgpu.ir.Module, f: bgpu.ir.Function, value: bgpu.ir.ExprId, f
         w.push(")")
         return
     }
-    // Saturating float -> uint conversion to match the canonical semantics.
+    // Saturating float -> uint/int conversion to match the canonical semantics.
     let fl = hlsl_ty_lane(m, from)
     let tl = hlsl_ty_lane(m, to)
     if fl == .F32 && tl == .U32 {
-        let width = hlsl_ty_vec_width(m, to)
-        if width <= 1u32 {
-            w.push("sh_f2u32(")
-            hlsl_expr(m, f, value, mut w)
-            w.push(")")
-        } else {
-            w.push("${hlsl_vec_type(.U32, width)}(")
-            w.push("sh_f2u32((")
-            hlsl_expr(m, f, value, mut w)
-            w.push(").x), sh_f2u32((")
-            hlsl_expr(m, f, value, mut w)
-            w.push(").y)")
-            if width >= 3u32 {
-                w.push(", sh_f2u32((")
-                hlsl_expr(m, f, value, mut w)
-                w.push(").z)")
-            }
-            if width >= 4u32 {
-                w.push(", sh_f2u32((")
-                hlsl_expr(m, f, value, mut w)
-                w.push(").w)")
-            }
-            w.push(")")
-        }
+        w.push("sh_f2u32(")
+        hlsl_expr(m, f, value, mut w)
+        w.push(")")
+        return
+    }
+    if fl == .F32 && tl == .I32 {
+        w.push("sh_f2i32(")
+        hlsl_expr(m, f, value, mut w)
+        w.push(")")
         return
     }
     if hlsl_ty_is_array(m, to) {
@@ -1062,14 +1455,81 @@ fn hlsl_convert(m: bgpu.ir.Module, f: bgpu.ir.Function, value: bgpu.ir.ExprId, f
 
 fn hlsl_construct(m: bgpu.ir.Module, f: bgpu.ir.Function, kind: bgpu.ir.ConstructKind, args: Vec<bgpu.ir.ExprId>, result_ty: bgpu.ir.TypeId, mut w: Writer) {
     match kind {
-        .Vector | .Matrix => {
+        .Vector => {
             // `float3(x)` is no HLSL: a cast says one number for every lane.
-            if kind == .Vector && args.len() == 1u64 {
+            if args.len() == 1u64 {
                 w.push("((")
                 w.push(hlsl_type_name(m, result_ty))
                 w.push(")(")
                 hlsl_expr(m, f, args[0u64], mut w)
                 w.push("))")
+                return
+            }
+            w.push(hlsl_type_name(m, result_ty))
+            w.push("(")
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 { w.push(", ") }
+                hlsl_expr(m, f, args[i], mut w)
+                i += 1u64
+            }
+            w.push(")")
+        }
+        .Matrix => {
+            let (mcols, mrows, mlane) = match m.types[result_ty.index.to_u64()].kind {
+                .Mat { cols, rows, lane } => (cols.to_u32(), rows.to_u32(), lane),
+                _ => (0u32, 0u32, bgpu.ir.Scalar.F32),
+            }
+            let all_cols = args.len() == mcols.to_u64() && mcols > 0u32
+            let total = 0u64
+            let ai = 0u64
+            while ai < args.len() {
+                let aw = hlsl_ty_vec_width(m, m.exprs[args[ai].index.to_u64()].ty)
+                if aw != mrows { all_cols = false }
+                total += aw.to_u64()
+                ai += 1u64
+            }
+            if mcols > 0u32 && !all_cols && total == (mcols * mrows).to_u64() {
+                // Plain numbers fill the matrix column by column; group them
+                // into column vectors, which are the HLSL constructor rows
+                // under the transposed spelling.
+                w.push(hlsl_type_name(m, result_ty))
+                w.push("(")
+                let lane_pos = 0u32
+                let first_col = true
+                let gi = 0u64
+                while gi < args.len() {
+                    let a = args[gi]
+                    let aw = hlsl_ty_vec_width(m, m.exprs[a.index.to_u64()].ty)
+                    let lanes = if aw <= 1u32 { 1u32 } else { aw }
+                    let lj = 0u32
+                    while lj < lanes {
+                        if lane_pos == 0u32 {
+                            if !first_col { w.push(", ") }
+                            first_col = false
+                            w.push(hlsl_vec_type(mlane, mrows))
+                            w.push("(")
+                        } else {
+                            w.push(", ")
+                        }
+                        if aw <= 1u32 {
+                            hlsl_expr(m, f, a, mut w)
+                        } else {
+                            w.push("(")
+                            hlsl_expr(m, f, a, mut w)
+                            w.push(").")
+                            w.push(hlsl_lane_char(lj))
+                        }
+                        lane_pos += 1u32
+                        if lane_pos == mrows {
+                            w.push(")")
+                            lane_pos = 0u32
+                        }
+                        lj += 1u32
+                    }
+                    gi += 1u64
+                }
+                w.push(")")
                 return
             }
             w.push(hlsl_type_name(m, result_ty))
@@ -1093,13 +1553,31 @@ fn hlsl_construct(m: bgpu.ir.Module, f: bgpu.ir.Function, kind: bgpu.ir.Construc
             w.push("}")
         }
         .Struct(sid) => {
+            let (pad_words, tail_words) = hlsl_struct_pads(m, sid)
             w.push(hlsl_escape_ident(m.structs[sid.index.to_u64()].name.clone()))
             w.push("(")
+            let first = true
             let i = 0u64
             while i < args.len() {
-                if i > 0u64 { w.push(", ") }
+                let nw = if i < pad_words.len() { pad_words[i] } else { 0u32 }
+                let pj = 0u32
+                while pj < nw {
+                    if !first { w.push(", ") }
+                    first = false
+                    w.push("0.0")
+                    pj += 1u32
+                }
+                if !first { w.push(", ") }
+                first = false
                 hlsl_expr(m, f, args[i], mut w)
                 i += 1u64
+            }
+            let tj = 0u32
+            while tj < tail_words {
+                if !first { w.push(", ") }
+                first = false
+                w.push("0.0")
+                tj += 1u32
             }
             w.push(")")
         }
@@ -1509,9 +1987,9 @@ fn hlsl_assign(m: bgpu.ir.Module, f: bgpu.ir.Function, target: bgpu.ir.ExprId, o
     if op == .Mul && hlsl_is_mat_mul(m, tty, vty) {
         hlsl_expr(m, f, target, mut w)
         w.push(" = mul(")
-        hlsl_expr(m, f, target, mut w)
-        w.push(", ")
         hlsl_expr(m, f, value, mut w)
+        w.push(", ")
+        hlsl_expr(m, f, target, mut w)
         w.push(")")
         return
     }
@@ -2417,6 +2895,25 @@ pub fn emit_hlsl(m: bgpu.ir.Module, stage: bgpu.ir.Stage, abi: bgpu.ir.HostAbi) 
     }
     let e = m.entries[ei.to_u64()]
     let needs = compute_reachable(m, e.func)
+    // Buffer structs must lay out at the canonical layout.blood offsets under
+    // HLSL packing (with explicit scalar pads); anything that cannot be laid
+    // out so fails closed instead of silently shifting members.
+    let bufset = hlsl_buffer_struct_set(m)
+    let si = 0u64
+    while si < m.structs.len() {
+        if needs.structs[si] && bufset[si] {
+            let (_, pdiags) = hlsl_pad_plan(m, bgpu.ir.StructId { index: si.to_u32() })
+            for d in pdiags { diags.push(d.clone()) }
+        }
+        si += 1u64
+    }
+    let has_err = false
+    let dj = 0u64
+    while dj < diags.len() {
+        if diags[dj].severity == .Error { has_err = true }
+        dj += 1u64
+    }
+    if has_err { return ("", diags) }
     let w = Writer.new()
     w.push("// HLSL Shader Model 6.0 generated by bgpu.\n")
     w.push("// Entry: ${hlsl_entry_name(stage)}.\n\n")

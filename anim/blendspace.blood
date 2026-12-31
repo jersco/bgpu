@@ -11,8 +11,22 @@ pub struct BlendSpace1D<P: Blend + Copy> {
 }
 
 /// Builds a 1D blend space from equal-length point / pose arrays.
+///
+/// A space needs at least one point (and its pose): with none there is no pose
+/// sampling could ever return. Existing callers use `new` bare, so it keeps
+/// its signature and guards the precondition at construction — an empty or
+/// mismatched space fails here instead of trapping later inside sampling.
+/// Callers that can handle absence should use [[BlendSpace1D.try_new]].
 pub fn BlendSpace1D.new<P: Blend + Copy>(points: Vec<f32>, poses: Vec<P>) -> BlendSpace1D<P> {
+    assert points.len() > 0u64 && points.len() == poses.len()
     BlendSpace1D { points: points.clone(), poses: poses.clone() }
+}
+
+/// Builds a 1D blend space, returning `.None` for an empty or mismatched
+/// point/pose pair instead of trapping.
+pub fn BlendSpace1D.try_new<P: Blend + Copy>(points: Vec<f32>, poses: Vec<P>) -> Option<BlendSpace1D<P>> {
+    if points.len() == 0u64 || points.len() != poses.len() { return .None }
+    .Some(BlendSpace1D { points: points.clone(), poses: poses.clone() })
 }
 
 /// Samples the blend space at `x`: finds the bracketing points and blends
@@ -21,6 +35,7 @@ pub fn BlendSpace1D.sample1d<P: Blend + Copy>(bs: BlendSpace1D<P>, x: f32) -> P 
     let np = bs.points.len()
     let nq = bs.poses.len()
     let n = if np < nq { np } else { nq }
+    assert n > 0u64
     if n <= 1u64 { return bs.poses[0] }
     if x <= bs.points[0] { return bs.poses[0] }
     if x >= bs.points[n - 1u64] { return bs.poses[n - 1u64] }
@@ -48,14 +63,27 @@ pub struct BlendSpace2D<P: Blend + Copy> {
 }
 
 /// Builds a 2D blend space from the axis arrays and row-major pose grid.
+///
+/// Like [[BlendSpace1D.new]], the signature stays bare for existing callers
+/// and the precondition (both axes non-empty, one pose per grid cell) is
+/// guarded at construction; [[BlendSpace2D.try_new]] is the fallible form.
 pub fn BlendSpace2D.new<P: Blend + Copy>(xs: Vec<f32>, ys: Vec<f32>, grid: Vec<P>) -> BlendSpace2D<P> {
+    assert xs.len() > 0u64 && ys.len() > 0u64 && grid.len() == xs.len() * ys.len()
     BlendSpace2D { xs: xs.clone(), ys: ys.clone(), grid: grid.clone() }
+}
+
+/// Builds a 2D blend space, returning `.None` for an empty axis or a grid
+/// whose length is not `xs.len() * ys.len()` instead of trapping.
+pub fn BlendSpace2D.try_new<P: Blend + Copy>(xs: Vec<f32>, ys: Vec<f32>, grid: Vec<P>) -> Option<BlendSpace2D<P>> {
+    if xs.len() == 0u64 || ys.len() == 0u64 || grid.len() != xs.len() * ys.len() { return .None }
+    .Some(BlendSpace2D { xs: xs.clone(), ys: ys.clone(), grid: grid.clone() })
 }
 
 /// Bilinearly samples the blend space at `(x, y)`, clamped to the grid.
 pub fn BlendSpace2D.sample2d<P: Blend + Copy>(bs: BlendSpace2D<P>, x: f32, y: f32) -> P {
     let nx = bs.xs.len()
     let ny = bs.ys.len()
+    assert nx > 0u64 && ny > 0u64 && bs.grid.len() == nx * ny
     // X segment (ix, tx), clamped to the axis ends.
     let ix: u64 = 0u64
     let tx: f32 = 0.0

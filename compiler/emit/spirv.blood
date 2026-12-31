@@ -119,10 +119,11 @@ const OP_I_LESS_S: u32 = 177u32
 const OP_I_LE_U: u32 = 178u32
 const OP_I_LE_S: u32 = 179u32
 const OP_F_ORD_EQUAL: u32 = 180u32
-const OP_F_ORD_NE: u32 = 184u32
-const OP_F_ORD_LESS: u32 = 186u32
-const OP_F_ORD_GREATER: u32 = 188u32
-const OP_F_ORD_LE: u32 = 189u32
+const OP_F_ORD_NE: u32 = 182u32
+const OP_F_UNORD_NOT_EQUAL: u32 = 183u32
+const OP_F_ORD_LESS: u32 = 184u32
+const OP_F_ORD_GREATER: u32 = 186u32
+const OP_F_ORD_LE: u32 = 188u32
 const OP_F_ORD_GE: u32 = 190u32
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194u32
 const OP_SHIFT_RIGHT_ARITH: u32 = 195u32
@@ -178,6 +179,7 @@ const DEC_COL_MAJOR: u32 = 5u32
 const DEC_ARRAY_STRIDE: u32 = 6u32
 const DEC_MATRIX_STRIDE: u32 = 7u32
 const DEC_BUILT_IN: u32 = 11u32
+const DEC_NO_PERSPECTIVE: u32 = 13u32
 const DEC_FLAT: u32 = 14u32
 const DEC_NON_WRITABLE: u32 = 24u32
 const DEC_LOCATION: u32 = 30u32
@@ -302,6 +304,11 @@ pub struct Ctx {
     pub out_loc_key: Vec<u32> = []
     pub out_loc_id: Vec<u32> = []
     pub sampler_id: u32 = 0u32
+    /// Label of the block currently being emitted (0 outside any function).
+    /// Branching expression evaluation (short-circuit &&/||) changes it, and
+    /// enclosing phi/merge emission must name the block that actually ends
+    /// the most recent sub-evaluation.
+    pub cur_label: u32 = 0u32
     pub tykey: Vec<str> = []
     pub tykey_id: Vec<u32> = []
     pub need_img_query: bool = false
@@ -320,6 +327,10 @@ pub struct FCtx {
     pub cont_stack: Vec<u32> = []
     pub result_ty: bgpu.ir.TypeId
     pub result_spv: u32 = 0u32
+    /// True while evaluating a loop condition: a branching &&/|| there would
+    /// move the LoopMerge out of the loop header block, which SPIR-V forbids,
+    /// so loop conditions stay straight-line.
+    pub no_branch: bool = false
 }
 
 pub struct Ev {
@@ -1228,9 +1239,43 @@ pub fn Ctx.eval_const(mut c: Ctx, e: bgpu.ir.ExprId) -> u32 {
         }
         .Construct { kind: _, args } => {
             let ty_spv = c.ty_plain(ex.ty)
+            if ty_spv == 0u32 { return 0u32 }
+            // A matrix built from plain numbers needs its scalars grouped into
+            // constant columns before the matrix constant can be composed.
+            let (mcols, mrows, mlane) = match c.m.types[ex.ty.index.to_u64()].kind {
+                .Mat { cols, rows, lane } => (cols.to_u32(), rows.to_u32(), lane),
+                _ => (0u32, 0u32, bgpu.ir.Scalar.F32),
+            }
+            let all_scalar = args.len() > 1u64
+            let ai = 0u64
+            while ai < args.len() {
+                if type_vec_width(c.m, c.m.exprs[args[ai].index.to_u64()].ty) > 1u32 { all_scalar = false }
+                ai += 1u64
+            }
+            if mcols > 0u32 && all_scalar {
+                let flat: Vec<u32> = []
+                for a in args { flat.push(c.eval_const(a)) }
+                if flat.len() != (mcols * mrows).to_u64() {
+                    c.err("spirv: constant matrix construct arguments do not add up to one scalar per matrix lane".clone())
+                    return 0u32
+                }
+                let col_spv = c.vec_ty(mlane, mrows)
+                let parts: Vec<u32> = []
+                let ci = 0u32
+                while ci < mcols {
+                    let col: Vec<u32> = []
+                    let rj = 0u32
+                    while rj < mrows {
+                        col.push(flat[(ci * mrows + rj).to_u64()])
+                        rj += 1u32
+                    }
+                    parts.push(c.const_composite(col_spv, col))
+                    ci += 1u32
+                }
+                return c.const_composite(ty_spv, parts)
+            }
             let parts: Vec<u32> = []
             for a in args { parts.push(c.eval_const(a)) }
-            if ty_spv == 0u32 { return 0u32 }
             c.const_composite(ty_spv, parts)
         }
         _ => {
@@ -1364,6 +1409,58 @@ pub fn Ctx.splat_spv(mut c: Ctx, val_id: u32, to_spv: u32, tw: u32) -> u32 {
     id
 }
 
+/// A constant splatted to width `w` in type `ty_spv` (the scalar itself at width 1).
+fn spirv_splat_const(mut c: Ctx, ty_spv: u32, scalar_id: u32, w: u32) -> u32 {
+    if w <= 1u32 { return scalar_id }
+    let parts: Vec<u32> = []
+    let i = 0u32
+    while i < w {
+        parts.push(scalar_id)
+        i += 1u32
+    }
+    c.const_composite(ty_spv, parts)
+}
+
+/// Float to u32/i32 conversion with the same results as `sh_f2u32`/`sh_f2i32` in
+/// the text backends: NaN gives 0 and out-of-range values clamp to the extremes.
+/// The float is clamped into the representable range first so the SPIR-V
+/// conversion instruction never sees an out-of-range (undefined) operand.
+fn spirv_f2int_clamped(mut c: Ctx, x: u32, x_spv: u32, w: u32, out_spv: u32, tl: bgpu.ir.Scalar) -> u32 {
+    let bool_spv = if w <= 1u32 { c.bool_id } else { c.vec_ty(.Bool, w) }
+    let zero_f = spirv_splat_const(mut c, x_spv, c.const_f32(0.0), w)
+    let nan_id = c.fresh()
+    // Unordered not-equal: true exactly when x is NaN (ordered not-equal would be false).
+    c.ins_func(OP_F_UNORD_NOT_EQUAL, ops4(bool_spv, nan_id, x, x))
+    let x1 = c.fresh()
+    c.ins_func(OP_SELECT, ops5(x_spv, x1, nan_id, zero_f, x))
+    let is_u = tl == .U32
+    let lo_f: f32 = if is_u { 0.0 } else { -2147483648.0 }
+    let lo_id = spirv_splat_const(mut c, x_spv, c.const_f32(lo_f), w)
+    let le_id = c.fresh()
+    c.ins_func(OP_F_ORD_LE, ops4(bool_spv, le_id, x1, lo_id))
+    let x2 = c.fresh()
+    c.ins_func(OP_SELECT, ops5(x_spv, x2, le_id, lo_id, x1))
+    let hi_f: f32 = if is_u { 4294967296.0 } else { 2147483648.0 }
+    let hi_id = spirv_splat_const(mut c, x_spv, c.const_f32(hi_f), w)
+    let in_hi_f: f32 = if is_u { 4294967040.0 } else { 2147483520.0 }
+    let in_hi_id = spirv_splat_const(mut c, x_spv, c.const_f32(in_hi_f), w)
+    let ge_id = c.fresh()
+    c.ins_func(OP_F_ORD_GE, ops4(bool_spv, ge_id, x1, hi_id))
+    let x3 = c.fresh()
+    c.ins_func(OP_SELECT, ops5(x_spv, x3, ge_id, in_hi_id, x2))
+    let conv = c.fresh()
+    let opc = if is_u { OP_CONVERT_F_TO_U } else { OP_CONVERT_F_TO_S }
+    c.ins_func(opc, ops3(out_spv, conv, x3))
+    let max_id = if is_u {
+        spirv_splat_const(mut c, out_spv, c.const_u32(4294967295u32), w)
+    } else {
+        spirv_splat_const(mut c, out_spv, c.const_i32(2147483647i32), w)
+    }
+    let id = c.fresh()
+    c.ins_func(OP_SELECT, ops5(out_spv, id, ge_id, max_id, conv))
+    id
+}
+
 pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: bgpu.ir.Scalar, fw: u32, to_spv: u32, tl: bgpu.ir.Scalar, tw: u32, kind: bgpu.ir.ConvertKind) -> u32 {
     if val_id == 0u32 {
         c.err("spirv: conversion of a missing value".clone())
@@ -1416,7 +1513,7 @@ pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: bgpu.ir.Scala
             }
             c.const_composite(from_spv, parts)
         }
-        let opc = if fl == .F32 { OP_F_ORD_NE } else { OP_I_NOT_EQUAL }
+        let opc = if fl == .F32 { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL }
         let id = c.fresh()
         c.ins_func(opc, ops4(bool_spv, id, val_id, zero_id))
         return id
@@ -1445,6 +1542,8 @@ pub fn Ctx.convert_spv(mut c: Ctx, val_id: u32, from_spv: u32, fl: bgpu.ir.Scala
     let id = c.fresh()
     if is_int_to_int {
         c.ins_func(OP_BITCAST, ops3(out_spv, id, cur_id))
+    } else if fl == .F32 && (tl == .U32 || tl == .I32) {
+        id = spirv_f2int_clamped(mut c, cur_id, cur_spv, cur_w, out_spv, tl)
     } else {
         let opc = convert_opcode(fl, tl)
         if opc == 0u32 {
@@ -1536,7 +1635,7 @@ fn cmp_opcode(op: bgpu.ir.BinOp, lane: bgpu.ir.Scalar) -> u32 {
     match lane {
         .F32 => match op {
             .Eq => OP_F_ORD_EQUAL
-            .Ne => OP_F_ORD_NE
+            .Ne => OP_F_UNORD_NOT_EQUAL
             .Lt => OP_F_ORD_LESS
             .Le => OP_F_ORD_LE
             .Gt => OP_F_ORD_GREATER
@@ -2019,8 +2118,18 @@ pub fn ev_expr(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId) -> Ev {
         }
         .Binary { op, lhs, rhs } => {
             let a = ev_expr(mut c, mut fc, lhs)
+            if a.id == 0u32 { return Ev { id: 0u32, ty: ex.ty } }
+            // Short-circuit && / || only when the right side can observe or
+            // change state (call, write, atomic, barrier); a pure right side
+            // keeps the branchless logical op as before.
+            if !fc.no_branch && (op == bgpu.ir.BinOp.LogicalAnd || op == bgpu.ir.BinOp.LogicalOr)
+                && type_lane(c.m, ex.ty) == bgpu.ir.Scalar.Bool
+                && type_vec_width(c.m, ex.ty) <= 1u32
+                && expr_effectful(c.m, rhs, 0u32) {
+                return ev_logical_short(mut c, mut fc, op, a, rhs, ex.ty)
+            }
             let b = ev_expr(mut c, mut fc, rhs)
-            if a.id == 0u32 || b.id == 0u32 { return Ev { id: 0u32, ty: ex.ty } }
+            if b.id == 0u32 { return Ev { id: 0u32, ty: ex.ty } }
             ev_binary(mut c, op, a, b, ex.ty)
         }
         .Select { cond, accept, reject } => {
@@ -2170,7 +2279,14 @@ pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, kind: bgpu.ir.C
             }
         }
         .Matrix => {
-            if args.len() == 1u64 {
+            let (mcols, mrows) = mat_dims(c.m, ex_ty)
+            let all_cols = args.len() == mcols.to_u64() && mcols > 0u32
+            let ai = 0u64
+            while ai < args.len() {
+                if type_vec_width(c.m, c.m.exprs[args[ai].index.to_u64()].ty) != mrows { all_cols = false }
+                ai += 1u64
+            }
+            if args.len() == 1u64 && type_vec_width(c.m, c.m.exprs[args[0u64].index.to_u64()].ty) <= 1u32 {
                 let a0 = ev_expr(mut c, mut fc, args[0u64])
                 if a0.id == 0u32 { return a0 }
                 let (cols, rows) = mat_dims(c.m, ex_ty)
@@ -2187,6 +2303,60 @@ pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, kind: bgpu.ir.C
                     let rj = 0u32
                     while rj < rows {
                         if rj == ci { cops.push(a0.id) } else { cops.push(zero) }
+                        rj += 1u32
+                    }
+                    c.ins_func(OP_COMPOSITE_CONSTRUCT, cops)
+                    col_ids.push(cid)
+                    ci += 1u32
+                }
+                let id = c.fresh()
+                let ops: Vec<u32> = []
+                ops.push(ty_spv)
+                ops.push(id)
+                for x in col_ids { ops.push(x) }
+                c.ins_func(OP_COMPOSITE_CONSTRUCT, ops)
+                return Ev { id, ty: ex_ty }
+            }
+            if !all_cols {
+                // Plain numbers (or partial vectors) for a matrix: flatten every
+                // argument to scalars, then group them into columns, because
+                // OpCompositeConstruct for a matrix needs column vectors.
+                let mlane = type_lane(c.m, ex_ty)
+                let scal_spv = c.scalar_ty(mlane)
+                let flat: Vec<u32> = []
+                let gi = 0u64
+                while gi < args.len() {
+                    let av = ev_expr(mut c, mut fc, args[gi])
+                    if av.id == 0u32 { return av }
+                    let aw = type_vec_width(c.m, av.ty)
+                    if aw <= 1u32 {
+                        flat.push(av.id)
+                    } else {
+                        let lj = 0u32
+                        while lj < aw {
+                            let xid = c.fresh()
+                            c.ins_func(OP_COMPOSITE_EXTRACT, ops4(scal_spv, xid, av.id, lj))
+                            flat.push(xid)
+                            lj += 1u32
+                        }
+                    }
+                    gi += 1u64
+                }
+                if flat.len() != (mcols * mrows).to_u64() {
+                    c.err("spirv: matrix construct arguments do not add up to one scalar per matrix lane".clone())
+                    return Ev { id: 0u32, ty: ex_ty }
+                }
+                let col_spv = c.vec_ty(mlane, mrows)
+                let col_ids: Vec<u32> = []
+                let ci = 0u32
+                while ci < mcols {
+                    let cops: Vec<u32> = []
+                    cops.push(col_spv)
+                    let cid = c.fresh()
+                    cops.push(cid)
+                    let rj = 0u32
+                    while rj < mrows {
+                        cops.push(flat[(ci * mrows + rj).to_u64()])
                         rj += 1u32
                     }
                     c.ins_func(OP_COMPOSITE_CONSTRUCT, cops)
@@ -2219,6 +2389,81 @@ pub fn ev_construct(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, kind: bgpu.ir.C
     for x in ids { ops.push(x) }
     c.ins_func(OP_COMPOSITE_CONSTRUCT, ops)
     Ev { id, ty: ex_ty }
+}
+
+/// Whether evaluating `e` can call a function, write state, use an atomic, or
+/// hit a barrier — the cases where `&&`/`||` must not run the right side eagerly.
+fn expr_effectful(m: bgpu.ir.Module, e: bgpu.ir.ExprId, depth: u32) -> bool {
+    if depth > 256u32 { return true }
+    if e.index.to_u64() >= m.exprs.len() { return false }
+    match m.exprs[e.index.to_u64()].kind {
+        .Call { func: _, args: _ } => true,
+        .Intrinsic { which, args } => {
+            match which {
+                .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicSub | .AtomicMin | .AtomicMax
+                | .AtomicAnd | .AtomicOr | .AtomicXor | .AtomicExchange | .AtomicCas
+                | .WorkgroupBarrier | .StorageBarrier => true,
+                _ => {
+                    let found = false
+                    for a in args {
+                        if !found && expr_effectful(m, a, depth + 1u32) { found = true }
+                    }
+                    found
+                }
+            }
+        }
+        .Field { base, field: _ } => expr_effectful(m, base, depth + 1u32),
+        .Swizzle { base, parts: _ } => expr_effectful(m, base, depth + 1u32),
+        .Index { base, index } => expr_effectful(m, base, depth + 1u32) || expr_effectful(m, index, depth + 1u32),
+        .Convert { value, from: _, kind: _ } => expr_effectful(m, value, depth + 1u32),
+        .Construct { kind: _, args } => {
+            let found = false
+            for a in args {
+                if !found && expr_effectful(m, a, depth + 1u32) { found = true }
+            }
+            found
+        }
+        .Unary { op: _, value } => expr_effectful(m, value, depth + 1u32),
+        .Binary { op: _, lhs, rhs } => expr_effectful(m, lhs, depth + 1u32) || expr_effectful(m, rhs, depth + 1u32),
+        .Select { cond, accept, reject } => expr_effectful(m, cond, depth + 1u32) || expr_effectful(m, accept, depth + 1u32) || expr_effectful(m, reject, depth + 1u32),
+        _ => false,
+    }
+}
+
+/// Branching `&&`/`||`: the right side runs only on the path that needs it, and
+/// the merge block phis the two possible results. The right side's own
+/// evaluation may branch (nested short-circuits), so the phi names the block
+/// that is current when it finishes (`c.cur_label`), not the entry label.
+fn ev_logical_short(mut c: Ctx, mut fc: FCtx, op: bgpu.ir.BinOp, lhs: Ev, rhs: bgpu.ir.ExprId, result_ty: bgpu.ir.TypeId) -> Ev {
+    let is_and = op == bgpu.ir.BinOp.LogicalAnd
+    let rhs_lbl = c.fresh()
+    let short_lbl = c.fresh()
+    let merge_lbl = c.fresh()
+    c.ins_func(OP_SELECTION_MERGE, ops2(merge_lbl, 0u32))
+    if is_and {
+        c.ins_func(OP_BRANCH_COND, ops3(lhs.id, rhs_lbl, short_lbl))
+    } else {
+        c.ins_func(OP_BRANCH_COND, ops3(lhs.id, short_lbl, rhs_lbl))
+    }
+    emit_label(mut c, short_lbl)
+    let short_id = c.const_bool(!is_and)
+    branch_to(mut c, merge_lbl)
+    emit_label(mut c, rhs_lbl)
+    let rv = ev_expr(mut c, mut fc, rhs)
+    let rhs_end = c.cur_label
+    let rhs_id = if rv.id == 0u32 { c.const_bool(false) } else { rv.id }
+    if rhs_end != 0u32 { branch_to(mut c, merge_lbl) }
+    emit_label(mut c, merge_lbl)
+    let id = c.fresh()
+    let ops: Vec<u32> = []
+    ops.push(c.bool_id)
+    ops.push(id)
+    ops.push(short_id)
+    ops.push(short_lbl)
+    ops.push(rhs_id)
+    ops.push(rhs_end)
+    c.ins_func(OP_PHI, ops)
+    Ev { id, ty: result_ty }
 }
 
 pub fn ev_binary(mut c: Ctx, op: bgpu.ir.BinOp, lhs: Ev, rhs: Ev, result_ty: bgpu.ir.TypeId) -> Ev {
@@ -2599,8 +2844,27 @@ pub fn ev_intrinsic(mut c: Ctx, mut fc: FCtx, e: bgpu.ir.ExprId, which: bgpu.ir.
             return ext_inst(mut c, ex_ty, GX_STEP, vec_ids_of(v, 2u64))
         }
         .Smoothstep => {
+            // The native SmoothStep instruction is undefined when edge0 >= edge1,
+            // and SPEC.md:59 promises reversed (and equal) edges are safe. Write
+            // it out exactly as the text backends' sh_smoothstep does:
+            // t = clamp((x - e0) / (e1 - e0), 0, 1); t * t * (3 - 2 * t).
             let v = eval_arg_list(mut c, mut fc, args)
-            return ext_inst(mut c, ex_ty, GX_SMOOTHSTEP, vec_ids_of(v, 3u64))
+            if v[0u64].id == 0u32 || v[1u64].id == 0u32 || v[2u64].id == 0u32 { return Ev { id: 0u32, ty: ex_ty } }
+            let ty_spv = c.ty_plain(ex_ty)
+            let wid = type_vec_width(m, ex_ty)
+            let diff = emit_bin_op(mut c, OP_F_SUB, ty_spv, ex_ty, v[1u64].id, v[0u64].id).id
+            let num = emit_bin_op(mut c, OP_F_SUB, ty_spv, ex_ty, v[2u64].id, v[0u64].id).id
+            let quo = emit_bin_op(mut c, OP_F_DIV, ty_spv, ex_ty, num, diff).id
+            let zero_c = spirv_splat_const(mut c, ty_spv, c.const_f32(0.0), wid)
+            let one_c = spirv_splat_const(mut c, ty_spv, c.const_f32(1.0), wid)
+            let t = ext_inst(mut c, ex_ty, GX_FCLAMP, [quo, zero_c, one_c].to_vec())
+            if t.id == 0u32 { return t }
+            let tt = emit_bin_op(mut c, OP_F_MUL, ty_spv, ex_ty, t.id, t.id).id
+            let three_c = spirv_splat_const(mut c, ty_spv, c.const_f32(3.0), wid)
+            let two_c = spirv_splat_const(mut c, ty_spv, c.const_f32(2.0), wid)
+            let two_t = emit_bin_op(mut c, OP_F_MUL, ty_spv, ex_ty, two_c, t.id).id
+            let inner = emit_bin_op(mut c, OP_F_SUB, ty_spv, ex_ty, three_c, two_t).id
+            return emit_bin_op(mut c, OP_F_MUL, ty_spv, ex_ty, tt, inner)
         }
         .Distance => {
             let v = eval_arg_list(mut c, mut fc, args)
@@ -3139,6 +3403,7 @@ pub fn emit_block_stmts(mut c: Ctx, mut fc: FCtx, b: bgpu.ir.BlockId) -> bool {
 }
 
 fn emit_label(mut c: Ctx, id: u32) {
+    c.cur_label = id
     c.ins_func(OP_LABEL, [id].to_vec())
 }
 
@@ -3343,7 +3608,10 @@ pub fn emit_for(mut c: Ctx, mut fc: FCtx, init: Option<bgpu.ir.StmtId>, cond: Op
     let has_cond = cond is .Some(_)
     let cond_id = 0u32
     if cond is .Some(ce) {
+        let saved_no_branch = fc.no_branch
+        fc.no_branch = true
         let cv = ev_expr(mut c, mut fc, ce)
+        fc.no_branch = saved_no_branch
         cond_id = if cv.id == 0u32 { c.const_bool(true) } else { cv.id }
     }
     let _ = has_cond
@@ -3375,22 +3643,28 @@ pub fn emit_for(mut c: Ctx, mut fc: FCtx, init: Option<bgpu.ir.StmtId>, cond: Op
 pub fn emit_while(mut c: Ctx, mut fc: FCtx, cond: bgpu.ir.ExprId, body: bgpu.ir.BlockId) -> bool {
     let header = c.fresh()
     let body_lbl = c.fresh()
+    let cont_lbl = c.fresh()
     let merge_lbl = c.fresh()
     branch_to(mut c, header)
     emit_label(mut c, header)
+    let saved_no_branch = fc.no_branch
+    fc.no_branch = true
     let cv = ev_expr(mut c, mut fc, cond)
+    fc.no_branch = saved_no_branch
     let cid = if cv.id == 0u32 { c.const_bool(true) } else { cv.id }
-    c.ins_func(OP_LOOP_MERGE, ops3(merge_lbl, header, 0u32))
+    c.ins_func(OP_LOOP_MERGE, ops3(merge_lbl, cont_lbl, 0u32))
     c.ins_func(OP_BRANCH_COND, ops3(cid, body_lbl, merge_lbl))
     emit_label(mut c, body_lbl)
     fc.break_stack.push(merge_lbl)
-    fc.cont_stack.push(header)
+    fc.cont_stack.push(cont_lbl)
     let body_term = emit_block_stmts(mut c, mut fc, body)
     if fc.break_stack.len() > 0u64 {
         fc.break_stack.truncate(fc.break_stack.len() - 1u64)
         fc.cont_stack.truncate(fc.cont_stack.len() - 1u64)
     }
-    if !body_term { branch_to(mut c, header) }
+    if !body_term { branch_to(mut c, cont_lbl) }
+    emit_label(mut c, cont_lbl)
+    branch_to(mut c, header)
     emit_label(mut c, merge_lbl)
     false
 }
@@ -3898,6 +4172,7 @@ pub fn Ctx.in_var_for_loc(mut c: Ctx, loc: u32, ir_ty: bgpu.ir.TypeId, packed: O
     c.decorate(vid, DEC_LOCATION, loc)
     let want_flat_in = (interp is .Some(.Flat)) || (stage_tag == "fs" && type_lane(c.m, ir_ty) != .F32)
     if want_flat_in { c.decorate0(vid, DEC_FLAT) }
+    if interp is .Some(.NoPerspective) { c.decorate0(vid, DEC_NO_PERSPECTIVE) }
     c.ins_glob(OP_VARIABLE, ops3(ptr, vid, SC_INPUT))
     c.name_of(vid, "${stage_tag}_in_${fmt_u32(loc)}")
     c.iface.push(vid)
@@ -3914,6 +4189,7 @@ pub fn Ctx.out_var_for_loc(mut c: Ctx, loc: u32, ir_ty: bgpu.ir.TypeId, interp: 
     c.decorate(vid, DEC_LOCATION, loc)
     let want_flat_out = (interp is .Some(.Flat)) || (stage_tag == "vs" && type_lane(c.m, ir_ty) != .F32)
     if want_flat_out { c.decorate0(vid, DEC_FLAT) }
+    if interp is .Some(.NoPerspective) { c.decorate0(vid, DEC_NO_PERSPECTIVE) }
     c.ins_glob(OP_VARIABLE, ops3(ptr, vid, SC_OUTPUT))
     c.name_of(vid, "${stage_tag}_out_${fmt_u32(loc)}")
     c.iface.push(vid)

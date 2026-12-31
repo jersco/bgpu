@@ -362,14 +362,27 @@ fn parse_suffix(text: str, a: u64, b: u64) -> LitSuffix {
     .None
 }
 
+/// Powers of ten in f64 for long float literals that overflow the u64 accumulators.
+fn lex_pow10_64(e: i32) -> f64 {
+    let r = 1.0f64
+    let k = 0i32
+    let a = if e < 0i32 { 0i32 - e } else { e }
+    while k < a {
+        if e < 0i32 { r = r / 10.0f64 } else { r = r * 10.0f64 }
+        k += 1i32
+    }
+    r
+}
+
 /// Scans a numeric literal starting at `start`.
-/// Returns `(end, kind, integer_value, float_value, suffix)`.
-fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
+/// Returns `(end, kind, integer_value, float_value, suffix, integer_overflow)`.
+fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix, bool) {
     let n = text.len()
     let i = start
     if text.byte(i) == 48u8 && i + 1u64 < n && (text.byte(i + 1u64) == 120u8 || text.byte(i + 1u64) == 88u8) {
         i += 2u64
         let val = 0u64
+        let overflow = false
         while i < n {
             let hb = text.byte(i)
             if hb == 95u8 {
@@ -380,7 +393,13 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
             if d < 0i32 {
                 break
             }
-            val = val * 16u64 + d.to_u64()
+            if !overflow {
+                if val > 1152921504606846975u64 {
+                    overflow = true
+                } else {
+                    val = val * 16u64 + d.to_u64()
+                }
+            }
             i += 1u64
         }
         let suf_start = i
@@ -388,11 +407,21 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
             i += 1u64
         }
         let suffix = parse_suffix(text, suf_start, i)
-        return (i, .IntLit, val, 0.0, suffix)
+        return (i, .IntLit, val, 0.0, suffix, overflow)
     }
     let int_val = 0u64
     let frac_val = 0u64
     let frac_digits = 0u64
+    let int_overflow = false
+    let int_sig = 0u64
+    let int_sig_digits = 0u64
+    let int_kept_digits = 0u64
+    let frac_overflow = false
+    let frac_sig = 0u64
+    let frac_sig_digits = 0u64
+    let frac_kept_digits = 0u64
+    let frac_leading_zeros = 0u64
+    let frac_seen_nonzero = false
     let is_float = false
     let has_exp = false
     let exp = 0i32
@@ -405,7 +434,21 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
         if !is_digit(c) {
             break
         }
-        int_val = int_val * 10u64 + (c - 48u8).to_u64()
+        let d = (c - 48u8).to_u64()
+        if !int_overflow {
+            if int_val > 1844674407370955161u64 || (int_val == 1844674407370955161u64 && d > 5u64) {
+                int_overflow = true
+            } else {
+                int_val = int_val * 10u64 + d
+            }
+        }
+        if d != 0u64 || int_sig_digits > 0u64 {
+            int_sig_digits += 1u64
+            if int_kept_digits < 19u64 {
+                int_sig = int_sig * 10u64 + d
+                int_kept_digits += 1u64
+            }
+        }
         i += 1u64
     }
     if i < n && text.byte(i) == 46u8 && i + 1u64 < n && is_digit(text.byte(i + 1u64)) {
@@ -420,7 +463,24 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
             if !is_digit(c) {
                 break
             }
-            frac_val = frac_val * 10u64 + (c - 48u8).to_u64()
+            let d = (c - 48u8).to_u64()
+            if !frac_overflow {
+                if frac_val > 1844674407370955161u64 || (frac_val == 1844674407370955161u64 && d > 5u64) {
+                    frac_overflow = true
+                } else {
+                    frac_val = frac_val * 10u64 + d
+                }
+            }
+            if !frac_seen_nonzero && d == 0u64 {
+                frac_leading_zeros += 1u64
+            } else {
+                frac_seen_nonzero = true
+                frac_sig_digits += 1u64
+                if frac_kept_digits < 19u64 {
+                    frac_sig = frac_sig * 10u64 + d
+                    frac_kept_digits += 1u64
+                }
+            }
             frac_digits += 1u64
             i += 1u64
         }
@@ -454,6 +514,20 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
     }
     let suffix = parse_suffix(text, suf_start, i)
     if is_float || has_exp {
+        let fsuf = match suffix {
+            .F64 => LitSuffix.F64
+            _ => LitSuffix.F32
+        }
+        if int_overflow || frac_overflow {
+            // Long literal: keep the first significant figures in each part and
+            // drop the rest, scaling by the dropped count so the value stays right.
+            let int_dropped = int_sig_digits - int_kept_digits
+            let int_exp = if int_dropped > 400u64 { 400i32 } else { int_dropped.to_i32() }
+            let frac_exp_count = frac_leading_zeros + frac_kept_digits
+            let frac_exp = if frac_exp_count > 400u64 { -400i32 } else { 0i32 - frac_exp_count.to_i32() }
+            let f64v = int_sig.to_f64() * lex_pow10_64(int_exp) + frac_sig.to_f64() * lex_pow10_64(frac_exp)
+            return (i, .FloatLit, 0u64, (f64v * lex_pow10_64(exp)).to_f32(), fsuf, int_overflow)
+        }
         let scale = 1.0f32
         let k = 0u64
         while k < frac_digits {
@@ -482,17 +556,18 @@ fn scan_number(text: str, start: u64) -> (u64, TokenKind, u64, f32, LitSuffix) {
                 d += 1i32
             }
         }
-        let fsuf = match suffix {
-            .F64 => LitSuffix.F64
-            _ => LitSuffix.F32
+        return (i, .FloatLit, 0u64, f, fsuf, false)
+    }
+    if suffix == .F32 || suffix == .F64 {
+        if int_overflow {
+            let int_dropped = int_sig_digits - int_kept_digits
+            let int_exp = if int_dropped > 400u64 { 400i32 } else { int_dropped.to_i32() }
+            let f64v = int_sig.to_f64() * lex_pow10_64(int_exp)
+            return (i, .FloatLit, 0u64, f64v.to_f32(), suffix, true)
         }
-        return (i, .FloatLit, 0u64, f, fsuf)
+        return (i, .FloatLit, 0u64, int_val.to_f32(), suffix, false)
     }
-    match suffix {
-        .F32 => (i, .FloatLit, 0u64, int_val.to_f32(), .F32),
-        .F64 => (i, .FloatLit, 0u64, int_val.to_f32(), .F64),
-        _ => (i, .IntLit, int_val, 0.0, suffix),
-    }
+    (i, .IntLit, int_val, 0.0, suffix, int_overflow)
 }
 
 fn lex_punct(text: str, start: u64, file: u32, mut out: LexOutput) -> u64 {
@@ -624,6 +699,10 @@ fn lex_file(sm: SourceMap, file: u32, mut out: LexOutput) {
             let num = scan_number(text, i)
             let e = num.0
             let kind = num.1
+            if num.5 && kind == .IntLit {
+                let sp = bgpu.ir.Span { file, start: i.to_u32(), end: e.to_u32() }
+                out.diags.push(bgpu.ir.diag_err("integer literal does not fit in u64", sp))
+            }
             out.tokens.push(Token {
                 kind
                 start: i.to_u32()

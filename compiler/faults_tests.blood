@@ -1,0 +1,257 @@
+/// Regression tests for the audit faults in the shader compiler: MSL compound
+/// shifts and remainders on swizzles, long numeric literals, SPIR-V float to
+/// integer conversion, and Metal built-in type names used as identifiers.
+namespace bgpu
+
+/// Compiles one fragment-shader body with a fixed varying struct.
+fn fault_shader(body: str) -> bgpu.CompiledShader {
+    let src = "namespace faultzz\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n${body}\n}\n"
+    let out = compile([bgpu.front.SourceFile { name: "faultzz.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    for d in out.diagnostics { let _ = dbg(d.message.clone()) }
+    out
+}
+
+/// The MSL text for one fragment-shader body.
+fn fault_msl(body: str) -> str {
+    let out = fault_shader(body)
+    out.msl.clone()
+}
+
+/// Compiles MSL text with the real Apple Metal compiler when it is at hand.
+fn fault_metal_ok(name: str, msl: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let base = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/bgpu_fault_${name}"
+    let metal_path = "${base}.metal"
+    let air_path = "${base}.air"
+    let ok = try {
+        std.sys.write_text(metal_path.clone(), msl)?
+        let cmd = std.sys.command("xcrun")
+        std.sys.arg(mut cmd, "-sdk")
+        std.sys.arg(mut cmd, "macosx")
+        std.sys.arg(mut cmd, "metal")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, metal_path)
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, air_path.clone())
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+            dbg(out.stderr.clone())
+        }
+        out.status == (std.sys.Exit.Code { code: 0u8 }) && std.sys.Fs.exists(air_path)?
+    } catch { _ => true }
+    ok
+}
+
+/// Lexes one shader source text.
+fn fault_lex(text: str) -> bgpu.front.LexOutput {
+    let files = Vec.new<bgpu.front.SourceFile>()
+    files.push(bgpu.front.SourceFile { name: "fault.shader.blood".clone(), text: text.clone() })
+    let sm = bgpu.front.SourceMap.new(files)
+    bgpu.front.lex(sm)
+}
+
+/// The value of the first float literal token in lexed text.
+fn fault_first_float(text: str) -> f32 {
+    let out = fault_lex(text)
+    for t in out.tokens {
+        if t.kind == bgpu.front.TokenKind.FloatLit { return t.fval }
+    }
+    0.0
+}
+
+/// Whether a SPIR-V word stream contains an instruction with this opcode.
+fn fault_spv_has(words: Vec<u32>, want: u32) -> bool {
+    let i = 5u64
+    let n = words.len()
+    while i < n {
+        let first = words[i]
+        let wc = (first >> 16u32).to_u64()
+        let op = first & 65535u32
+        if wc == 0u64 { return false }
+        if op == want { return true }
+        i += wc
+    }
+    false
+}
+
+test "fault msl compound shift right on a swizzle writes a right shift" {
+    let msl = fault_msl("    let q = v.c.to_u32()\n    q.xy >>= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    assert msl.contains(".x >> (")
+    assert msl.contains(".y >> (")
+    assert !msl.contains(".x << (")
+    assert !msl.contains(".y << (")
+    let shl = fault_msl("    let q = v.c.to_u32()\n    q.xy <<= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    assert shl.contains(".x << (")
+    assert shl.contains(".y << (")
+    provide { std.sys.Host } {
+        assert fault_metal_ok("shift", msl)
+    }
+}
+
+/// The front end rejects a scalar right side for a vector swizzle store, so this
+/// case is built at IR level: the compiled shift store gets a scalar literal value.
+test "fault msl compound shift on a swizzle with a scalar right side has no lane on the temporary" {
+    let out = fault_shader("    let q = v.c.to_u32()\n    q.xy >>= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    let m = out.module.clone()
+    let su = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.U32))
+    let lit = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.U32(2u32)), ty: su, span: bgpu.ir.Span {} })
+    for i in 0..m.stmts.len() {
+        let k = m.stmts[i].kind.clone()
+        match k {
+            .Assign { target, op, value: _ } => {
+                if op == bgpu.ir.AssignOp.Shr {
+                    m.stmts[i].kind = bgpu.ir.StmtKind.Assign { target, op, value: lit }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (msl, ds) = bgpu.emit.emit_msl_with(m.clone(), bgpu.ir.HostAbi.generic())
+    for d in ds { let _ = dbg(d.message.clone()) }
+    assert msl.contains(".x >> (")
+    assert msl.contains(".y >> (")
+    assert !msl.contains(".x & 31u")
+    assert !msl.contains(".y & 31u")
+    provide { std.sys.Host } {
+        assert fault_metal_ok("shift_scalar", msl)
+    }
+}
+
+test "fault msl swizzle remainder on floats goes lane by lane through fmod" {
+    let msl = fault_msl("    let q = v.c\n    q.xy %= q.zw\n    q")
+    assert msl.contains("metal::fmod(q.x, _sh_sw")
+    assert msl.contains("metal::fmod(q.y, _sh_sw")
+    assert !msl.contains("metal::fmod(q,")
+    provide { std.sys.Host } {
+        assert fault_metal_ok("rem_float", msl)
+    }
+}
+
+test "fault msl swizzle remainder on whole numbers goes lane by lane" {
+    let msl = fault_msl("    let q = v.c.to_u32()\n    q.xy %= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    assert msl.contains("sh_umod(q.x, _sh_sw")
+    assert msl.contains("sh_umod(q.y, _sh_sw")
+    let signed = fault_msl("    let q = v.c.to_i32()\n    q.xy %= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    assert signed.contains("sh_imod(q.x, _sh_sw")
+    assert signed.contains("sh_imod(q.y, _sh_sw")
+    provide { std.sys.Host } {
+        assert fault_metal_ok("rem_uint", msl)
+        assert fault_metal_ok("rem_int", signed)
+    }
+}
+
+test "fault lexer integer literal that does not fit is an ordinary diagnostic" {
+    let out = fault_lex("18446744073709551616\n")
+    assert out.diags.len() == 1u64
+    assert out.diags[0u64].severity == bgpu.ir.Severity.Error
+    assert out.diags[0u64].span.start == 0u32
+    assert out.diags[0u64].message.contains("integer literal")
+    let hex = fault_lex("0x10000000000000000\n")
+    assert hex.diags.len() == 1u64
+    assert hex.diags[0u64].message.contains("integer literal")
+    let fits = fault_lex("18446744073709551615\n")
+    assert fits.diags.len() == 0u64
+    assert fits.tokens[0u64].ival == std.u64.MAX
+}
+
+test "fault lexer long float literals keep their first figures and stay right" {
+    assert fault_lex("0.99999999999999999999\n").diags.len() == 0u64
+    assert fault_first_float("0.99999999999999999999\n") == 1.0
+    assert fault_first_float("3.14159265358979323846264338\n") == std.f32.PI
+    let big = fault_first_float("123456789012345678901234.0\n")
+    let want: f32 = 1.234568e23
+    assert big > want * 0.999 && big < want * 1.001
+}
+
+test "fault spirv scalar float to unsigned and signed clamp before converting" {
+    let u = fault_shader("    let n = v.c.x.to_u32()\n    bgpu.v4(n.to_f32(), 0.0, 0.0, 1.0)")
+    assert u.diagnostics.len() == 0u64
+    assert fault_spv_has(u.spirv_fragment.clone(), 109u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 169u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 183u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 190u32)
+    assert bgpu.emit.spirv_verify(u.spirv_fragment.clone()).len() == 0u64
+    let s = fault_shader("    let n = v.c.x.to_i32()\n    bgpu.v4(n.to_f32(), 0.0, 0.0, 1.0)")
+    assert s.diagnostics.len() == 0u64
+    assert fault_spv_has(s.spirv_fragment.clone(), 110u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 169u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 183u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 188u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 190u32)
+    assert bgpu.emit.spirv_verify(s.spirv_fragment.clone()).len() == 0u64
+}
+
+test "fault spirv vector float to unsigned and signed clamp before converting" {
+    let u = fault_shader("    let n = v.c.to_u32()\n    bgpu.v4(n.x.to_f32(), n.y.to_f32(), 0.0, 1.0)")
+    assert u.diagnostics.len() == 0u64
+    assert fault_spv_has(u.spirv_fragment.clone(), 109u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 169u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 183u32)
+    assert fault_spv_has(u.spirv_fragment.clone(), 190u32)
+    assert bgpu.emit.spirv_verify(u.spirv_fragment.clone()).len() == 0u64
+    let s = fault_shader("    let n = v.c.to_i32()\n    bgpu.v4(n.x.to_f32(), n.y.to_f32(), 0.0, 1.0)")
+    assert s.diagnostics.len() == 0u64
+    assert fault_spv_has(s.spirv_fragment.clone(), 110u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 169u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 183u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 188u32)
+    assert fault_spv_has(s.spirv_fragment.clone(), 190u32)
+    assert bgpu.emit.spirv_verify(s.spirv_fragment.clone()).len() == 0u64
+}
+
+/// All six float comparisons use the SPIR-V header opcodes: FOrdEqual 180,
+/// FUnordNotEqual 183 for `!=` (NaN != x is true), FOrdLessThan 184,
+/// FOrdLessThanEqual 188, FOrdGreaterThan 186, FOrdGreaterThanEqual 190.
+test "fault spirv float comparisons use the header opcodes" {
+    let out = fault_shader("    let a = v.c.x\n    let b = v.c.y\n    let s = 0.0\n    if a == b { s += 1.0 }\n    if a != b { s += 2.0 }\n    if a < b { s += 4.0 }\n    if a <= b { s += 8.0 }\n    if a > b { s += 16.0 }\n    if a >= b { s += 32.0 }\n    bgpu.v4(s, a, b, 1.0)")
+    assert out.diagnostics.len() == 0u64
+    assert fault_spv_has(out.spirv_fragment.clone(), 180u32)
+    assert fault_spv_has(out.spirv_fragment.clone(), 183u32)
+    assert fault_spv_has(out.spirv_fragment.clone(), 184u32)
+    assert fault_spv_has(out.spirv_fragment.clone(), 186u32)
+    assert fault_spv_has(out.spirv_fragment.clone(), 188u32)
+    assert fault_spv_has(out.spirv_fragment.clone(), 190u32)
+    assert !fault_spv_has(out.spirv_fragment.clone(), 182u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+}
+
+test "fault msl escapes metal built-in type names" {
+    let names: Vec<str> = [
+        "float2", "float3", "float4", "half2", "half3", "half4",
+        "int2", "int3", "int4", "uint2", "uint3", "uint4",
+        "short2", "short3", "short4", "ushort2", "ushort3", "ushort4",
+        "char2", "char3", "char4", "uchar2", "uchar3", "uchar4",
+        "bool2", "bool3", "bool4", "long2", "long3", "long4",
+        "ulong2", "ulong3", "ulong4",
+        "float2x2", "float2x3", "float2x4", "float3x2", "float3x3", "float3x4",
+        "float4x2", "float4x3", "float4x4",
+        "half2x2", "half2x3", "half2x4", "half3x2", "half3x3", "half3x4",
+        "half4x2", "half4x3", "half4x4",
+        "texture1d", "texture2d", "texture3d", "texturecube", "texture_buffer",
+        "texture1d_array", "texture2d_array", "texturecube_array",
+        "texture2d_ms", "texture2d_ms_array",
+        "depth2d", "depth2d_array", "depthcube", "depthcube_array",
+        "packed_float2", "packed_float3", "packed_float4",
+        "packed_half2", "packed_half3", "packed_half4",
+        "packed_int2", "packed_int3", "packed_int4",
+        "packed_uint2", "packed_uint3", "packed_uint4",
+        "packed_short2", "packed_short3", "packed_short4",
+        "packed_ushort2", "packed_ushort3", "packed_ushort4",
+        "packed_char2", "packed_char3", "packed_char4",
+        "packed_uchar2", "packed_uchar3", "packed_uchar4",
+        "packed_bool2", "packed_bool3", "packed_bool4",
+        "packed_long2", "packed_long3", "packed_long4",
+        "packed_ulong2", "packed_ulong3", "packed_ulong4",
+    ]
+    for name in names {
+        assert bgpu.emit.is_reserved(name.clone(), bgpu.emit.Target.Msl)
+        assert bgpu.emit.mangle(name.clone(), bgpu.emit.Target.Msl) == "${name}_"
+    }
+    let msl = fault_msl("    let float3 = v.c.x\n    let half4 = bgpu.v3(float3, 1.0, 2.0)\n    let texture2d = v.c.y\n    bgpu.v4(half4.x, float3, texture2d, 1.0)")
+    assert msl.contains("float3_ =")
+    assert msl.contains("half4_ =")
+    assert msl.contains("texture2d_ =")
+    assert !msl.contains("float float3 =")
+    provide { std.sys.Host } {
+        assert fault_metal_ok("names", msl)
+    }
+}

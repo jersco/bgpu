@@ -1,0 +1,52 @@
+/// Regression tests for empty and duplicate-point blend spaces: construction
+/// through `try_new` reports emptiness as `None` instead of trapping later in
+/// sampling, and duplicate points never divide by zero.
+namespace bgpu.anim
+
+test "blendspace1d try_new rejects empty and mismatched spaces without trapping" {
+    let empty_points: Vec<f32> = []
+    let empty_poses: Vec<f32> = []
+    assert BlendSpace1D.try_new(empty_points.clone(), empty_poses.clone()).is_none()
+    let points: Vec<f32> = [0.0, 10.0]
+    let poses: Vec<f32> = [5.0]
+    assert BlendSpace1D.try_new(points.clone(), poses.clone()).is_none()
+    let good_points: Vec<f32> = [0.0, 10.0]
+    let good_poses: Vec<f32> = [0.0, 100.0]
+    let made = BlendSpace1D.try_new(good_points.clone(), good_poses.clone())
+    assert made.is_some()
+    let .Some(bs) = made else { return }
+    assert bs.sample1d(5.0) == 50.0
+}
+
+test "blendspace2d try_new rejects empty axes and a short grid without trapping" {
+    let no_x: Vec<f32> = []
+    let ys: Vec<f32> = [0.0, 10.0]
+    let grid: Vec<f32> = []
+    assert BlendSpace2D.try_new(no_x.clone(), ys.clone(), grid.clone()).is_none()
+    let xs: Vec<f32> = [0.0, 10.0]
+    let short_grid: Vec<f32> = [0.0, 100.0, 200.0]
+    assert BlendSpace2D.try_new(xs.clone(), ys.clone(), short_grid.clone()).is_none()
+    let full_grid: Vec<f32> = [0.0, 100.0, 200.0, 300.0]
+    let made = BlendSpace2D.try_new(xs.clone(), ys.clone(), full_grid.clone())
+    assert made.is_some()
+    let .Some(bs2) = made else { return }
+    assert bs2.sample2d(5.0, 5.0) == 150.0
+}
+
+test "blendspace1d duplicate points sample without dividing by zero" {
+    let points: Vec<f32> = [0.0, 10.0, 10.0, 20.0]
+    let poses: Vec<f32> = [0.0, 100.0, 300.0, 400.0]
+    let bs = BlendSpace1D.new(points.clone(), poses.clone())
+    assert bs.sample1d(5.0) == 50.0
+    assert bs.sample1d(10.0) == 300.0
+    assert bs.sample1d(15.0) == 350.0
+}
+
+test "blendspace2d duplicate axis points sample without dividing by zero" {
+    let xs: Vec<f32> = [0.0, 10.0, 10.0]
+    let ys: Vec<f32> = [0.0, 10.0]
+    let grid: Vec<f32> = [0.0, 100.0, 999.0, 200.0, 300.0, 999.0]
+    let bs = BlendSpace2D.new(xs.clone(), ys.clone(), grid.clone())
+    assert bs.sample2d(10.0, 0.0) == 999.0
+    assert bs.sample2d(5.0, 5.0) == 150.0
+}

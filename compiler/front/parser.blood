@@ -64,12 +64,17 @@ fn doc_parse_pragmas(text: str, mut pg: Pragmas) {
                 while j < n && count < 3u64 {
                     let c = text.byte(j)
                     if c >= 48u8 && c <= 57u8 {
-                        let v = 0u32
+                        // Saturate at u32::MAX instead of overflowing: the parser
+                        // turns the saturated sentinel into an ordinary error.
+                        let v = 0u64
                         while j < n && text.byte(j) >= 48u8 && text.byte(j) <= 57u8 {
-                            v = v * 10u32 + (text.byte(j) - 48u8).to_u32()
+                            if v < 4294967295u64 {
+                                v = v * 10u64 + (text.byte(j) - 48u8).to_u64()
+                                if v > 4294967295u64 { v = 4294967295u64 }
+                            }
                             j += 1u64
                         }
-                        vals[count] = v
+                        vals[count] = v.to_u32()
                         count += 1u64
                     } else if c == 41u8 {
                         break
@@ -156,6 +161,8 @@ struct Parser {
     diags: Vec<bgpu.ir.Diagnostic>
     allow_struct: bool
     pending: Pragmas
+    depth: u32
+    depth_reported: bool
 }
 
 fn Parser.peek(p: Parser) -> Token {
@@ -234,6 +241,14 @@ fn Parser.add_ty(mut p: Parser, t: TyRef) -> TyId {
 
 fn Parser.err(mut p: Parser, span: bgpu.ir.Span, msg: str) {
     p.diags.push(bgpu.ir.diag_err(msg.clone(), span))
+}
+
+/// Report the nesting-depth limit once per parse, at the offending token.
+fn Parser.depth_err(mut p: Parser, span: bgpu.ir.Span) {
+    if !p.depth_reported {
+        p.depth_reported = true
+        p.err(span, "nesting depth exceeds 256; expressions, unary operators and blocks may nest at most 256 deep")
+    }
 }
 
 fn Parser.advance(mut p: Parser) -> Token {
@@ -426,10 +441,22 @@ fn Parser.parse_type(mut p: Parser) -> TyId {
 
 fn Parser.parse_item(mut p: Parser) {
     let start_tok = p.peek()
+    let wg_reported = false
     while p.at(.Doc) {
         let dt = p.advance()
         let txt = p.text(dt)
         doc_parse_pragmas(txt, mut p.pending)
+        if !wg_reported {
+            match p.pending.workgroup_size {
+                .Some(vals) => {
+                    if vals[0u64] == 4294967295u32 || vals[1u64] == 4294967295u32 || vals[2u64] == 4294967295u32 {
+                        p.err(p.span_tok(dt), "`@bgpu.workgroup_size` dimension does not fit in u32")
+                        wg_reported = true
+                    }
+                }
+                .None => {}
+            }
+        }
     }
     let attrs = p.parse_attrs()
     if p.at(.KwPub) || p.at(.KwPriv) {
@@ -623,6 +650,11 @@ fn Parser.parse_block(mut p: Parser) -> BlockId {
         p.err(p.span_tok(open), "expected `{` to start a block, found `$got`")
         return p.add_block(BlockNode { stmts: [], tail: .None, span: p.span_tok(open) })
     }
+    if p.depth >= 256u32 {
+        p.depth_err(p.span_tok(open))
+        return p.add_block(BlockNode { stmts: [], tail: .None, span: p.span_tok(open) })
+    }
+    p.depth += 1u32
     p.advance()
     let saved = p.allow_struct
     p.allow_struct = true
@@ -655,6 +687,7 @@ fn Parser.parse_block(mut p: Parser) -> BlockId {
     let close = p.peek()
     p.expect(.RBrace)
     p.allow_struct = saved
+    p.depth -= 1u32
     let span = join_spans(p.span_tok(open), p.span_tok(close))
     p.add_block(BlockNode { stmts, tail, span })
 }
@@ -853,7 +886,15 @@ fn Parser.parse_stmt(mut p: Parser) -> StmtOrTail {
 // ── Expressions ──────────────────────────────────────────────────────────────
 
 fn Parser.parse_expr(mut p: Parser) -> ExprId {
-    p.parse_binary(1u32)
+    if p.depth >= 256u32 {
+        let t = p.peek()
+        p.depth_err(p.span_tok(t))
+        return p.add_expr(ExprKind.Error, p.span_tok(t))
+    }
+    p.depth += 1u32
+    let e = p.parse_binary(1u32)
+    p.depth -= 1u32
+    e
 }
 
 fn Parser.parse_binary(mut p: Parser, min_prec: u32) -> ExprId {
@@ -874,8 +915,15 @@ fn Parser.parse_binary(mut p: Parser, min_prec: u32) -> ExprId {
 
 fn Parser.parse_unary(mut p: Parser) -> ExprId {
     if p.at(.Minus) || p.at(.Bang) {
+        if p.depth >= 256u32 {
+            let t = p.advance()
+            p.depth_err(p.span_tok(t))
+            return p.add_expr(ExprKind.Error, p.span_tok(t))
+        }
+        p.depth += 1u32
         let t = p.advance()
         let v = p.parse_unary()
+        p.depth -= 1u32
         let op = if t.kind == .Minus { UnOp.Neg } else { UnOp.Not }
         let span = join_spans(p.span_tok(t), p.span_of_expr(v))
         return p.add_expr(ExprKind.Unary { op, value: v }, span)
@@ -1100,6 +1148,12 @@ fn Parser.parse_primary(mut p: Parser) -> ExprId {
 }
 
 fn Parser.parse_if_expr(mut p: Parser) -> ExprId {
+    if p.depth >= 256u32 {
+        let t = p.peek()
+        p.depth_err(p.span_tok(t))
+        return p.add_expr(ExprKind.Error, p.span_tok(t))
+    }
+    p.depth += 1u32
     let it = p.advance() // if
     let saved = p.allow_struct
     p.allow_struct = false
@@ -1118,10 +1172,17 @@ fn Parser.parse_if_expr(mut p: Parser) -> ExprId {
         }
     }
     let span = join_spans(p.span_tok(it), p.prev_span())
+    p.depth -= 1u32
     p.add_expr(ExprKind.If { cond, then_: then_b, else_: else_b }, span)
 }
 
 fn Parser.parse_match_expr(mut p: Parser) -> ExprId {
+    if p.depth >= 256u32 {
+        let t = p.peek()
+        p.depth_err(p.span_tok(t))
+        return p.add_expr(ExprKind.Error, p.span_tok(t))
+    }
+    p.depth += 1u32
     let mt = p.advance() // match
     let saved = p.allow_struct
     p.allow_struct = false
@@ -1194,6 +1255,7 @@ fn Parser.parse_match_expr(mut p: Parser) -> ExprId {
     let rb = p.peek()
     p.expect(.RBrace)
     let span = join_spans(p.span_tok(mt), p.span_tok(rb))
+    p.depth -= 1u32
     p.add_expr(ExprKind.Match { scrutinee: scrut, arms }, span)
 }
 
@@ -1206,6 +1268,8 @@ pub fn parse(sm: SourceMap, tokens: Vec<Token>, diags: Vec<bgpu.ir.Diagnostic>) 
         diags: diags.clone()
         allow_struct: true
         pending: Pragmas {}
+        depth: 0u32
+        depth_reported: false
     }
     while !p.at(.Eof) {
         let before = p.pos

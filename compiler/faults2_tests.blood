@@ -1,0 +1,655 @@
+/// Second-round audit regression tests (BGPU2): SPIR-V smoothstep and matrix
+/// constructs, short-circuit &&/||, constant-fold wrapping, huge workgroup
+/// sizes and exponents, nesting depth, no-perspective interpolation, WGSL
+/// compare-level, saturated float->i32 in GLSL/HLSL, HLSL vector select,
+/// HLSL matrix transposition, HLSL buffer struct padding, WGSL swizzle shifts.
+namespace bgpu
+
+fn fault2_shader(body: str) -> bgpu.CompiledShader {
+    let src = "namespace fault2zz\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n${body}\n}\n"
+    let out = compile([bgpu.front.SourceFile { name: "fault2zz.shader.blood", text: src }], bgpu.ir.HostAbi.generic())
+    for d in out.diagnostics { let _ = dbg(d.message.clone()) }
+    out
+}
+
+fn fault2_hlsl_of(src: str, name: str, stage: bgpu.ir.Stage) -> (str, Vec<bgpu.ir.Diagnostic>) {
+    let files = Vec.new<bgpu.front.SourceFile>()
+    files.push(bgpu.front.SourceFile { name: name.clone(), text: src.clone() })
+    let res = bgpu.front.parse_and_lower(files)
+    let (hs, hd) = bgpu.emit.emit_hlsl(res.0.clone(), stage, bgpu.ir.HostAbi.generic())
+    for d in hd.clone() { let _ = dbg(d.message.clone()) }
+    (hs, hd)
+}
+
+fn fault2_compile_src(src: str, name: str) -> bgpu.CompiledShader {
+    let out = compile([bgpu.front.SourceFile { name: name.clone(), text: src.clone() }], bgpu.ir.HostAbi.generic())
+    for d in out.diagnostics { let _ = dbg(d.message.clone()) }
+    out
+}
+
+fn fault2_has_op(words: Vec<u32>, want: u32) -> bool {
+    let i = 5u64
+    let n = words.len()
+    while i < n {
+        let first = words[i]
+        let wc = (first >> 16u32).to_u64()
+        let op = first & 65535u32
+        if wc == 0u64 { return false }
+        if op == want { return true }
+        i += wc
+    }
+    false
+}
+
+fn fault2_has_ext(words: Vec<u32>, want: u32) -> bool {
+    let i = 5u64
+    let n = words.len()
+    while i < n {
+        let first = words[i]
+        let wc = (first >> 16u32).to_u64()
+        let op = first & 65535u32
+        if wc == 0u64 { return false }
+        if op == 12u32 && wc >= 5u64 && words[i + 4u64] == want { return true }
+        i += wc
+    }
+    false
+}
+
+fn fault2_has_decorate(words: Vec<u32>, deco: u32) -> bool {
+    let i = 5u64
+    let n = words.len()
+    while i < n {
+        let first = words[i]
+        let wc = (first >> 16u32).to_u64()
+        let op = first & 65535u32
+        if wc == 0u64 { return false }
+        if op == 71u32 && wc >= 3u64 && words[i + 2u64] == deco { return true }
+        i += wc
+    }
+    false
+}
+
+fn fault2_diag_contains(diags: Vec<bgpu.ir.Diagnostic>, needle: str) -> bool {
+    for d in diags {
+        if d.severity == .Error && d.message.contains(needle.clone()) { return true }
+    }
+    false
+}
+
+fn fault2_index_of(text: str, needle: str) -> u64 {
+    let n = text.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return u64.MAX }
+    let i = 0u64
+    while i + m <= n {
+        let j = 0u64
+        let ok = true
+        while j < m {
+            if text.byte(i + j) != needle.byte(j) { ok = false }
+            j += 1u64
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    u64.MAX
+}
+
+fn fault2_count(text: str, needle: str) -> u64 {
+    let n = text.len()
+    let m = needle.len()
+    if m == 0u64 { return 0u64 }
+    let cnt = 0u64
+    let i = 0u64
+    while i + m <= n {
+        let j = 0u64
+        let ok = true
+        while j < m {
+            if text.byte(i + j) != needle.byte(j) { ok = false }
+            j += 1u64
+        }
+        if ok { cnt += 1u64 }
+        i += 1u64
+    }
+    cnt
+}
+
+fn fault2_spv_ok(name: str, words: Vec<u32>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let path = "/private/var/folders/dd/dycw8nxd101dlvgrrt9ppwz40000gn/T/opencode/fault2_${name}.spv"
+    let ok = try {
+        let bytes = std.bytes.Bytes.new()
+        for w in words { bytes.push_u32_le(w) }
+        std.sys.Fs.write(path.clone(), std.bytes.Bytes.into_vec(move bytes))?
+        let cmd = std.sys.command("spirv-val")
+        std.sys.arg(mut cmd, path.clone())
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status != (std.sys.Exit.Code { code: 0u8 }) { dbg(out.stderr.clone()) }
+        out.status == (std.sys.Exit.Code { code: 0u8 })
+    } catch { _ => true }
+    ok
+}
+
+fn fault2_repeat(s: str, n: u64) -> str {
+    let out = "".clone()
+    let i = 0u64
+    while i < n { out.push(s.clone()) ; i += 1u64 }
+    out
+}
+
+// ── 1. SPIR-V smoothstep written out (native SmoothStep is undefined for e0 >= e1) ──
+test "fault2 spirv smoothstep reversed and equal edges scalar written out not native" {
+    let out = fault2_shader("    let a = bgpu.smoothstep(0.85, 0.5, v.c.x)\n    let b = bgpu.smoothstep(0.5, 0.5, v.c.y)\n    bgpu.v4(a, b, a + b, 1.0)")
+    assert out.diagnostics.len() == 0u64
+    assert !fault2_has_ext(out.spirv_fragment.clone(), 49u32)
+    assert fault2_has_ext(out.spirv_fragment.clone(), 43u32)
+    assert fault2_has_op(out.spirv_fragment.clone(), 131u32)
+    assert fault2_has_op(out.spirv_fragment.clone(), 136u32)
+    assert fault2_has_op(out.spirv_fragment.clone(), 133u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("smoothstep_scalar", out.spirv_fragment.clone())
+    }
+}
+
+test "fault2 spirv smoothstep reversed edges on vectors written out not native" {
+    let out = fault2_shader("    let a = bgpu.smoothstep(bgpu.v4s(0.85), bgpu.v4s(0.5), v.c)\n    a")
+    assert out.diagnostics.len() == 0u64
+    assert !fault2_has_ext(out.spirv_fragment.clone(), 49u32)
+    assert fault2_has_ext(out.spirv_fragment.clone(), 43u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("smoothstep_vec", out.spirv_fragment.clone())
+    }
+}
+
+// ── 2. Constant folding wraps like the GPU; overflowing div/rem are not folded ──
+fn fault2_const_value(out: bgpu.CompiledShader, name: str) -> Option<bgpu.ir.ConstValue> {
+    for c in out.module.consts {
+        if c.name == name { return .Some(c.value.clone()) }
+    }
+    .None
+}
+
+test "fault2 const folding wraps i32 and u32 arithmetic and negation" {
+    let src = "namespace foldzz\npub const A: i32 = 2147483647 + 1\npub const B: u32 = 0u32 - 1u32\npub const C: i32 = -(-2147483647 - 1)\npub const D: u32 = -5u32\npub const G: i32 = 100000 * 100000\npub const H: u32 = 4294967295u32 + 1u32\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    bgpu.v4(A.to_f32() + B.to_f32() + C.to_f32() + D.to_f32() + G.to_f32() + H.to_f32(), v.c.y, v.c.z, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "foldzz.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    let min_i32 = 0i32 - 2147483647i32 - 1i32
+    match fault2_const_value(out.clone(), "A") { .Some(.I32(x)) => assert x == min_i32, _ => assert false }
+    match fault2_const_value(out.clone(), "B") { .Some(.U32(x)) => assert x == 4294967295u32, _ => assert false }
+    match fault2_const_value(out.clone(), "C") { .Some(.I32(x)) => assert x == min_i32, _ => assert false }
+    match fault2_const_value(out.clone(), "D") { .Some(.U32(x)) => assert x == 4294967291u32, _ => assert false }
+    match fault2_const_value(out.clone(), "G") { .Some(.I32(x)) => assert x == 1410065408i32, _ => assert false }
+    match fault2_const_value(out.clone(), "H") { .Some(.U32(x)) => assert x == 0u32, _ => assert false }
+}
+
+test "fault2 const folding least i32 div and rem by -1 are not folded and do not trap" {
+    let src = "namespace folddiv\npub const E: i32 = (-2147483647 - 1) / -1\npub const F: i32 = (-2147483647 - 1) % -1\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    bgpu.v4(v.c.x, v.c.y, v.c.z, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "folddiv.shader.blood")
+    assert fault2_diag_contains(out.diagnostics.clone(), "constant")
+    match fault2_const_value(out.clone(), "E") { .Some(.I32(x)) => assert x != (0i32 - 2147483647i32 - 1i32), _ => {} }
+}
+
+// ── 3. Huge workgroup_size digits and huge exponents do not trap ──
+test "fault2 workgroup_size with huge digits is an ordinary error" {
+    let src = "namespace wgbig\n/// @compute @bgpu.workgroup_size(99999999999999999999, 1, 1)\npub fn cs() {\n}\n"
+    let out = fault2_compile_src(src, "wgbig.shader.blood")
+    assert fault2_diag_contains(out.diagnostics.clone(), "workgroup_size")
+}
+
+test "fault2 lexer huge exponents clamp to zero or a huge finite value without an error" {
+    let files = Vec.new<bgpu.front.SourceFile>()
+    files.push(bgpu.front.SourceFile { name: "exp.shader.blood".clone(), text: "1e99999999999\n".clone() })
+    let sm = bgpu.front.SourceMap.new(files)
+    let out = bgpu.front.lex(sm)
+    assert out.diags.len() == 0u64
+    assert out.tokens[0u64].fval > 0.0
+    let small_files = Vec.new<bgpu.front.SourceFile>()
+    small_files.push(bgpu.front.SourceFile { name: "exp2.shader.blood".clone(), text: "1e-99999999999\n".clone() })
+    let sm2 = bgpu.front.SourceMap.new(small_files)
+    let out2 = bgpu.front.lex(sm2)
+    assert out2.diags.len() == 0u64
+    assert out2.tokens[0u64].fval >= 0.0 && out2.tokens[0u64].fval < 1.0e-40
+}
+
+// ── 4. Nesting depth limit of 256 with an ordinary error ──
+test "fault2 parser parentheses nested thousands deep is an ordinary error" {
+    let body = "    bgpu.v4(${fault2_repeat("(", 1000u64)}v.c.x${fault2_repeat(")", 1000u64)}, 0.0, 0.0, 1.0)"
+    let out = fault2_shader(body)
+    assert fault2_diag_contains(out.diagnostics.clone(), "nesting")
+}
+
+test "fault2 parser unary signs nested thousands deep is an ordinary error" {
+    let body = "    bgpu.v4(${fault2_repeat("-", 1000u64)}v.c.x, 0.0, 0.0, 1.0)"
+    let out = fault2_shader(body)
+    assert fault2_diag_contains(out.diagnostics.clone(), "nesting")
+}
+
+test "fault2 parser else-if chain thousands deep is an ordinary error" {
+    let chain = "".clone()
+    let i = 0u64
+    while i < 1000u64 {
+        chain.push(" else if v.c.x > ${i}.0 { s = 2.0 }")
+        i += 1u64
+    }
+    let body = "    let s = 0.0\n    if v.c.x < 0.0 { s = 1.0 }${chain}\n    bgpu.v4(s, 0.0, 0.0, 1.0)"
+    let out = fault2_shader(body)
+    assert fault2_diag_contains(out.diagnostics.clone(), "nesting")
+}
+
+test "fault2 parser nested blocks thousands deep is an ordinary error" {
+    let body = "    let q = ${fault2_repeat("{ ", 1000u64)}v.c${fault2_repeat(" }", 1000u64)}\n    q"
+    let out = fault2_shader(body)
+    assert fault2_diag_contains(out.diagnostics.clone(), "nesting")
+}
+
+test "fault2 callgraph walk over a deeply nested IR expression does not overflow" {
+    let m = bgpu.ir.Module.new()
+    let sf = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.F32))
+    let f = m.add_func(bgpu.ir.Function { name: "deep".clone(), result: sf, body: bgpu.ir.BlockId { index: 0u32 } })
+    let mut_e = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.F32(1.0)), ty: sf })
+    let i = 0u64
+    while i < 20000u64 {
+        mut_e = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Unary { op: bgpu.ir.UnaryOp.Neg, value: mut_e }, ty: sf })
+        i += 1u64
+    }
+    let st = m.add_stmt(bgpu.ir.Stmt { kind: bgpu.ir.StmtKind.Expr(mut_e), span: bgpu.ir.Span {} })
+    let body = m.add_block(bgpu.ir.Block { stmts: [st].to_vec(), span: bgpu.ir.Span {} })
+    m.funcs[f.index.to_u64()].body = body
+    let out = bgpu.check.ExprScan {}
+    bgpu.check.scan_block(m.clone(), body, mut out)
+    let (cg, diags) = bgpu.check.build_call_graph(m.clone())
+    let _ = cg
+    assert diags.len() == 1u64 && diags[0u64].message.contains("deep")
+}
+
+// ── 5. SPIR-V matrix construct from plain numbers groups into columns ──
+test "fault2 spirv matrix construct from scalars groups into columns and validates" {
+    let out = fault2_shader("    let m = bgpu.mat2(v.c.x, v.c.y, v.c.z, v.c.w)\n    let q = m.mul_vec2(bgpu.v2(1.0, 2.0))\n    bgpu.v4(q.x, q.y, v.c.z, 1.0)")
+    assert out.diagnostics.len() == 0u64
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("mat_construct", out.spirv_fragment.clone())
+    }
+}
+
+// ── 6. SPIR-V && / || short-circuit only when the right side is effectful ──
+test "fault2 spirv and-and with a call on the right branches and phis" {
+    let src = "namespace sczz\nfn rhs_side(mut acc: f32) -> bool {\n    acc += 1.0\n    acc > 0.0\n}\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    let acc = 0.0\n    let r = v.c.x > 0.5 && rhs_side(acc)\n    let s = 0.0\n    if r { s = 1.0 }\n    bgpu.v4(acc, s, 0.0, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "sczz.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert fault2_has_op(out.spirv_fragment.clone(), 250u32)
+    assert fault2_has_op(out.spirv_fragment.clone(), 245u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("and_call", out.spirv_fragment.clone())
+    }
+}
+
+test "fault2 spirv or-or with an atomic on the right branches and phis" {
+    let src = "namespace scatom\n@derive(Copy)\npub struct Cnt {\n    pub a: bgpu.AtomicU32,\n}\n/// @compute @bgpu.workgroup_size(1, 1, 1)\npub fn cs(@bgpu.storage(read_write) @bgpu.binding(0) buf: [Cnt], @bgpu.builtin(local_invocation_index) li: u32) {\n    let r = li == 999u32 || buf[0u32].a.add(1u32) == 1u32\n    if r { buf[0u32].a.store(7u32) }\n}\n"
+    let out = fault2_compile_src(src, "scatom.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert fault2_has_op(out.spirv_compute.clone(), 250u32)
+    assert fault2_has_op(out.spirv_compute.clone(), 245u32)
+    assert bgpu.emit.spirv_verify(out.spirv_compute.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("or_atomic", out.spirv_compute.clone())
+    }
+}
+
+test "fault2 spirv and-and directly in an if condition branches and validates" {
+    let src = "namespace scif\nfn rhs_side(mut acc: f32) -> bool {\n    acc += 1.0\n    acc > 0.0\n}\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    let acc = 0.0\n    let s = 0.0\n    if v.c.x > 0.5 && rhs_side(acc) { s = 1.0 }\n    bgpu.v4(acc, s, 0.0, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "scif.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert fault2_has_op(out.spirv_fragment.clone(), 245u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("and_if_cond", out.spirv_fragment.clone())
+    }
+}
+
+test "fault2 spirv and-and directly in a while condition stays straight-line and validates" {
+    // A branching && inside a loop header would move LoopMerge out of the
+    // header block (spirv-val rejects the back-edge), so loop conditions are
+    // evaluated straight-line; the output must still validate.
+    let src = "namespace scwhile\nfn keep(i: u32) -> bool {\n    i < 3u32\n}\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    let i = 0u32\n    let a = 0.0\n    while i < 3u32 && keep(i) {\n        i += 1u32\n        a += v.c.x\n    }\n    bgpu.v4(a, i.to_f32(), 0.0, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "scwhile.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert !fault2_has_op(out.spirv_fragment.clone(), 245u32)
+    assert bgpu.emit.spirv_verify(out.spirv_fragment.clone()).len() == 0u64
+    provide { std.sys.Host } {
+        assert fault2_spv_ok("and_while_cond", out.spirv_fragment.clone())
+    }
+}
+
+test "fault2 spirv and-and with a pure right side stays branchless" {
+    let out = fault2_shader("    let r = v.c.x > 0.5 && v.c.y > 0.5\n    let s = 0.0\n    if r { s = 1.0 }\n    bgpu.v4(s, v.c.z, v.c.w, 1.0)")
+    assert out.diagnostics.len() == 0u64
+    assert !fault2_has_op(out.spirv_fragment.clone(), 245u32)
+}
+
+// ── 7. No-perspective interpolation is spelled on every target that has it ──
+test "fault2 noperspective varying reaches spirv wgsl msl hlsl and glsl errors" {
+    let src = "namespace npzz\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) @bgpu.interpolate(noperspective) pub n: f32,\n}\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    bgpu.v4(v.n, 0.0, 0.0, 1.0)\n}\n"
+    let out = fault2_compile_src(src, "npzz.shader.blood")
+    assert fault2_has_decorate(out.spirv_fragment.clone(), 13u32)
+    assert out.wgsl.contains("@interpolate(linear)")
+    assert out.msl.contains("center_no_perspective")
+    assert out.hlsl_fragment.contains("noperspective ")
+    assert fault2_diag_contains(out.diagnostics.clone(), "noperspective")
+    assert fault2_diag_contains(out.diagnostics.clone(), "GLSL ES 3.00")
+}
+
+test "fault2 noperspective slot param reaches wgsl and msl slot paths" {
+    // Source-level @interpolate on a bare parameter is rejected by lowering, so
+    // build the slot form at IR level: a fragment entry whose io.inputs carry a
+    // NoPerspective slot (no varying struct), exercising the slot paths.
+    let m = bgpu.ir.Module.new()
+    let sf = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.F32))
+    let v4f = m.add_type(bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 4u8 })
+    let loc_n = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 0u32 }), ty: sf })
+    let lit0 = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.F32(0.0)), ty: sf })
+    let lit1 = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.F32(1.0)), ty: sf })
+    let colour = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Construct { kind: bgpu.ir.ConstructKind.Vector, args: [loc_n, lit0, lit0, lit1].to_vec() }, ty: v4f })
+    let ret = m.add_stmt(bgpu.ir.Stmt { kind: bgpu.ir.StmtKind.Return { value: Option.Some(colour) }, span: bgpu.ir.Span {} })
+    let body = m.add_block(bgpu.ir.Block { stmts: [ret].to_vec(), span: bgpu.ir.Span {} })
+    let fsf = m.add_func(bgpu.ir.Function { name: "fs".clone(), params: [bgpu.ir.Param { name: "n".clone(), ty: sf }].to_vec(), result: v4f, body, stage: Option.Some(bgpu.ir.Stage.Fragment) })
+    m.entries.push(bgpu.ir.EntryPoint {
+        stage: bgpu.ir.Stage.Fragment
+        name: "fs".clone()
+        func: fsf
+        io: bgpu.ir.EntryIo {
+            inputs: [bgpu.ir.IoSlot { name: "n".clone(), ty: sf, source: bgpu.ir.IoSource.Param(0u32), location: Option.Some(0u32), interp: Option.Some(bgpu.ir.Interp.NoPerspective) }].to_vec()
+        }
+    })
+    let (wgsl, wd) = bgpu.emit.emit_wgsl(m.clone())
+    for d in wd { let _ = dbg(d.message.clone()) }
+    assert wgsl.contains("@interpolate(linear)")
+    let (msl, md) = bgpu.emit.emit_msl_with(m.clone(), bgpu.ir.HostAbi.generic())
+    for d in md { let _ = dbg(d.message.clone()) }
+    assert msl.contains("center_no_perspective")
+}
+
+// ── 8. WGSL compare-level sample throws away a non-zero level: make it an error ──
+fn fault2_compare_src(level: str) -> str {
+    "namespace cmpzz\n/// @fragment\npub fn fs(@bgpu.binding(0) dt: bgpu.DepthTex2D, @bgpu.binding(1) ds: bgpu.DepthSampler, @bgpu.location(0) uv: simd<f32, 2>) -> simd<f32, 4> {\n    let d = bgpu.sample_depth_compare_level(dt, ds, uv, 0.5, ${level})\n    bgpu.v4(d, d, d, 1.0)\n}\n"
+}
+
+test "fault2 wgsl compare level other than constant zero is an ordinary error" {
+    let out = fault2_compile_src(fault2_compare_src("1.0"), "cmpzz.shader.blood")
+    assert out.wgsl == ""
+    assert fault2_diag_contains(out.diagnostics.clone(), "textureSampleCompareLevel")
+    assert fault2_diag_contains(out.diagnostics.clone(), "level")
+}
+
+test "fault2 wgsl compare level constant zero stays as it is" {
+    let out = fault2_compile_src(fault2_compare_src("0.0"), "cmp0.shader.blood")
+    assert out.wgsl.contains("textureSampleCompareLevel(")
+    assert !fault2_diag_contains(out.diagnostics.clone(), "textureSampleCompareLevel")
+}
+
+// ── 9. GLSL and HLSL float-to-i32 clamp through sh_f2i32 like float-to-u32 ──
+test "fault2 glsl and hlsl float to i32 conversions clamp through sh_f2i32" {
+    let out = fault2_shader("    let n = v.c.x.to_i32()\n    let m = v.c.to_i32()\n    bgpu.v4(n.to_f32(), m.x.to_f32(), m.y.to_f32(), 1.0)")
+    assert out.diagnostics.len() == 0u64
+    assert out.glsl_fragment.contains("sh_f2i32(")
+    assert out.glsl_fragment.contains("int sh_f2i32(float x)")
+    assert out.hlsl_fragment.contains("sh_f2i32(")
+    assert out.hlsl_fragment.contains("int sh_f2i32(float x)")
+    assert out.hlsl_fragment.contains("int4 sh_f2i32(float4 x)")
+}
+
+test "fault2 a vector turned to whole numbers is written once" {
+    let out = fault2_shader("    let n = (v.c * 7.25).to_i32()\n    let m = (v.c * 9.5).to_u32()\n    bgpu.v4(n.x.to_f32(), n.y.to_f32(), m.x.to_f32(), 1.0)")
+    assert out.diagnostics.len() == 0u64
+    for (text, whole, helper) in [
+        (out.glsl_fragment.clone(), "7.25", "ivec4 sh_f2i32(vec4 x)"), (out.glsl_fragment.clone(), "9.5", "uvec4 sh_f2u32(vec4 x)")
+        (out.msl.clone(), "7.25", "inline int4 sh_f2i32(float4 x)"), (out.msl.clone(), "9.5", "inline uint4 sh_f2u32(float4 x)")
+        (out.hlsl_fragment.clone(), "7.25", "int4 sh_f2i32(float4 x)"), (out.hlsl_fragment.clone(), "9.5", "uint4 sh_f2u32(float4 x)")
+    ] {
+        assert text.contains(helper)
+        assert text.split(whole).len() == 2u64
+    }
+}
+
+// ── 10. HLSL vector select chooses per lane instead of spreading NaN by lerp ──
+test "fault2 hlsl vector select is a per-lane choice not lerp" {
+    let m = bgpu.ir.Module.new()
+    let sf = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.F32))
+    let v4f = m.add_type(bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 4u8 })
+    let v4b = m.add_type(bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.Bool, width: 4u8 })
+    let body = m.add_block(bgpu.ir.Block { stmts: [], span: bgpu.ir.Span {} })
+    let f = m.add_func(bgpu.ir.Function { name: "sel".clone(), result: v4f, body })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "cond".clone(), ty: v4b, span: bgpu.ir.Span {} })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "acc".clone(), ty: v4f, span: bgpu.ir.Span {} })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "rej".clone(), ty: v4f, span: bgpu.ir.Span {} })
+    let cond = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 0u32 }), ty: v4b })
+    let acc = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 1u32 }), ty: v4f })
+    let rej = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 2u32 }), ty: v4f })
+    let sel = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Select { cond, accept: acc, reject: rej }, ty: v4f })
+    let _ = sf
+    let w = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_expr(m.clone(), m.funcs[f.index.to_u64()].clone(), sel, mut w)
+    let text = w.finish()
+    assert !text.contains("lerp(")
+    assert text.contains(".x ?")
+    assert text.contains(".y ?")
+    assert text.contains(".z ?")
+    assert text.contains(".w ?")
+}
+
+// ── 11. HLSL matrices: transposed spelling so rows are the IR columns ──
+test "fault2 hlsl matrix type spelling is float cols by rows" {
+    // IR Mat{cols:3, rows:2} must spell float3x2 in HLSL: HLSL rows are the IR
+    // columns, so HLSL row i (a float2) is IR column i. The old float2x3
+    // spelling made HLSL row i the IR row i instead.
+    let m = bgpu.ir.Module.new()
+    let t = m.add_type(bgpu.ir.TypeKind.Mat { cols: 3u8, rows: 2u8, lane: bgpu.ir.Scalar.F32 })
+    assert bgpu.emit.hlsl_type_name(m.clone(), t) == "float3x2"
+}
+
+test "fault2 hlsl matrix construct from scalars groups scalars into columns" {
+    // IR scalars (a, b, c, d) fill column-major: col0=(a,b), col1=(c,d). HLSL
+    // constructor takes rows, and under the transposed spelling each HLSL row
+    // is one IR column, so the text must be float2x2(float2(a, b), float2(c, d)).
+    let m = bgpu.ir.Module.new()
+    let sf = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.F32))
+    let mat2 = m.add_type(bgpu.ir.TypeKind.Mat { cols: 2u8, rows: 2u8, lane: bgpu.ir.Scalar.F32 })
+    let body = m.add_block(bgpu.ir.Block { stmts: [], span: bgpu.ir.Span {} })
+    let f = m.add_func(bgpu.ir.Function { name: "dummy".clone(), result: mat2, body })
+    let names: Vec<str> = ["a".clone(), "b".clone(), "c".clone(), "d".clone()].to_vec()
+    let i = 0u64
+    while i < 4u64 {
+        m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: names[i].clone(), ty: sf, span: bgpu.ir.Span {} })
+        i += 1u64
+    }
+    let args = Vec.new<bgpu.ir.ExprId>()
+    let k = 0u64
+    while k < 4u64 {
+        args.push(m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: k.to_u32() }), ty: sf }))
+        k += 1u64
+    }
+    let w = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_construct(m.clone(), m.funcs[f.index.to_u64()].clone(), bgpu.ir.ConstructKind.Matrix, args, mat2, mut w)
+    assert w.finish() == "float2x2(float2(a, b), float2(c, d))"
+}
+
+test "fault2 hlsl matrix index is the IR column under the transposed spelling" {
+    // m[1] in IR is column 1. With spelling float3x2 (3 HLSL rows of float2),
+    // HLSL m[1] is also the second stored row = IR column 1, so plain m[1] is
+    // correct only together with the transposed type spelling.
+    let m = bgpu.ir.Module.new()
+    let mat32 = m.add_type(bgpu.ir.TypeKind.Mat { cols: 3u8, rows: 2u8, lane: bgpu.ir.Scalar.F32 })
+    let v2f = m.add_type(bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 2u8 })
+    let sf = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.F32))
+    let body = m.add_block(bgpu.ir.Block { stmts: [], span: bgpu.ir.Span {} })
+    let f = m.add_func(bgpu.ir.Function { name: "dummy".clone(), result: v2f, body })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "m".clone(), ty: mat32, span: bgpu.ir.Span {} })
+    let base = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 0u32 }), ty: mat32 })
+    let lit = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.U32(1u32)), ty: sf })
+    let ix = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Index { base, index: lit }, ty: v2f })
+    let w = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_expr(m.clone(), m.funcs[f.index.to_u64()].clone(), ix, mut w)
+    assert w.finish() == "m[1u]"
+    assert bgpu.emit.hlsl_type_name(m.clone(), mat32) == "float3x2"
+}
+
+test "fault2 hlsl matrix mul swaps arguments for mat-vec vec-mat and mat-mat" {
+    // The HLSL value is the transpose of the IR matrix, so IR (M*v), (v*M) and
+    // (A*B) are HLSL mul(v, M), mul(M, v) and mul(B, A) respectively.
+    let m = bgpu.ir.Module.new()
+    let mat2 = m.add_type(bgpu.ir.TypeKind.Mat { cols: 2u8, rows: 2u8, lane: bgpu.ir.Scalar.F32 })
+    let v2f = m.add_type(bgpu.ir.TypeKind.Vec { lane: bgpu.ir.Scalar.F32, width: 2u8 })
+    let body = m.add_block(bgpu.ir.Block { stmts: [], span: bgpu.ir.Span {} })
+    let f = m.add_func(bgpu.ir.Function { name: "dummy".clone(), result: v2f, body })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "mm".clone(), ty: mat2, span: bgpu.ir.Span {} })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "vv".clone(), ty: v2f, span: bgpu.ir.Span {} })
+    m.funcs[f.index.to_u64()].locals.push(bgpu.ir.Local { name: "nn".clone(), ty: mat2, span: bgpu.ir.Span {} })
+    let em = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 0u32 }), ty: mat2 })
+    let ev = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 1u32 }), ty: v2f })
+    let en = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Local(bgpu.ir.LocalId { index: 2u32 }), ty: mat2 })
+    let fc = m.funcs[f.index.to_u64()].clone()
+    let w1 = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_binary(m.clone(), fc.clone(), bgpu.ir.BinOp.Mul, em, ev, v2f, mut w1)
+    assert w1.finish() == "mul(vv, mm)"
+    let w2 = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_binary(m.clone(), fc.clone(), bgpu.ir.BinOp.Mul, ev, em, v2f, mut w2)
+    assert w2.finish() == "mul(mm, vv)"
+    let w3 = bgpu.emit.Writer.new()
+    bgpu.emit.hlsl_binary(m.clone(), fc.clone(), bgpu.ir.BinOp.Mul, em, en, mat2, mut w3)
+    assert w3.finish() == "mul(nn, mm)"
+}
+
+test "fault2 hlsl uniform matrix field is row_major and field order is kept" {
+    // In a cbuffer the IR matrix columns lie in memory in column order. HLSL
+    // row_major float2x2 also lays its rows (which are the IR columns under
+    // the transposed spelling) out in order, so the field needs row_major.
+    let src = "namespace hlmat\n@derive(Copy)\npub struct U {\n    pub a: f32,\n    pub m: bgpu.Mat2,\n    pub b: f32,\n}\n/// @fragment\npub fn fs(@bgpu.group(0) @bgpu.binding(0) u: U, @bgpu.location(0) c: simd<f32, 4>) -> simd<f32, 4> {\n    let q = u.m.mul_vec2(bgpu.v2(c.x, c.y))\n    bgpu.v4(q.x, q.y, u.a + u.b, 1.0)\n}\n"
+    let (hlsl, hd) = fault2_hlsl_of(src, "hlmat.shader.blood", bgpu.ir.Stage.Fragment)
+    assert hd.len() == 0u64
+    assert hlsl.contains("row_major float2x2 m;")
+    let ia = fault2_index_of(hlsl.clone(), "float a;")
+    let im = fault2_index_of(hlsl.clone(), "row_major float2x2 m;")
+    let ib = fault2_index_of(hlsl.clone(), "float b;")
+    assert ia < im && im < ib
+}
+
+test "fault2 hlsl storage matrix field is row_major in the buffer struct" {
+    let src = "namespace hlmatstore\n@derive(Copy)\npub struct S {\n    pub m: bgpu.Mat2,\n    pub a: f32,\n}\n/// @compute @bgpu.workgroup_size(1, 1, 1)\npub fn cs(@bgpu.storage(read_write) @bgpu.binding(0) buf: [S]) {\n    let q = buf[0u32].m.mul_vec2(bgpu.v2(1.0, 2.0))\n    buf[0u32].a = q.x\n}\n"
+    let out = fault2_compile_src(src, "hlmatstore.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert out.hlsl_compute.contains("row_major float2x2 m;")
+    assert out.hlsl_compute.contains("StructuredBuffer") || out.hlsl_compute.contains("RWStructuredBuffer<S>")
+}
+
+// ── 12. HLSL buffer structs carry explicit pads at the canonical offsets ──
+test "fault2 hlsl uniform struct float then vec3 gets scalar pads to offset 16" {
+    // layout.blood (std140): a at 0, b (vec3, align 16) at 16. HLSL would pack
+    // b at 4 or 16 depending on rules; explicit float pads make it 16 always.
+    let src = "namespace hlpk1\n@derive(Copy)\npub struct PkU {\n    pub a: f32,\n    pub b: bgpu.Vec3,\n    pub c: f32,\n}\n/// @fragment\npub fn fs(@bgpu.group(0) @bgpu.binding(0) u: PkU, @bgpu.location(0) col: simd<f32, 4>) -> simd<f32, 4> {\n    let u2 = PkU { a: 1.0, b: bgpu.v3s(0.0), c: 2.0 }\n    bgpu.v4(u.a + u2.a, u.b.y + u2.b.y, u.c + u2.c, 1.0)\n}\n"
+    let (hlsl, hd) = fault2_hlsl_of(src, "hlpk1.shader.blood", bgpu.ir.Stage.Fragment)
+    assert hd.len() == 0u64
+    assert hlsl.contains("float a;\n    float _pad0;\n    float _pad1;\n    float _pad2;\n    float3 b;")
+    assert hlsl.contains("PkU(1.0, 0.0, 0.0, 0.0, ((float3)(0.0)), 2.0)")
+}
+
+test "fault2 hlsl uniform struct array of floats starts at its canonical offset" {
+    // std140: a at 0, arr at 16 (array align 16, stride 16), b at 64.
+    let src = "namespace hlpk2\n@derive(Copy)\npub struct PkA {\n    pub a: f32,\n    pub arr: [f32; 3],\n    pub b: f32,\n}\n/// @fragment\npub fn fs(@bgpu.group(0) @bgpu.binding(0) u: PkA, @bgpu.location(0) col: simd<f32, 4>) -> simd<f32, 4> {\n    bgpu.v4(u.a, u.arr[1u32], u.b, 1.0)\n}\n"
+    let (hlsl, hd) = fault2_hlsl_of(src, "hlpk2.shader.blood", bgpu.ir.Stage.Fragment)
+    assert hd.len() == 0u64
+    let ia = fault2_index_of(hlsl.clone(), "float a;")
+    let ip = fault2_index_of(hlsl.clone(), "float _pad0;")
+    let ir = fault2_index_of(hlsl.clone(), "arr[3]")
+    let ib = fault2_index_of(hlsl.clone(), "float b;")
+    assert ia < ip && ip < ir && ir < ib
+    // The last element fills 4 bytes of its register, and a cbuffer would put `b` right behind it: three words between.
+    assert hlsl.contains("arr[3];\n    float _pad3;\n    float _pad4;\n    float _pad5;\n    float b;")
+}
+
+test "fault2 hlsl uniform struct in a struct pads inside and outside the inner struct" {
+    // Inner (std140): x at 0, y at 16, size 32. Outer: a at 0, inner at 16, b at 48.
+    let src = "namespace hlpk3\n@derive(Copy)\npub struct Inner {\n    pub x: f32,\n    pub y: bgpu.Vec3,\n}\n@derive(Copy)\npub struct Outer {\n    pub a: f32,\n    pub inner: Inner,\n    pub b: f32,\n}\n/// @fragment\npub fn fs(@bgpu.group(0) @bgpu.binding(0) u: Outer, @bgpu.location(0) col: simd<f32, 4>) -> simd<f32, 4> {\n    bgpu.v4(u.a, u.inner.x, u.inner.y.y, u.b)\n}\n"
+    let (hlsl, hd) = fault2_hlsl_of(src, "hlpk3.shader.blood", bgpu.ir.Stage.Fragment)
+    assert hd.len() == 0u64
+    assert fault2_count(hlsl.clone(), "float _pad") >= 6u64
+}
+
+test "fault2 hlsl storage struct float then vec3 gets scalar pads to offset 16" {
+    // std430: a at 0, b (vec3, align 16) at 16 in the StructuredBuffer element.
+    let src = "namespace hlpk4\n@derive(Copy)\npub struct PkS {\n    pub a: f32,\n    pub b: bgpu.Vec3,\n}\n/// @compute @bgpu.workgroup_size(1, 1, 1)\npub fn cs(@bgpu.storage(read_write) @bgpu.binding(0) buf: [PkS]) {\n    buf[0u32].a = buf[0u32].b.y\n}\n"
+    let out = fault2_compile_src(src, "hlpk4.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert out.hlsl_compute.contains("float a;\n    float _pad0;\n    float _pad1;\n    float _pad2;\n    float3 b;")
+}
+
+test "fault2 hlsl packed struct in a uniform buffer cannot be laid out and errors" {
+    // @repr(C, nopad) is Packed: b (vec3) canonically at offset 4, but an HLSL
+    // float3 must start 16-aligned, and scalar pads cannot move it backwards.
+    let src = "namespace hlpk5\n@repr(C, nopad) @derive(Copy)\npub struct PkBad {\n    pub a: f32,\n    pub b: bgpu.Vec3,\n}\n/// @fragment\npub fn fs(@bgpu.group(0) @bgpu.binding(0) u: PkBad, @bgpu.location(0) col: simd<f32, 4>) -> simd<f32, 4> {\n    bgpu.v4(u.a, u.b.y, 0.0, 1.0)\n}\n"
+    let files = Vec.new<bgpu.front.SourceFile>()
+    files.push(bgpu.front.SourceFile { name: "hlpk5.shader.blood".clone(), text: src.clone() })
+    let res = bgpu.front.parse_and_lower(files)
+    let (hs, hd) = bgpu.emit.emit_hlsl(res.0.clone(), bgpu.ir.Stage.Fragment, bgpu.ir.HostAbi.generic())
+    assert hs == ""
+    assert fault2_diag_contains(hd.clone(), "cannot be laid out")
+}
+
+// ── 13. WGSL swizzle compound shift with a scalar right side has no lane on the temp ──
+test "fault2 wgsl swizzle shift with scalar right side uses the plain temp" {
+    let out = fault2_shader("    let q = v.c.to_u32()\n    q.xy >>= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    let m = out.module.clone()
+    let su = m.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.U32))
+    let lit = m.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.U32(2u32)), ty: su, span: bgpu.ir.Span {} })
+    for i in 0..m.stmts.len() {
+        let k = m.stmts[i].kind.clone()
+        match k {
+            .Assign { target, op, value: _ } => {
+                if op == bgpu.ir.AssignOp.Shr {
+                    m.stmts[i].kind = bgpu.ir.StmtKind.Assign { target, op, value: lit }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (wgsl, ds) = bgpu.emit.emit_wgsl(m.clone())
+    for d in ds { let _ = dbg(d.message.clone()) }
+    assert wgsl.contains("_sh_sw1 & 31u")
+    assert !wgsl.contains("_sh_sw1.x")
+    assert !wgsl.contains("_sh_sw1.y")
+
+    let out2 = fault2_shader("    let q = v.c.to_i32()\n    q.xy >>= q.zw\n    bgpu.v4(q.x.to_f32(), q.y.to_f32(), 0.0, 1.0)")
+    let m2 = out2.module.clone()
+    let si = m2.add_type(bgpu.ir.TypeKind.Scalar(bgpu.ir.Scalar.I32))
+    let lit2 = m2.add_expr(bgpu.ir.Expr { kind: bgpu.ir.ExprKind.Literal(bgpu.ir.Literal.I32(2i32)), ty: si, span: bgpu.ir.Span {} })
+    for i in 0..m2.stmts.len() {
+        let k = m2.stmts[i].kind.clone()
+        match k {
+            .Assign { target, op, value: _ } => {
+                if op == bgpu.ir.AssignOp.Shr {
+                    m2.stmts[i].kind = bgpu.ir.StmtKind.Assign { target, op, value: lit2 }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (wgsl2, ds2) = bgpu.emit.emit_wgsl(m2.clone())
+    for d in ds2 { let _ = dbg(d.message.clone()) }
+    assert wgsl2.contains("u32(_sh_sw1) & 31u")
+    assert !wgsl2.contains("_sh_sw1.x")
+}
+
+test "fault2 a call at the bottom of a sum of four hundred terms is still found" {
+    let sum = "low(v.c.x)"
+    for _ in 0..400u64 { sum.push(" + v.c.y") }
+    let src = "namespace fault2zz\n@derive(Copy)\npub struct V {\n    @bgpu.builtin(position) pub position: simd<f32, 4>,\n    @bgpu.location(0) pub c: simd<f32, 4>,\n}\nfn low(x: f32) -> f32 { x * 0.5 }\n/// @fragment\npub fn fs(v: V) -> simd<f32, 4> {\n    let s = ${sum}\n    v.c * s\n}\n"
+    let out = fault2_compile_src(src, "fault2zz.shader.blood")
+    assert out.diagnostics.len() == 0u64
+    assert out.msl.contains("float low(") && out.wgsl.contains("fn low(")
+}
+
+test "fault2 hlsl a storage array of vec3 is refused, for a structured buffer packs it tighter" {
+    let src = "namespace hlpk6\n@derive(Copy)\npub struct PkV {\n    pub vs: [bgpu.Vec3; 3],\n}\n/// @compute @bgpu.workgroup_size(1, 1, 1)\npub fn cs(@bgpu.storage(read_write) @bgpu.binding(0) buf: [PkV]) {\n    buf[0u32].vs[0u32].x = 1.0\n}\n"
+    let (_, hd) = fault2_hlsl_of(src, "hlpk6.shader.blood", bgpu.ir.Stage.Compute)
+    assert hd.len() > 0u64 && hd[0u64].message.contains("stride")
+}

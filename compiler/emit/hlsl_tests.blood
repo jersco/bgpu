@@ -674,10 +674,10 @@ test "hlsl mat4 mul" {
     let (vs, vd) = emit_hlsl(m, .Vertex, bgpu.ir.HostAbi.generic())
     assert vd.len() == 0u64
     dbg(vs.clone())
-    assert vs.contains("cbuffer mvp_cb : register(b0, space0) { float4x4 mvp; };")
+    assert vs.contains("cbuffer mvp_cb : register(b0, space0) { row_major float4x4 mvp; };")
     assert vs.contains("float4x4 xform2(float4x4 a, float4x4 b)")
-    assert vs.contains("mul(m, p)")
-    assert vs.contains("mul(a, b)")
+    assert vs.contains("mul(p, m)")
+    assert vs.contains("mul(b, a)")
     assert vs.contains("xform2(mvp, mvp)")
     assert vs.contains("xform(m2, pos)")
     assert vs.contains("float4 position : SV_POSITION;")

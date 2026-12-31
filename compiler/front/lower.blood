@@ -379,8 +379,8 @@ fn const_binop(op: BinOp, a: bgpu.ir.ConstValue, b: bgpu.ir.ConstValue) -> Optio
             .Add => .Some(.I32(x + y))
             .Sub => .Some(.I32(x - y))
             .Mul => .Some(.I32(x * y))
-            .Div => if y == 0i32 { .None } else { .Some(.I32(x / y)) }
-            .Rem => if y == 0i32 { .None } else { .Some(.I32(x % y)) }
+            .Div => if y == 0i32 || (x == -2147483647i32 - 1i32 && y == -1i32) { .None } else { .Some(.I32(x / y)) }
+            .Rem => if y == 0i32 || (x == -2147483647i32 - 1i32 && y == -1i32) { .None } else { .Some(.I32(x % y)) }
             .And => .Some(.I32(x & y))
             .Or => .Some(.I32(x | y))
             .Xor => .Some(.I32(x ^ y))
@@ -1575,6 +1575,7 @@ fn args2cv(a: bgpu.ir.ConstValue, b: bgpu.ir.ConstValue) -> Vec<bgpu.ir.ConstVal
     v
 }
 
+@overflow(wrap)
 fn const_neg(v: bgpu.ir.ConstValue) -> Option<bgpu.ir.ConstValue> {
     match v {
         .F32(x) => .Some(.F32(-x))

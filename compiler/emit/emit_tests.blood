@@ -1465,7 +1465,7 @@ test "mangle escapes backend keywords and preserves ABI names" {
     assert mangle("metal", .Msl) == "metal_"
     assert mangle("constant", .Msl) == "constant_"
     assert mangle("kernel", .Msl) == "kernel_"
-    assert mangle("texture2d", .Msl) == "texture2d"
+    assert mangle("texture2d", .Msl) == "texture2d_"
     // WGSL
     assert mangle("let", .Wgsl) == "let_"
     assert mangle("var", .Wgsl) == "var_"
@@ -1939,7 +1939,7 @@ pub struct ProbeIds {
 
 /// Fragment probe: bare params frag_coord(@builtin FragCoord)/uv/dir/kind, depth-compare
 /// sampling (plain + level), cube sampling, and a switch (default iff `with_default`).
-pub fn build_probe(with_default: bool) -> ProbeIds {
+pub fn build_probe(with_default: bool, level: f32 = 1.0) -> ProbeIds {
     let m = bgpu.ir.Module.new()
     let sf = t_f32(mut m)
     let su = t_u32(mut m)
@@ -1996,7 +1996,7 @@ pub fn build_probe(with_default: bool) -> ProbeIds {
 
     let shadow_x = ex_intr(mut m, .TextureSampleCompare, [ex_global(mut m, g_shadow), ex_global(mut m, g_edge), p_uv, lit_f(mut m, 0.5)], sf)
     stmts.push(st_let(mut m, l_shadow, shadow_x))
-    let lvl_x = ex_intr(mut m, .TextureSampleCompareLevel, [ex_global(mut m, g_shadow), ex_global(mut m, g_edge), p_uv, lit_f(mut m, 0.5), lit_f(mut m, 1.0)], sf)
+    let lvl_x = ex_intr(mut m, .TextureSampleCompareLevel, [ex_global(mut m, g_shadow), ex_global(mut m, g_edge), p_uv, lit_f(mut m, 0.5), lit_f(mut m, level)], sf)
     stmts.push(st_let(mut m, l_shadow_lvl, lvl_x))
     let cube_x = ex_intr(mut m, .TextureSample, [ex_global(mut m, g_cube), ex_global(mut m, g_csamp), p_dir], v4f)
     stmts.push(st_let(mut m, l_cube, cube_x))
@@ -2148,7 +2148,10 @@ test "compare sampling fragcoord and cube texture emission" {
     assert fs.contains("texture(picture1_fs, dir)")
     assert fs.contains("gl_FragCoord")
 
-    let (wg, wd) = emit_wgsl(built.m)
+    // WGSL samples level 0 only, so another level is refused and not left out.
+    let (none, why) = emit_wgsl(built.m)
+    assert none == "" && why.len() == 1u64 && why[0u64].message.contains("level")
+    let (wg, wd) = emit_wgsl(build_probe(true, 0.0).m)
     assert wd.len() == 0u64
     dbg(wg.clone())
     assert wg.contains("@group(0) @binding(4) var shadow_map: texture_depth_2d;")
@@ -2162,7 +2165,7 @@ test "compare sampling fragcoord and cube texture emission" {
 }
 
 test "wgsl switch without default fails closed" {
-    let no_default = build_probe(false)
+    let no_default = build_probe(false, 0.0)
     let (wg, wd) = emit_wgsl(no_default.m)
     assert wg == ""
     assert wd.len() == 1u64
@@ -2173,7 +2176,7 @@ test "wgsl switch without default fails closed" {
     assert fd.len() == 0u64
     assert fs.contains("switch (kind) {")
 
-    let with_default = build_probe(true)
+    let with_default = build_probe(true, 0.0)
     let (wg2, wd2) = emit_wgsl(with_default.m)
     assert wd2.len() == 0u64
     assert wg2.contains("switch (")

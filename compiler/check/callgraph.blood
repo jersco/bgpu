@@ -11,6 +11,8 @@ pub struct IntrinsicSite {
 /// Everything one walk of a function body collects. Shared by the call-graph
 /// builder, the uniformity analyzer's dirtiness pass, and the ABI validator.
 pub struct ExprScan {
+    /// Something lay deeper than was looked at.
+    pub too_deep: bool = false
     pub calls: Vec<bgpu.ir.FuncId> = []
     pub globals: Vec<bgpu.ir.GlobalId> = []
     pub consts: Vec<bgpu.ir.ConstId> = []
@@ -47,47 +49,60 @@ pub fn collect_type_structs(m: bgpu.ir.Module, tid: bgpu.ir.TypeId, mut out: Exp
     }
 }
 
+/// How deep a function may be. A long sum is as deep as it has terms; past this it is an error, never half read.
+priv const SCAN_MOST: u32 = 4096u32
+
 pub fn scan_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut out: ExprScan) {
+    scan_block_d(m, b, mut out, 0u32)
+}
+
+priv fn scan_block_d(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut out: ExprScan, depth: u32) {
+    if depth > SCAN_MOST { out.too_deep = true; return }
     if b.index >= m.blocks.len() { return }
     for s in m.blocks[b.index].stmts {
-        scan_stmt(m, s, mut out)
+        scan_stmt_d(m, s, mut out, depth + 1u32)
     }
 }
 
 pub fn scan_stmt(m: bgpu.ir.Module, sid: bgpu.ir.StmtId, mut out: ExprScan) {
+    scan_stmt_d(m, sid, mut out, 0u32)
+}
+
+priv fn scan_stmt_d(m: bgpu.ir.Module, sid: bgpu.ir.StmtId, mut out: ExprScan, depth: u32) {
+    if depth > SCAN_MOST { out.too_deep = true; return }
     if sid.index >= m.stmts.len() { return }
     let span = m.stmts[sid.index].span
     match m.stmts[sid.index].kind {
-        .Let { init, .. } => scan_expr(m, init, mut out),
+        .Let { init, .. } => scan_expr_d(m, init, mut out, depth + 1u32),
         .Var { init, .. } => {
-            if init is .Some(e) { scan_expr(m, e, mut out) }
+            if init is .Some(e) { scan_expr_d(m, e, mut out, depth + 1u32) }
         }
         .Assign { target, value, .. } => {
-            scan_expr(m, target, mut out)
-            scan_expr(m, value, mut out)
+            scan_expr_d(m, target, mut out, depth + 1u32)
+            scan_expr_d(m, value, mut out, depth + 1u32)
         }
-        .Expr(e) => scan_expr(m, e, mut out),
+        .Expr(e) => scan_expr_d(m, e, mut out, depth + 1u32),
         .If { cond, then_, else_ } => {
-            scan_expr(m, cond, mut out)
-            scan_block(m, then_, mut out)
-            if else_ is .Some(b) { scan_block(m, b, mut out) }
+            scan_expr_d(m, cond, mut out, depth + 1u32)
+            scan_block_d(m, then_, mut out, depth + 1u32)
+            if else_ is .Some(b) { scan_block_d(m, b, mut out, depth + 1u32) }
         }
         .For { init, cond, update, body } => {
-            if init is .Some(st) { scan_stmt(m, st, mut out) }
-            if cond is .Some(e) { scan_expr(m, e, mut out) }
-            if update is .Some(st) { scan_stmt(m, st, mut out) }
-            scan_block(m, body, mut out)
+            if init is .Some(st) { scan_stmt_d(m, st, mut out, depth + 1u32) }
+            if cond is .Some(e) { scan_expr_d(m, e, mut out, depth + 1u32) }
+            if update is .Some(st) { scan_stmt_d(m, st, mut out, depth + 1u32) }
+            scan_block_d(m, body, mut out, depth + 1u32)
         }
         .While { cond, body } => {
-            scan_expr(m, cond, mut out)
-            scan_block(m, body, mut out)
+            scan_expr_d(m, cond, mut out, depth + 1u32)
+            scan_block_d(m, body, mut out, depth + 1u32)
         }
         .Switch { scrutinee, cases } => {
-            scan_expr(m, scrutinee, mut out)
-            for c in cases { scan_block(m, c.body, mut out) }
+            scan_expr_d(m, scrutinee, mut out, depth + 1u32)
+            for c in cases { scan_block_d(m, c.body, mut out, depth + 1u32) }
         }
         .Return { value } => {
-            if value is .Some(e) { scan_expr(m, e, mut out) }
+            if value is .Some(e) { scan_expr_d(m, e, mut out, depth + 1u32) }
         }
         .Discard => out.discards.push(span),
         .Break | .Continue => {}
@@ -95,6 +110,11 @@ pub fn scan_stmt(m: bgpu.ir.Module, sid: bgpu.ir.StmtId, mut out: ExprScan) {
 }
 
 pub fn scan_expr(m: bgpu.ir.Module, eid: bgpu.ir.ExprId, mut out: ExprScan) {
+    scan_expr_d(m, eid, mut out, 0u32)
+}
+
+priv fn scan_expr_d(m: bgpu.ir.Module, eid: bgpu.ir.ExprId, mut out: ExprScan, depth: u32) {
+    if depth > SCAN_MOST { out.too_deep = true; return }
     if eid.index >= m.exprs.len() { return }
     let span = m.exprs[eid.index].span
     collect_type_structs(m, m.exprs[eid.index].ty, mut out, 0u32)
@@ -120,38 +140,38 @@ pub fn scan_expr(m: bgpu.ir.Module, eid: bgpu.ir.ExprId, mut out: ExprScan) {
                     }
                 }
             }
-            scan_expr(m, base, mut out)
+            scan_expr_d(m, base, mut out, depth + 1u32)
         }
-        .Swizzle { base, .. } => scan_expr(m, base, mut out),
+        .Swizzle { base, .. } => scan_expr_d(m, base, mut out, depth + 1u32),
         .Index { base, index } => {
-            scan_expr(m, base, mut out)
-            scan_expr(m, index, mut out)
+            scan_expr_d(m, base, mut out, depth + 1u32)
+            scan_expr_d(m, index, mut out, depth + 1u32)
         }
         .Call { func, args } => {
             scan_push_func(mut out, func)
-            for a in args { scan_expr(m, a, mut out) }
+            for a in args { scan_expr_d(m, a, mut out, depth + 1u32) }
         }
         .Intrinsic { which, args } => {
             out.intrinsics.push(IntrinsicSite { which, span })
-            for a in args { scan_expr(m, a, mut out) }
+            for a in args { scan_expr_d(m, a, mut out, depth + 1u32) }
         }
-        .Convert { value, .. } => scan_expr(m, value, mut out),
+        .Convert { value, .. } => scan_expr_d(m, value, mut out, depth + 1u32),
         .Construct { kind, args } => {
             match kind {
                 .Struct(sid) => scan_push_struct(mut out, sid),
                 _ => {}
             }
-            for a in args { scan_expr(m, a, mut out) }
+            for a in args { scan_expr_d(m, a, mut out, depth + 1u32) }
         }
-        .Unary { value, .. } => scan_expr(m, value, mut out),
+        .Unary { value, .. } => scan_expr_d(m, value, mut out, depth + 1u32),
         .Binary { lhs, rhs, .. } => {
-            scan_expr(m, lhs, mut out)
-            scan_expr(m, rhs, mut out)
+            scan_expr_d(m, lhs, mut out, depth + 1u32)
+            scan_expr_d(m, rhs, mut out, depth + 1u32)
         }
         .Select { cond, accept, reject } => {
-            scan_expr(m, cond, mut out)
-            scan_expr(m, accept, mut out)
-            scan_expr(m, reject, mut out)
+            scan_expr_d(m, cond, mut out, depth + 1u32)
+            scan_expr_d(m, accept, mut out, depth + 1u32)
+            scan_expr_d(m, reject, mut out, depth + 1u32)
         }
     }
 }
@@ -166,8 +186,15 @@ priv fn dfs_order(
     mut stack: Vec<bgpu.ir.FuncId>,
     mut order: Vec<bgpu.ir.FuncId>,
     mut diags: Vec<bgpu.ir.Diagnostic>,
+    depth: u32,
 ) {
     if fi.index >= color.len() { return }
+    if depth > 256u32 {
+        diags.push(bgpu.ir.diag_err("call chain nesting exceeds 256 in `${m.funcs[fi.index].name}`", m.funcs[fi.index].span))
+        color[fi.index] = 2u8
+        order.push(fi)
+        return
+    }
     color[fi.index] = 1u8
     stack.push(fi)
     if fi.index < cg.callees.len() {
@@ -193,7 +220,7 @@ priv fn dfs_order(
                 let msg = "recursive call cycle: $trace"
                 diags.push(bgpu.ir.diag_err(msg, m.funcs[fi.index].span))
             } else if color[c.index] == 0u8 {
-                dfs_order(m, cg, c, mut color, mut stack, mut order, mut diags)
+                dfs_order(m, cg, c, mut color, mut stack, mut order, mut diags, depth + 1u32)
             }
         }
     }
@@ -217,6 +244,7 @@ pub fn build_call_graph(m: bgpu.ir.Module) -> (bgpu.ir.CallGraph, Vec<bgpu.ir.Di
         let f = m.funcs[fi]
         let out = ExprScan {}
         scan_block(m, f.body, mut out)
+        if out.too_deep { diags.push(bgpu.ir.diag_err("`${f.name}` holds an expression or blocks more than ${SCAN_MOST} deep: write it in smaller pieces", f.span)) }
         for c in out.calls {
             if c.index >= n { continue }
             if !cg.callees[fi].contains(c) {
@@ -232,7 +260,7 @@ pub fn build_call_graph(m: bgpu.ir.Module) -> (bgpu.ir.CallGraph, Vec<bgpu.ir.Di
     let order = Vec.new<bgpu.ir.FuncId>()
     for fi in 0..n {
         if color[fi] == 0u8 {
-            dfs_order(m, cg, bgpu.ir.FuncId { index: fi.to_u32() }, mut color, mut stack, mut order, mut diags)
+            dfs_order(m, cg, bgpu.ir.FuncId { index: fi.to_u32() }, mut color, mut stack, mut order, mut diags, 0u32)
         }
     }
     cg.order = order

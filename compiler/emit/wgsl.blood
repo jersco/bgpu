@@ -804,7 +804,8 @@ fn wgsl_intrinsic(m: bgpu.ir.Module, f: bgpu.ir.Function, result_ty: bgpu.ir.Typ
         .TextureSampleCompare => wgsl_named_call(m, f, "textureSampleCompare", args, 0u64, mut w),
         .TextureSampleCompareLevel => {
             // WGSL textureSampleCompareLevel(t, s, coords, depth_ref): exactly 4 args
-            // (base mip level); any IR level argument is intentionally dropped.
+            // (base mip level). emit_wgsl rejects a non-constant-0 IR level before
+            // emission, so nothing is dropped here.
             let tex_ty = m.exprs[args[0u64].index.to_u64()].ty
             let si = wgsl_tex_sampler_idx(m, args)
             let ci = if si == 1u64 { 2u64 } else { 1u64 }
@@ -926,7 +927,14 @@ fn wgsl_assign(m: bgpu.ir.Module, f: bgpu.ir.Function, target: bgpu.ir.ExprId, o
                         wgsl_expr(m, f, base, mut w)
                         w.push(".${ch} ")
                         w.push(if op == .Shl { "<< (" } else { ">> (" })
-                        if is_u { w.push("${tmp}.${ch}") } else { w.push("u32(${tmp}.${ch})") }
+                        if is_u {
+                            w.push("${tmp}")
+                            if vw > 1u32 { w.push(".${ch}") }
+                        } else {
+                            w.push("u32(${tmp}")
+                            if vw > 1u32 { w.push(".${ch}") }
+                            w.push(")")
+                        }
                         w.push(" & 31u)")
                     } else {
                         w.push(wgsl_assign_op_text(op))
@@ -1477,7 +1485,7 @@ fn wgsl_emit_entry(m: bgpu.ir.Module, ei: u32, mut w: Writer) {
                     for slot in e.io.inputs {
                         if slot.builtin is .None {
                             if slot.location is .Some(loc) {
-                                let ia = match slot.interp { .Some(.Flat) => " @interpolate(flat)".clone(), _ => if wgsl_needs_flat(m, slot.ty) { " @interpolate(flat)".clone() } else { "" } }
+                                let ia = match slot.interp { .Some(.Flat) => " @interpolate(flat)".clone(), .Some(.NoPerspective) => " @interpolate(linear)".clone(), .None => if wgsl_needs_flat(m, slot.ty) { " @interpolate(flat)".clone() } else { "" } }
                                 w.push("    @location(${fmt_u32(loc)})${ia} _vs2fs_location${fmt_u32(loc)}: ${wgsl_type_name(m, slot.ty)},\n")
                             }
                         }
@@ -1736,6 +1744,104 @@ fn wgsl_check_switch_stmt(m: bgpu.ir.Module, s: bgpu.ir.StmtId, mut diags: Vec<b
     }
 }
 
+fn wgsl_level_is_zero(m: bgpu.ir.Module, e: bgpu.ir.ExprId, depth: u32) -> bool {
+    if depth > 32u32 || e.index.to_u64() >= m.exprs.len() { return false }
+    match m.exprs[e.index.to_u64()].kind {
+        .Literal(.F32(x)) => x == 0.0,
+        .Zero => true,
+        .Const(cid) => match m.consts[cid.index.to_u64()].value {
+            .F32(x) => x == 0.0,
+            _ => false,
+        },
+        .Convert { value, from: _, kind: _ } => wgsl_level_is_zero(m, value, depth + 1u32),
+        _ => false,
+    }
+}
+
+fn wgsl_check_compare_level_expr(m: bgpu.ir.Module, e: bgpu.ir.ExprId, mut diags: Vec<bgpu.ir.Diagnostic>, depth: u32) {
+    if depth > 4096u32 || e.index.to_u64() >= m.exprs.len() { return }
+    match m.exprs[e.index.to_u64()].kind {
+        .Intrinsic { which, args } => {
+            if which == bgpu.ir.Intrinsic.TextureSampleCompareLevel && args.len() > 0u64 {
+                let level_e = args[args.len() - 1u64]
+                if !wgsl_level_is_zero(m, level_e, 0u32) {
+                    diags.push(bgpu.ir.diag_err("WGSL textureSampleCompareLevel level argument is not the constant 0: the level would be dropped, so this sample cannot be emitted for WGSL", m.exprs[level_e.index.to_u64()].span))
+                }
+            }
+            for a in args { wgsl_check_compare_level_expr(m, a, mut diags, depth + 1u32) }
+        }
+        .Call { func: _, args } => {
+            for a in args { wgsl_check_compare_level_expr(m, a, mut diags, depth + 1u32) }
+        }
+        .Field { base, field: _ } => wgsl_check_compare_level_expr(m, base, mut diags, depth + 1u32),
+        .Swizzle { base, parts: _ } => wgsl_check_compare_level_expr(m, base, mut diags, depth + 1u32),
+        .Index { base, index } => {
+            wgsl_check_compare_level_expr(m, base, mut diags, depth + 1u32)
+            wgsl_check_compare_level_expr(m, index, mut diags, depth + 1u32)
+        }
+        .Convert { value, from: _, kind: _ } => wgsl_check_compare_level_expr(m, value, mut diags, depth + 1u32),
+        .Construct { kind: _, args } => {
+            for a in args { wgsl_check_compare_level_expr(m, a, mut diags, depth + 1u32) }
+        }
+        .Unary { op: _, value } => wgsl_check_compare_level_expr(m, value, mut diags, depth + 1u32),
+        .Binary { op: _, lhs, rhs } => {
+            wgsl_check_compare_level_expr(m, lhs, mut diags, depth + 1u32)
+            wgsl_check_compare_level_expr(m, rhs, mut diags, depth + 1u32)
+        }
+        .Select { cond, accept, reject } => {
+            wgsl_check_compare_level_expr(m, cond, mut diags, depth + 1u32)
+            wgsl_check_compare_level_expr(m, accept, mut diags, depth + 1u32)
+            wgsl_check_compare_level_expr(m, reject, mut diags, depth + 1u32)
+        }
+        _ => {}
+    }
+}
+
+fn wgsl_check_compare_level_block(m: bgpu.ir.Module, b: bgpu.ir.BlockId, mut diags: Vec<bgpu.ir.Diagnostic>, depth: u32) {
+    if depth > 4096u32 || b.index.to_u64() >= m.blocks.len() { return }
+    for s in m.blocks[b.index.to_u64()].stmts {
+        wgsl_check_compare_level_stmt(m, s, mut diags, depth + 1u32)
+    }
+}
+
+fn wgsl_check_compare_level_stmt(m: bgpu.ir.Module, s: bgpu.ir.StmtId, mut diags: Vec<bgpu.ir.Diagnostic>, depth: u32) {
+    if depth > 4096u32 || s.index.to_u64() >= m.stmts.len() { return }
+    match m.stmts[s.index.to_u64()].kind {
+        .Let { local: _, init } => wgsl_check_compare_level_expr(m, init, mut diags, depth + 1u32),
+        .Var { local: _, init } => {
+            if init is .Some(e) { wgsl_check_compare_level_expr(m, e, mut diags, depth + 1u32) }
+        }
+        .Assign { target, op: _, value } => {
+            wgsl_check_compare_level_expr(m, target, mut diags, depth + 1u32)
+            wgsl_check_compare_level_expr(m, value, mut diags, depth + 1u32)
+        }
+        .Expr(e) => wgsl_check_compare_level_expr(m, e, mut diags, depth + 1u32),
+        .If { cond, then_, else_ } => {
+            wgsl_check_compare_level_expr(m, cond, mut diags, depth + 1u32)
+            wgsl_check_compare_level_block(m, then_, mut diags, depth + 1u32)
+            if else_ is .Some(eb) { wgsl_check_compare_level_block(m, eb, mut diags, depth + 1u32) }
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(is_) { wgsl_check_compare_level_stmt(m, is_, mut diags, depth + 1u32) }
+            if cond is .Some(e) { wgsl_check_compare_level_expr(m, e, mut diags, depth + 1u32) }
+            if update is .Some(us) { wgsl_check_compare_level_stmt(m, us, mut diags, depth + 1u32) }
+            wgsl_check_compare_level_block(m, body, mut diags, depth + 1u32)
+        }
+        .While { cond, body } => {
+            wgsl_check_compare_level_expr(m, cond, mut diags, depth + 1u32)
+            wgsl_check_compare_level_block(m, body, mut diags, depth + 1u32)
+        }
+        .Switch { scrutinee, cases } => {
+            wgsl_check_compare_level_expr(m, scrutinee, mut diags, depth + 1u32)
+            for c in cases { wgsl_check_compare_level_block(m, c.body, mut diags, depth + 1u32) }
+        }
+        .Return { value } => {
+            if value is .Some(e) { wgsl_check_compare_level_expr(m, e, mut diags, depth + 1u32) }
+        }
+        _ => {}
+    }
+}
+
 // ── Driver ───────────────────────────────────────────────────────────────────
 
 /// Emit a single WGSL module containing every entry point (`@vertex`, `@fragment`, `@compute`),
@@ -1758,6 +1864,11 @@ pub fn emit_wgsl(m: bgpu.ir.Module) -> (str, Vec<bgpu.ir.Diagnostic>) {
     // C10: WGSL requires every switch to have a default case; fail closed.
     for i in 0..m.funcs.len() {
         if needs.funcs[i] { wgsl_check_switch_block(m, m.funcs[i].body, mut diags) }
+    }
+    // textureSampleCompareLevel in WGSL always samples mip level 0; a non-zero
+    // IR level would be silently dropped, so reject it instead.
+    for i in 0..m.funcs.len() {
+        if needs.funcs[i] { wgsl_check_compare_level_block(m, m.funcs[i].body, mut diags, 0u32) }
     }
     if diags.len() > 0u64 { return ("", diags) }
     let w = Writer.new()
